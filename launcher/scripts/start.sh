@@ -1,82 +1,57 @@
 #!/usr/bin/env bash
-# Start the dimos-ar bridge from this monorepo package.
+# Start ARModule from this monorepo package.
 #
 # Usage:
 #   ./launcher/scripts/start.sh
-#   ./launcher/scripts/start.sh --stack go2|g1
-#   ./launcher/scripts/start.sh --stack go2 --robot-ip <ip|simulated>
+#   ./launcher/scripts/start.sh --blueprint unitree_go2_ar|unitree_go2_ar_agentic
+#   ./launcher/scripts/start.sh --blueprint unitree_go2_ar --robot-ip <ip|simulated>
+#   ./launcher/scripts/start.sh --blueprint openyam_ar_planner --config /path/to/run.json
 #
 # The robot is auto-discovered on the LAN (Unitree multicast) unless --robot-ip
 # (or ROBOT_IP) pins an address. When several are found interactively you get a
 # selector; non-interactive mode auto-picks a single robot or falls back to simulated.
 #
 # Environment (optional):
-#   DIMOS_PYTHON   Path to Python in your DimOS .venv (overrides auto-detect)
+#   DIMOS_PYTHON   Path to Python in your dimOS .venv (overrides auto-detect)
 #   ROBOT_IP       Pin a specific robot IP and skip discovery (or "simulated" replay)
 #   LISTEN_HOST    WebSocket bind address (default 0.0.0.0)
 #   DIMOS_LOG_LEVEL  Log verbosity (default INFO; set DEBUG for verbose runs)
 #   DIMOS_AR_FORCE_COLOR=1  Force ANSI colors when stdout is not a TTY
 #   DIMOS_CONFIGURE_SYSTEM=1  Enable interactive sysctl/ulimit prompts (off by default)
 #   DIMOS_AR_SKIP_OPENAI_CHECK=1  Skip the OpenAI API reachability probe at startup
+#   Localization (dimos-ar / unitree_go2_ar, dimOS config — not this script's argv):
+#     ~/.config/dimos/config  armodule.localization.providers
+#     ARMODULE__LOCALIZATION__PROVIDERS  env override (JSON list)
+#     MULTISET_CLIENT_ID / MULTISET_CLIENT_SECRET  VPS credentials (not in config file)
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-DIMOS_AR_ROOT="${ROOT}/dimos-ar"
 source "${SCRIPT_DIR}/dimos_lib.sh"
 
-# DimOS offline replay accepts fake|mock|replay; launcher UI/docs use "simulated".
-DIMOS_SIMULATED_IP="fake"
-
-_color_enabled() {
-  local fd="$1"
-  if [[ -t "${fd}" ]]; then
-    return 0
-  fi
-  case "${DIMOS_AR_FORCE_COLOR:-}" in
-    ""|0|false|FALSE|False) return 1 ;;
-    *) return 0 ;;
-  esac
-}
-
-print_green_stdout() {
-  if _color_enabled 1; then
-    printf '\033[32m%s\033[0m\n' "$1"
-  else
-    printf '%s\n' "$1"
-  fi
-}
-
-print_green_stderr() {
-  if _color_enabled 2; then
-    printf '\033[32m%s\033[0m\n' "$1" >&2
-  else
-    printf '%s\n' "$1" >&2
-  fi
-}
-
-print_red_stderr() {
-  if _color_enabled 2; then
-    printf '\033[31m%s\033[0m\n' "$1" >&2
-  else
-    printf '%s\n' "$1" >&2
-  fi
-}
-
-STACK_FLAG=""
+BLUEPRINT_FLAG=""
 ROBOT_IP_FLAG=""
+CONFIG_FLAG=""
 NON_INTERACTIVE=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --stack)
+    --blueprint)
       if [[ $# -lt 2 || -z "${2:-}" ]]; then
-        echo "--stack requires go2 or g1" >&2
+        echo "--blueprint requires a registered blueprint ID" >&2
         exit 1
       fi
-      STACK_FLAG="$2"
+      BLUEPRINT_FLAG="$2"
       NON_INTERACTIVE=1
+      shift 2
+      ;;
+    --config)
+      if [[ $# -lt 2 || ! -f "${2:-}" ]]; then
+        echo "--config requires an existing native dimOS config file" >&2
+        exit 1
+      fi
+      CONFIG_FLAG="$(cd "$(dirname "$2")" && pwd -P)/$(basename "$2")"
       shift 2
       ;;
     --robot-ip)
@@ -108,9 +83,18 @@ if ! PYTHON="$(find_dimos_python "${ROOT}")"; then
   exit 1
 fi
 
-# DimOS needs a few macOS network settings for LCM (multicast route, socket
+if ! python_has_dimos_ar "${PYTHON}"; then
+  print_color 2 31 "dimos-ar blueprints are not registered in ${PYTHON}."
+  echo "dimOS discovers them from the dimos.blueprints entry points, not from import dimos.ar." >&2
+  echo "A stale editable install can import the package and still fail here." >&2
+  echo "Fix: run Install in the launcher, or:" >&2
+  echo "  cd \"${ROOT}/dimos-ar\" && \"${PYTHON}\" -m pip install -e \".[dev]\"" >&2
+  exit 1
+fi
+
+# dimOS needs a few macOS network settings for LCM (multicast route, socket
 # buffers) that require admin rights. Apply them here with a normal sudo prompt
-# before booting, so the DimOS process itself never has to prompt (it runs with
+# before booting, so the dimOS process itself never has to prompt (it runs with
 # stdin redirected and cannot). The launcher sets DIMOS_AR_SKIP_SYSCONFIG=1
 # because it applies the same step via the native macOS admin prompt beforehand.
 ensure_system_config() {
@@ -118,19 +102,32 @@ ensure_system_config() {
   [[ -n "${DIMOS_AR_SKIP_SYSCONFIG:-}" ]] && return 0
 
   local helper="${SCRIPT_DIR}/configure-system.sh"
-  local state_dir="${HOME}/.local/state/dimos"
+  local state_dir="${XDG_STATE_HOME:-${HOME}/.local/state}/dimos"
+  local transport check
   [[ -x "${helper}" ]] || return 0
 
-  if "${helper}" --check --state-dir "${state_dir}" 2>/dev/null; then
+  if ! transport="$(cd "${ROOT}/launcher" && "${PYTHON}" "${SCRIPT_DIR}/transport_check.py" "${CONFIG_FLAG}")"; then
+    echo "dimOS transport check failed." >&2
+    exit 1
+  fi
+  [[ "${transport}" == '"lcm"' ]] || return 0
+
+  if "${helper}" --check --state-dir "${state_dir}"; then
     return 0
+  else
+    check=$?
+  fi
+  if [[ "${check}" -ne 10 ]]; then
+    echo "macOS networking check failed (${check})." >&2
+    exit 1
   fi
 
-  echo "Configuring macOS network settings for DimOS (requires your admin password)…" >&2
+  echo "Configuring macOS network settings for dimOS (requires your admin password)…" >&2
   if sudo "${helper}" --apply --state-dir "${state_dir}"; then
     export DIMOS_AR_SKIP_SYSCONFIG=1
   else
-    print_red_stderr "System configuration failed — the bridge may not start."
-    print_red_stderr "You can retry, or apply manually: sudo ${helper} --apply"
+    print_color 2 31 "System configuration failed — ARModule may not start."
+    print_color 2 31 "You can retry, or apply manually: sudo ${helper} --apply"
     exit 1
   fi
 }
@@ -149,18 +146,20 @@ export PATH="$(dirname "${PYTHON}"):${PATH}"
 # Suppress harmless macOS dylib duplicate-class warnings from cv2/av fork clash.
 export OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
 
-# Detect LAN IP for the user (also passed to the bridge "Bridge ready" banner).
+# Detect LAN IP for the user (printed for the Spectacles setup wizard).
 LAN_IP="$(detect_lan_ip)"
 export DIMOS_AR_LAN_IP="${LAN_IP}"
 
-STACK_IDS=(
-  "ar_go2"
-  "ar_g1"
-)
-MENU_LABELS=(
-  "Unitree Go2"
-  "Unitree G1"
-)
+# The Python registry owns blueprint facts for shell, API and browser consumers.
+STACK_IDS=()
+MENU_LABELS=()
+STACK_MANIPULATION=()
+BLUEPRINT_MENU="$("${PYTHON}" "${SCRIPT_DIR}/../app/robot_sources.py" --menu)"
+while IFS=$'\t' read -r blueprint_id blueprint_label blueprint_manipulation; do
+  STACK_IDS+=("${blueprint_id}")
+  MENU_LABELS+=("${blueprint_label}")
+  STACK_MANIPULATION+=("${blueprint_manipulation}")
+done <<< "${BLUEPRINT_MENU}"
 
 # Interactive arrow-key menu: up/down to move, Enter to select.
 # Usage: arrow_menu "Prompt line" "option 1" "option 2" ...
@@ -223,27 +222,20 @@ arrow_menu() {
 
 # Resolve the robot's IP via the official Unitree multicast discovery (the same
 # mechanism the Unitree app/SDK use). Auto-selects when exactly one robot is
-# present, shows a selector when several are (interactive only), and falls back
-# to offline replay when none are found. Sets ROBOT_IP.
+# present and shows a selector when several are (interactive only). Sets ROBOT_IP.
 resolve_robot_ip() {
   local discovered=()
   local labels=()
-  local line sn ip count
+  local line sn ip count output
 
   echo "Discovering robots on the network..." >&2
+  if ! output="$("${PYTHON}" "${SCRIPT_DIR}/robot_discovery.py" unitree_go2 --format tsv)"; then
+    echo "Robot discovery failed." >&2
+    exit 1
+  fi
   while IFS= read -r line; do
     [[ -n "${line}" ]] && discovered+=("${line}")
-  done < <("${PYTHON}" -c "
-from dimos.robot.unitree.go2.cli.landiscovery import discover
-
-try:
-    devices = discover(timeout=2.0)
-except OSError:
-    devices = []
-
-for device in devices:
-    print(f'{device.serial}\t{device.ip}')
-" 2>/dev/null)
+  done <<< "${output}"
 
   count=${#discovered[@]}
 
@@ -251,17 +243,15 @@ for device in devices:
     sn="${discovered[0]%%$'\t'*}"
     ip="${discovered[0]#*$'\t'}"
     ROBOT_IP="${ip}"
-    print_green_stderr "Found robot ${sn} at ${ip}"
+    print_color 2 32 "Found robot ${sn} at ${ip}"
     return 0
   fi
 
   if (( count > 1 )); then
     if [[ "${NON_INTERACTIVE}" -eq 1 ]]; then
-      sn="${discovered[0]%%$'\t'*}"
-      ip="${discovered[0]#*$'\t'}"
-      ROBOT_IP="${ip}"
-      print_green_stderr "Found ${count} robots — using first: ${sn} at ${ip}"
-      return 0
+      print_color 2 31 "Multiple robots found; select one explicitly with --robot-ip <address>."
+      printf '%s\n' "${discovered[@]}" >&2
+      exit 1
     fi
     for line in "${discovered[@]}"; do
       sn="${line%%$'\t'*}"
@@ -273,88 +263,120 @@ for device in devices:
     return 0
   fi
 
-  print_red_stderr "No robots found on the network — using offline replay (ROBOT_IP=simulated)."
+  print_color 2 31 "No robots found on the network."
   echo "Set ROBOT_IP=<ip> and re-run to target a specific robot." >&2
   echo "Tip: --robot-ip simulated (or ROBOT_IP=simulated) skips discovery and starts faster." >&2
-  ROBOT_IP="simulated"
+  exit 1
 }
 
-if [[ -n "${STACK_FLAG}" ]]; then
-  case "${STACK_FLAG}" in
-    go2|ar_go2)
-      SELECTED_INDEX=0
-      ;;
-    g1|ar_g1)
-      SELECTED_INDEX=1
-      ;;
-    *)
-      echo "Unknown stack: ${STACK_FLAG} (expected go2 or g1)" >&2
-      exit 1
-      ;;
-  esac
+if [[ -n "${BLUEPRINT_FLAG}" ]]; then
+  SELECTED_INDEX=-1
+  for index in "${!STACK_IDS[@]}"; do
+    if [[ "${STACK_IDS[$index]}" == "${BLUEPRINT_FLAG}" ]]; then
+      SELECTED_INDEX=$index
+      break
+    fi
+  done
+  if [[ ${SELECTED_INDEX} -lt 0 ]]; then
+    echo "Unknown blueprint: ${BLUEPRINT_FLAG} (expected ${STACK_IDS[*]})" >&2
+    exit 1
+  fi
 else
-  arrow_menu "Choose the robot stack to run (↑/↓ then Enter):" "${MENU_LABELS[@]}"
+  arrow_menu "Choose the blueprint to run (↑/↓ then Enter):" "${MENU_LABELS[@]}"
 fi
 
 SELECTED_BLUEPRINT="${STACK_IDS[$SELECTED_INDEX]}"
 STACK_LABEL="${MENU_LABELS[$SELECTED_INDEX]}"
-EQUIVALENT="dimos run ${SELECTED_BLUEPRINT//_/-}"
+MANIPULATION="${STACK_MANIPULATION[$SELECTED_INDEX]}"
 
-if [[ -z "${OPENAI_API_KEY:-}" ]]; then
+if [[ "${MANIPULATION}" == "1" ]]; then
+  if [[ -n "${CAN_PORT:-}" ]]; then
+    export OPENYAMCONNECTION__CAN_PORT="${OPENYAMCONNECTION__CAN_PORT:-${CAN_PORT}}"
+    unset CAN_PORT
+  fi
+  unset ROBOT_IP
+elif [[ -z "${OPENAI_API_KEY:-}" ]]; then
   echo "Warning: OPENAI_API_KEY is unset — agent mode will not work until it is set." >&2
 elif [[ -z "${DIMOS_AR_SKIP_OPENAI_CHECK:-}" ]]; then
   if openai_api_reachable; then
-    print_green_stderr "OpenAI API: reachable"
+    print_color 2 32 "OpenAI API: reachable"
   else
-    print_red_stderr "OpenAI API: unreachable — voice commands will hang at \"Working: thinking...\""
-    echo "Check network/DNS (router parental controls, hotspot, VPN). Bridge will still start." >&2
+    print_color 2 31 "OpenAI API: unreachable — voice commands will hang at \"Working: thinking...\""
+    echo "Check network/DNS (router parental controls, hotspot, VPN). ARModule will still start." >&2
   fi
 fi
 
-# DimOS GlobalConfig reads ROBOT_IP (or a .env file) to open the robot
+# dimOS GlobalConfig reads ROBOT_IP (or a .env file) to open the robot
 # connection; without it the connection module aborts with "IP address must be
 # provided". Auto-discover unless the caller pinned ROBOT_IP via --robot-ip or env.
-if [[ -z "${ROBOT_IP:-}" ]]; then
+if [[ "${MANIPULATION}" != "1" && -z "${ROBOT_IP:-}" ]]; then
   resolve_robot_ip
 fi
 
-# Map launcher "simulated" (and legacy "fake") to DimOS offline replay token.
-DISPLAY_ROBOT_IP="${ROBOT_IP}"
-case "${ROBOT_IP}" in
-  simulated|fake)
+# Map the explicit simulated source to dimOS offline replay.
+DISPLAY_ROBOT_IP="${ROBOT_IP:-local}"
+REPLAY=0
+PINNED_IP=""
+case "${ROBOT_IP:-}" in
+  simulated)
     DISPLAY_ROBOT_IP="simulated"
-    ROBOT_IP="${DIMOS_SIMULATED_IP}"
+    REPLAY=1
+    unset ROBOT_IP
+    ;;
+  *)
+    PINNED_IP="${ROBOT_IP:-}"
+    export ROBOT_IP
     ;;
 esac
-export ROBOT_IP
+
+DIMOS_CLI="$(dirname "${PYTHON}")/dimos"
+if [[ ! -x "${DIMOS_CLI}" ]]; then
+  echo "dimos CLI not found next to ${PYTHON}" >&2
+  echo "Expected: ${DIMOS_CLI}" >&2
+  exit 1
+fi
+
+# Source policy is shared with the launcher API; this emits only fixed CLI tokens.
+RUNTIME_ARGS="$("${PYTHON}" "${SCRIPT_DIR}/../app/robot_sources.py" "${SELECTED_BLUEPRINT}" "${REPLAY}")"
+RUN_CMD=("${DIMOS_CLI}")
+while IFS= read -r runtime_arg; do
+  RUN_CMD+=("${runtime_arg}")
+done <<< "${RUNTIME_ARGS}"
+if [[ -n "${PINNED_IP}" ]]; then
+  RUN_CMD+=(--robot-ip "${PINNED_IP}")
+fi
+if [[ -n "${CONFIG_FLAG}" ]]; then
+  RUN_CMD+=(--config "${CONFIG_FLAG}")
+fi
 
 echo "Using Python: ${PYTHON}"
 echo "Blueprint:    ${SELECTED_BLUEPRINT}"
-echo "Stack:        ${STACK_LABEL}"
-echo "Equivalent:   ${EQUIVALENT}"
+echo "Label:        ${STACK_LABEL}"
+echo "Equivalent:   ${RUN_CMD[*]}"
 echo "Robot IP:     ${DISPLAY_ROBOT_IP}"
-echo "WebSocket:    ws://${LISTEN_HOST}:8787 (not listening yet — booting DimOS stack…)"
+echo "WebSocket:    ws://${LISTEN_HOST}:8787 (not listening yet — booting dimOS stack…)"
 echo "Log level:    ${DIMOS_LOG_LEVEL} (verbose: DIMOS_LOG_LEVEL=DEBUG ./launcher/scripts/start.sh)"
 echo "Logs:         stdout + ~/.local/state/dimos/logs/.../main.jsonl (dimos log -f)"
-print_green_stdout "Spectacles:   enter ${LAN_IP} in the lens"
+print_color 1 32 "Host IP:      ${LAN_IP}"
+echo "Spectacles:   enter the Host IP in the lens"
 echo ""
 echo "Ctrl+C to stop."
 echo ""
 
 # Lens may retry WebSocket connections before the AR server finishes booting.
 # A one-off Go2 :8081 /offer refusal usually means the robot-side runtime was
-# still coming up, not that the Lens-side ws://<host>:8787 bridge is misconfigured.
+# still coming up, not that the Lens-side ws://<host>:8787 session is misconfigured.
 
-exec "${PYTHON}" -c "
-import os
-import sys
-sys.path.insert(0, '${DIMOS_AR_ROOT}')
-if os.environ.get('DIMOS_AR_FORCE_COLOR', '') not in ('', '0', 'false'):
-    import dimos.utils.logging_config as _lc
-    _lc._CONSOLE_USE_COLORS = True
-from dimos.ar.utils.console import install_ar_console_styles
-install_ar_console_styles()
-from dimos.core.coordination.module_coordinator import ModuleCoordinator
-from dimos.ar.blueprints import ${SELECTED_BLUEPRINT}
-ModuleCoordinator.build(${SELECTED_BLUEPRINT}).loop()
-" < /dev/null 2> >(grep -v '^objc\[' >&2)
+# Native dotenv loading uses the current launcher credential file.
+cd "${ROOT}/launcher"
+if [[ "${DIMOS_AR_LAUNCHER_KEEP_AWAKE:-}" == "1" && "$(uname -s)" != Darwin ]]; then
+  echo "Idle sleep inhibition unavailable on this host" >&2
+fi
+if [[ "${MANIPULATION}" == "1" && -z "${REPLAY_DB:-}" ]]; then
+  exec "${PYTHON}" "${SCRIPT_DIR}/supervise-arm.py" -- "${RUN_CMD[@]}" < /dev/null
+fi
+if [[ "${DIMOS_AR_LAUNCHER_KEEP_AWAKE:-}" == "1" && "$(uname -s)" == Darwin ]]; then
+  # The executable below inherits this PID. Only idle system sleep is inhibited.
+  /usr/bin/caffeinate -i -w "$$" </dev/null >/dev/null 2>&1 &
+fi
+exec "${RUN_CMD[@]}" < /dev/null 2> >(grep -v '^objc\[' >&2)

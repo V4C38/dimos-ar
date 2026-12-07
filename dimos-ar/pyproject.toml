@@ -4,27 +4,36 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dimos-ar"
-version = "0.1.0"
-requires-python = ">=3.12"
+version = "2.0.0"
+requires-python = ">=3.12,<3.13"
 license = "MIT"
-dependencies = ["dimos", "websockets>=12.0"]
+dependencies = ["dimos>=0.0.16", "websockets>=12.0", "aiohttp>=3.9,<4", "requests>=2.32,<3", "langchain-core>=1.2.22,<2", "av>=16.1,<19"]
 
 [project.optional-dependencies]
+manipulation = ["dimos[planning]>=0.0.16", "trimesh>=4"]
 unitree = ["dimos[base,unitree]"]
-dev = ["pytest>=8.0", "pytest-asyncio>=0.24", "ruff>=0.8", "mypy>=1.13"]
+speech = ["faster-whisper>=1.0.0"]
+dev = ["pytest>=8.0", "pytest-asyncio>=0.24", "ruff>=0.17.4", "mypy>=1.13"]
+
+[project.entry-points."dimos.blueprints"]
+openyam-ar-replay = "dimos.ar.replay:openyam_ar_replay"
+unitree-go2-ar-replay = "dimos.ar.replay:unitree_go2_ar_replay"
+openyam-ar-planner = "dimos.ar.manipulation.blueprints:openyam_ar_planner"
+unitree-go2-ar = "dimos.ar.blueprints:unitree_go2_ar"
+unitree-go2-ar-agentic = "dimos.ar.blueprints:unitree_go2_ar_agentic"
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["dimos.ar*"]
 
+[tool.setuptools.package-data]
+"dimos.ar.localization" = ["defaults.json"]
+
 [tool.pytest.ini_options]
-testpaths = ["dimos/ar", "scripts"]
+testpaths = ["dimos/ar", "tools"]
 pythonpath = ["."]
 asyncio_mode = "auto"
-markers = [
-    "integration: live WebSocket check against a running AR bridge",
-]
-addopts = "--import-mode=importlib -m 'not integration'"
+addopts = "--import-mode=importlib"
 
 [tool.ruff]
 line-length = 100
@@ -33,16 +42,11 @@ target-version = "py312"
 [tool.ruff.lint]
 extend-select = ["E", "W", "F", "B", "UP", "N", "I", "C90", "A", "RUF", "TCH"]
 ignore = [
-    # DimOS upstream alignment (TC* break runtime type introspection; C901/N*/A*/RUF* deferred)
     "A001", "A002", "A003", "B008", "B017", "B019", "B024", "B026", "B904", "C901",
-    # E402: tag_tracker defers cv2 import after _TRACE env read (7 hits if removed)
-    "E402",
-    "E501", "E721", "E722", "E741",
-    # F811/F821: no hits today; kept for DimOS-style conditional/type-stub patterns
+    "E402", "E501", "E721", "E722", "E741",
     "F811", "F821",
     "N801", "N802", "N803", "N806", "N817", "N999",
     "RUF003", "RUF009", "RUF012", "RUF034", "RUF043", "RUF059",
-    # TC* breaks runtime type checking (DimOS metaclass introspects annotations at class creation)
     "TC001", "TC002", "TC003",
 ]
 
@@ -68,27 +72,23 @@ files = ["dimos/ar"]
 explicit_package_bases = true
 exclude = ".*/test_."
 
-# DimOS, cv2, dimos_lcm, unitree_webrtc_connect, websockets ship without
-# py.typed markers or stubs; they are genuinely untyped dependencies.
 [[tool.mypy.overrides]]
 module = [
     "dimos.*",
     "dimos_lcm.*",
+    "langchain_core.*",
     "cv2.*",
     "scipy.*",
     "unitree_webrtc_connect.*",
     "websockets.*",
-    "langchain_core.*",
+    "aiohttp.*",
 ]
 ignore_missing_imports = true
 
-# @rpc / @skill from DimOS are untyped, causing [untyped-decorator].
-# This is a DimOS upstream issue; suppress it in files that use those decorators.
 [[tool.mypy.overrides]]
 module = [
-    "dimos.ar.robot_profile.go2",
-    "dimos.ar.robot_profile.g1",
-    "dimos.ar.bridge.module",
-    "dimos.ar.agent.skills",
+    "dimos.ar.robot.profiles.unitree_go2",
+    "dimos.ar.module",
+    "dimos.ar.manipulation.module",
 ]
 disallow_untyped_decorators = false

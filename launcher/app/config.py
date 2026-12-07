@@ -4,10 +4,17 @@ from __future__ import annotations
 
 import os
 import re
+import tempfile
 from pathlib import Path
 
 _KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_LEGACY_ENV_KEYS = ("OPENAI_API_KEY", "ROBOT_IP")
+LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR"})
+DEFAULT_LOG_LEVEL = "INFO"
+
+
+def normalize_log_level(value: str | None) -> str:
+    level = (value or "").strip().upper()
+    return level if level in LOG_LEVELS else DEFAULT_LOG_LEVEL
 
 
 def repo_root() -> Path:
@@ -24,20 +31,6 @@ def env_path(root: Path | None = None) -> Path:
 
 def scripts_dir(root: Path | None = None) -> Path:
     return launcher_dir(root) / "scripts"
-
-
-def migrate_legacy_env(root: Path | None = None) -> None:
-    """One-time copy of launcher keys from repo-root .env into launcher/.env."""
-    target = env_path(root)
-    if target.is_file():
-        return
-    legacy = (root or repo_root()) / ".env"
-    if not legacy.is_file():
-        return
-    values = read_env(legacy)
-    updates = {k: values[k] for k in _LEGACY_ENV_KEYS if values.get(k)}
-    if updates:
-        merge_env(updates, target)
 
 
 def read_env(path: Path | None = None) -> dict[str, str]:
@@ -61,11 +54,20 @@ def read_env(path: Path | None = None) -> dict[str, str]:
     return values
 
 
+def validate_env_value(value: str | None) -> None:
+    if value is not None and re.search(r"[\x00\n\r\v\f\x1c-\x1e\x85\u2028\u2029]", value):
+        raise ValueError("environment values must contain one line without NUL characters")
+
+
 def merge_env(updates: dict[str, str | None], path: Path | None = None) -> None:
     """Merge keys into .env without truncating unrelated lines.
 
     A value of None removes the key. Empty string writes KEY=.
     """
+    if not updates:
+        return
+    for value in updates.values():
+        validate_env_value(value)
     target = path or env_path()
     existing_lines: list[str] = []
     if target.is_file():
@@ -95,9 +97,18 @@ def merge_env(updates: dict[str, str | None], path: Path | None = None) -> None:
             raise ValueError(f"invalid env key: {key!r}")
         out.append(f"{key}={new_val}")
 
-    target.parent.mkdir(parents=True, exist_ok=True)
     text = "\n".join(out)
     if text and not text.endswith("\n"):
         text += "\n"
-    target.write_text(text, encoding="utf-8")
-    os.chmod(target, 0o600)
+    replace_private_file(target, text.encode("utf-8"))
+
+
+def replace_private_file(target: Path, data: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}-")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        os.replace(temporary, target)
+    finally:
+        Path(temporary).unlink(missing_ok=True)

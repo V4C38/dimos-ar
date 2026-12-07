@@ -1,4 +1,4 @@
-<h1 align="center">Spectacles AR for Robotics and Physical AI</h1>
+<h1 align="center">Augmented Reality: the interface for robotics</h1>
 
 <p align="center">
   <a href="https://github.com/V4C38/spectacles-dimensional-os"><img src="https://img.shields.io/badge/GitHub-repo-181717?style=flat-square&logo=github&logoColor=white" alt="GitHub"></a>
@@ -6,363 +6,346 @@
   <a href="https://github.com/V4C38/spectacles-dimensional-os/stargazers"><img src="https://img.shields.io/github/stars/V4C38/spectacles-dimensional-os?style=flat-square" alt="Stars"></a>
   <a href="https://github.com/V4C38/spectacles-dimensional-os/network/members"><img src="https://img.shields.io/github/forks/V4C38/spectacles-dimensional-os?style=flat-square" alt="Forks"></a>
   <a href="https://github.com/V4C38/spectacles-dimensional-os/graphs/contributors"><img src="https://img.shields.io/github/contributors/V4C38/spectacles-dimensional-os?style=flat-square" alt="Contributors"></a>
+  <br>
+  <img src="https://img.shields.io/badge/TypeScript-SPECS%20%7C%20WebXR-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript">
+  <img src="https://img.shields.io/badge/Python-ARModule-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python">
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/TypeScript-Lens-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript">
-  <img src="https://img.shields.io/badge/Python-bridge-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python">
-</p>
-
-<p>
-  This project explores the use of <b>Augmented Reality as an interface for robotics and physical AI</b> in the context of navigation tasks and sensor data visualization. <br>
-  AR glasses: <b>Snap Spectacles</b> 2024 developer kit. Robot: <b>Unitree Go2 quadruped or G1 humanoid</b>. Controlled via <a href="https://github.com/dimensionalOS/dimos">Dimensional OS</a> which handles the entire physical stack, incl. navigation and LiDAR data streaming.
+  Observe, direct and collaborate with robots through <b>Augmented Reality</b>.<br>
+  Navigation, arm manipulation and live sensor data on <b>SPECS</b> and <b>WebXR</b>, built on <a href="https://github.com/dimensionalOS/dimos">Dimensional OS</a>.
 </p>
 
 <p align="center">
+  <img src="assets/specs_dimos_hero.gif" alt="Directing a Unitree Go2 through the SPECS AR interface" width="800" />
+</p>
+
+<p align="center">
+  <a href="#supported-hardware">Supported Hardware</a> •
+  <a href="#capabilities">Capabilities</a> •
   <a href="#setup">Setup</a> •
-  <a href="#system-design">System Design</a> •
-  <a href="#augmented-reality-interface">Augmented Reality Interface</a> •
-  <a href="#pose-drift">Pose Drift</a>
+  <a href="#localization-alignment">Localization</a> •
+  <a href="#armodule">ARModule</a> •
+  <a href="#clients">Clients</a> •
+  <a href="#contributing">Contributing</a>
 </p>
 
-
-<p align="center">
-  <img src="assets/specs_dimos_hero.gif" alt="Spectacles AR manual control of a Unitree Go2" width="800" />
-</p>
-
-
-<a id="prerequisites"></a>
-
-### Supported Hardware
-
-<table align="center">
-  <tr>
-    <th>Quadruped</th>
-    <th>Humanoid</th>
-  </tr>
-  <tr>
-    <td>🟩 Unitree Go2 pro/air<br><sub>Fully supported &amp; tested</sub></td>
-    <td>🟧 Unitree G1<br><sub>Supported, not tested - looking for collaborators</sub></td>
-  </tr>
-</table>
-
-
-<a id="setup"></a>
-
-### Setup
-
-Mac which runs DimOS, Spectacles AR glasses and the robot need to be on the <b>same WiFi</b> with a stable internet connection. 
-
-<a id="vialauncher"></a>
-<details open>
-<summary><strong>Via launcher (recommended)</strong></summary>
-
-
-<img src="assets/specs_dimos_bridgelauncher.png" alt="DimOS AR Bridge launcher: robot stack, Bridge IP, OPENAI_API_KEY, AprilTags, and log" width="640" />
-
-
-The launcher is a small web app that runs on your Mac and manages <b>Dimensional OS</b> and the <b>AR Bridge</b> in a clean UI. <br> It installs and configures both if needed, handles robot network discovery, generates and configures the <b>AprilTag</b> settings, and starts or stops the bridge. The <b>Log</b> also shows detailed output which is useful for debugging.
-
-
-Double-click [`launcher/Start Launcher.command`](launcher/Start%20Launcher.command) in Finder, or run:
-
-```bash
-cd /path/to/spectacles-dimensional-os
-./launcher/scripts/start-launcher.sh
-```
-
-Your browser opens at `http://127.0.0.1:8790`. Leave the terminal window it started from open, closing it stops the launcher.
-
-The **Dependencies** tab allows installing and configuring dependencies based on your selected stack (Go2 / G1), choose whether to reuse a Dimensional OS install you already have or download a fresh one, then press **Install**. This can take a while.
-
-**Every run:** pick **Unitree Go2** or **Unitree G1**, press **Start**, and wait for status to turn to **Bridge Ready**. The value shown as **Bridge IP** is the address you type into the Lens during the setup wizard. If no robot answers on the network, the bridge starts with a simulated robot instead.
-
-macOS asks for your admin password the first time you start after a reboot. Dimensional OS needs a local network route and larger socket buffers for its internal messaging.
-
-</details>
-
-<a id="manual-install"></a>
-<details>
-<summary><strong>Via manual install</strong></summary>
-
-The launcher runs two scripts, and you can run them yourself.
-
-[`launcher/scripts/setup.sh`](launcher/scripts/setup.sh) locates a Dimensional OS install or clones one into `../dimos`, then installs this repo's `dimos-ar` package into that same Python environment and runs its tests. Add `--stack g1` if you need the G1 navigation stack, which requires Dimensional OS from source.
-
-```bash
-./launcher/scripts/setup.sh
-```
-
-[`launcher/scripts/start.sh`](launcher/scripts/start.sh) applies the macOS network settings, asks which robot stack to run, looks for the robot on the network, and boots the bridge on port **8787**. The log prints the address to enter on Spectacles. Set `OPENAI_API_KEY` beforehand if you want Agent Mode, and `ROBOT_IP` to skip discovery.
-
-```bash
-./launcher/scripts/start.sh
-```
-
-To skip the scripts entirely, install [Dimensional OS](https://github.com/dimensionalOS/dimos) yourself, add the bridge to the same environment, and start a blueprint directly:
-
-```bash
-cd /path/to/spectacles-dimensional-os/dimos-ar
-/path/to/dimos/.venv/bin/python3 -m pip install -e ".[dev]"
-
-sudo ../launcher/scripts/configure-system.sh --apply
-
-export ROBOT_IP=<robot-lan-ip>   # or "fake" for a simulated robot
-/path/to/dimos/.venv/bin/python3 -c "
-import sys
-sys.path.insert(0, '.')
-from dimos.core.coordination.module_coordinator import ModuleCoordinator
-from dimos.ar.blueprints import ar_go2
-ModuleCoordinator.build(ar_go2).loop()
-"
-```
-
-Use `ar_g1` instead of `ar_go2` for the humanoid.
-
-</details>
-
-<details>
-<summary><strong>AprilTag setup</strong></summary>
-
-The frames of the glasses and the robot are aligned by the glasses detecting a mounted <b>AprilTag</b> at a known location on the robot. <br>
-In the Launcher, open <b>Config</b>, click the tag image to get a printable PDF, and print it at <b>100% scale</b> with no page scaling. Then mount it at the location as indicated in the table below. You can change the size, count and transform of the tag(s) as you see fit.
+## Supported Hardware
 
 <table>
   <tr>
-    <th width="50%">Unitree Go2</th>
-    <th width="50%">Unitree G1</th>
+    <td><b>Quadrupeds</b></td>
+    <td><img src="https://raw.githubusercontent.com/dimensionalOS/dimos/main/assets/readme/tier-stable.svg" width="14" height="14" alt="stable">&nbsp;<a href="https://www.unitree.com/go2">Unitree&nbsp;Go2&nbsp;air&nbsp;/&nbsp;pro</a></td>
   </tr>
   <tr>
-    <td valign="top">
-      <img src="assets/specs_dimos_go2tagmount.jpg" alt="Default AprilTag mount location on Unitree Go2" width="100%" />
-    </td>
-    <td valign="top">
-      <img src="assets/specs_dimos_g1tagmount.jpg" alt="Default AprilTag mount locations on Unitree G1" width="100%" />
-    </td>
+    <td><b>Arms</b></td>
+    <td><img src="https://raw.githubusercontent.com/dimensionalOS/dimos/main/assets/readme/tier-stable.svg" width="14" height="14" alt="stable">&nbsp;<a href="https://shop.anvil.bot/products/openyam">OpenYAM</a></td>
   </tr>
   <tr>
-    <td valign="top">
-      One tag, ID 0, printed at <b>70 mm</b>.<br><br>
-      It lies flat on top of the body, 18 cm ahead of the robot center and 6 cm up, tilted slightly backwards due to body shape.
-    </td>
-    <td valign="top">
-      Two tags, ID 0 and ID 1, printed at <b>70 mm</b>.<br><br>
-      ID 0 sits on the chest panel, ID 1 sits on the back panel. Both are centered left to right. Two tags let the Lens see the robot from either side. The torso shell is curved, so a larger tag would not seat flat. <br>
-      Note: this has not been tested on a G1 yet.
+    <td><b>HMDs</b></td>
+    <td>
+      <img src="https://raw.githubusercontent.com/dimensionalOS/dimos/main/assets/readme/tier-experimental.svg" width="14" height="14" alt="experimental">&nbsp;SPECS&nbsp;·
+      <img src="https://raw.githubusercontent.com/dimensionalOS/dimos/main/assets/readme/tier-stable.svg" width="14" height="14" alt="stable">&nbsp;Meta&nbsp;Quest&nbsp;3&nbsp;·
+      <img src="https://raw.githubusercontent.com/dimensionalOS/dimos/main/assets/readme/tier-beta.svg" width="14" height="14" alt="beta">&nbsp;Meta&nbsp;Quest&nbsp;3S&nbsp;·
+      <img src="https://raw.githubusercontent.com/dimensionalOS/dimos/main/assets/readme/tier-stable.svg" width="14" height="14" alt="stable">&nbsp;Spectacles&nbsp;24
     </td>
   </tr>
 </table>
 
-If you want to mount a tag somewhere else, change its ID, size and offsets in the launcher under **Config**. Adding a second tag that is visible from the start will significantly improve the initial yaw calibration.
+<table>
+  <tr>
+    <td><b>Host&nbsp;OS</b></td>
+    <td>
+      <img src="https://raw.githubusercontent.com/dimensionalOS/dimos/main/assets/readme/tier-stable.svg" width="14" height="14" alt="stable">&nbsp;macOS&nbsp;26&nbsp;(Apple&nbsp;Silicon)&nbsp;·
+      <img src="https://raw.githubusercontent.com/dimensionalOS/dimos/main/assets/readme/tier-stable.svg" width="14" height="14" alt="stable">&nbsp;Ubuntu&nbsp;24.04
+    </td>
+  </tr>
+</table>
 
-The defaults can be found in [`go2.py`](dimos-ar/dimos/ar/robot_profile/go2.py) and [`g1.py`](dimos-ar/dimos/ar/robot_profile/g1.py) if you do not want to use the launcher.
+<sub>
+  <img src="https://raw.githubusercontent.com/dimensionalOS/dimos/main/assets/readme/tier-stable.svg" width="10" height="10" alt="stable"> stable &nbsp;
+  <img src="https://raw.githubusercontent.com/dimensionalOS/dimos/main/assets/readme/tier-beta.svg" width="10" height="10" alt="beta"> beta &nbsp;
+  <img src="https://raw.githubusercontent.com/dimensionalOS/dimos/main/assets/readme/tier-experimental.svg" width="10" height="10" alt="experimental"> experimental
+</sub>
 
-</details>
-
-#### Register inside Spectacles Lens
-
-Open [`lens-studio/spectacles-dimensional-os.esproj`](lens-studio/spectacles-dimensional-os.esproj) in Lens Studio and send the Lens to your Spectacles (Lens with experimental API enabled cannot be published so you need to upload via LS). The <b>Registration Wizard</b> walks you through connecting and locating the robot. Enter the <b>Bridge IP</b> from the launcher when asked.
-
-<p align="center">
-  <img src="assets/specs_dimos_registrationwizard.gif" alt="Registration wizard on Spectacles: connect, scan tag, finish setup" width="480" />
-</p>
-
-Leave the robot standing still and walk around it while looking at the tag. Registration finishes on its own once it has gathered sufficient tag sightings. Keep viewing distance about <b>0.5 - 1.5 meters</b>.
-Alternatively, switch to <b>Manual Placement</b>, where you drag a marker onto the robot by hand - this doesn`t require printing and mounting the tag but yields much lower accuracy and will not support <b>runtime drift correction</b>.
-
-Alignment is rough at first and gets better as the robot moves and more tag sightings are integrated into the world frame calibration.
-
-<a id="system-design"></a>
-
-## System Design
-
-<b>Dimensional OS</b> runs the robot. It owns the connection to the Go2 or G1, builds a map out of the LiDAR, plans routes through that map and handles the navigation. In <b>Agent Mode</b> it also runs the language model behind your voice commands. 
-
-The <b>DimOS AR-Bridge</b> is the main addition of this repo. It streams the robot's position, route and LiDAR over a <b>WebSocket</b> and takes navigation goals and other commands back. It is responsible for aligning both glasses and robot coordinate systems via the mounted AprilTag.
-
-The bridge is designed to be <b>device agnostic</b>. Clients implement [`PROTOCOL.md`](dimos-ar/PROTOCOL.md) as the communication protocol for all messages.
-
-The <b>Spectacles Lens</b> is the reference client. It renders the robot and its route, reads hand gestures, sends camera images the bridge requires for AprilTag based frame alignment and handles speech.
-
-```mermaid
-flowchart LR
-  Robot["Unitree<br>Go2 / G1"]
-
-  subgraph DimOS["Dimensional OS (Mac)"]
-    direction TB
-    Stack["Robot stack<br>connection · mapping · planning · agent"]
-    Bridge["AR-Bridge · dimos-ar<br>world alignment · WebSocket server"]
-    Stack <--> Bridge
-  end
-
-  Lens["Spectacles Lens<br>lens-studio"]
-
-  Robot <-->|"WebRTC / DDS"| Stack
-  Bridge <-->|"WebSocket protocol"| Lens
-```
+<br>
+<br>
 
 <details>
-<summary><strong>Architecture overview</strong></summary>
+<summary><strong>Requirements</strong></summary>
 
-**DimOS AR-Bridge**
+<br>
 
-Python package under `dimos/ar/`, loaded by Dimensional OS as a module. One package per concern:
+Install Git, Git LFS, Python 3.12 and Node 22. Install Git LFS before cloning so the checkout can hydrate the Lens packages, demo media and printable markers.
 
-- `ARBridge` (`bridge/`) is the composition root. It builds the collaborators and fans out the robot's sensor streams. No business logic lives here.
-- `WorldFrameState` (`world_frame/`) holds the committed AR↔robot transform. Registration writes it, telemetry and navigation read it.
-- The remaining packages own one job each: WebSocket server in `network/`, tag detection in `tag_tracking/`, setup in `registration/`, goals in `navigation/`.
-
-```mermaid
-flowchart LR
-  Module["bridge/<br>ARBridge"]
-  Net["network/"]
-  Align["registration/<br>tag_tracking/"]
-  World["world_frame/"]
-  Rest["navigation/ · agent/<br>robot_profile/ · …"]
-
-  Module --> Net
-  Module --> Align
-  Module --> World
-  Module --> Rest
-```
-
-**Spectacles Lens**
-
-Lens Studio project with scripts split into two folders, wired by two scene scripts:
-
-- `ARBridge/` implements [`PROTOCOL.md`](dimos-ar/PROTOCOL.md): WebSocket session, inbound routing, and one client per domain (registration, telemetry, navigation, camera, agent).
-- `App/` is the Spectacles side: UI, presenters, registration wizard, and hand input.
-- `ARBridgeServices` is the composition root. It holds the scene inputs and builds the runtime services.
-- `ARBridgeCoordinator` owns phase and mode. It starts in registration, hands off to runtime, and tears down on disconnect.
-
-Inbound messages land in `AppState`, and the UI reacts to that store rather than to raw messages.
-
-```mermaid
-flowchart LR
-  subgraph App["App/"]
-    Services["ARBridgeServices<br>composition root"]
-    Coord["ARBridgeCoordinator<br>lifecycle"]
-    UI["UI · Robot · Nav · Wizard"]
-  end
-
-  subgraph BridgeLayer["ARBridge/"]
-    Net["Network · Session"]
-    Clients["Domain clients"]
-  end
-
-  Coord --> Services
-  Services --> UI
-  Services --> Net
-  Services --> Clients
+```sh
+git lfs install
+git clone https://github.com/V4C38/spectacles-dimensional-os.git
+cd spectacles-dimensional-os
+git lfs pull
 ```
 
 </details>
 
-<a id="augmented-reality-interface"></a>
+## Capabilities
 
-## Augmented Reality Interface
-
-<p align="center">
-  <img src="assets/specs_dimos_arwalk.gif" alt="Spectacles AR interface with Unitree Go2 outdoors: wrist menu and LiDAR visualization" width="800" />
-</p>
-
-Hold your left palm up to open the <b>wrist menu</b>. Switch between <b>Manual</b> and <b>Agent Mode</b>, restart registration (i.e. re-calibrate the frame alignment), show the <b>debug console</b>, and request <b>emergency stop</b> (will immediately cancel all navigation).
+A **capability** is a function the running stack exposes. ARModule reports the set when a client connects, and the client shows only the controls that are available.
 
 <p align="center">
-  <img src="assets/specs_dimos_wristui.gif" alt="Wrist menu on Spectacles: Manual/Agent mode, LiDAR, registration, debug console, and emergency stop" width="480" />
+  <img src="assets/specs_dimos_arwalk.gif" alt="OpenYAM arm control and motion preview in dimOS AR" width="800" />
 </p>
 
-The <b>LiDAR</b> button in the wrist menu cycles three states: <b>off</b>, <b>obstacles only</b> (filters the point cloud by proximity to the robot bridge-side — performance friendly), and the <b>full point cloud</b> around the robot (performance heavy, can cause glasses to overheat over a long period).
+| Capability | Description | Quadruped | Arm |
+| --- | --- | :---: | :---: |
+| **Localization** | Aligns headset and robot in one shared space | ✓ | ✓ |
+| **Navigation** | Place goals, set heading, preview routes, joystick | ✓ | |
+| **Manipulation** | Move the arm target, preview IK, execute checked plans, gripper | | ✓ |
+| **LiDAR** | Live LiDAR in the room | ✓ | |
+| **Agentic I/O** | Talk or type to the agent, hear and read its replies, see its actions in space | ✓ | |
+| **Emergency Stop** | Stops the robot, always reachable | ✓ | ✓ |
 
-<a id="manual-mode"></a>
+You switch between **Manual** (spatial controls) and **Agent** mode in the main menu.
 
-### Manual Mode
-
-The <b>NavigationMarker</b> is initially attached to the robot and allows the user to drag it at any time. The direction you drag sets the heading it should face when it arrives, as indicated by the arrow. The robot will continuously move towards the marker.
-The yellow path line shown is the real navigation path the planner sends back, rendered in world space. 
-
-
-<a id="agent-mode"></a>
-
-### Agent Mode
-
-Wake word <b>"Robot"</b> activates receival of voice commands. This state is indicated on the Robot Marker by <b>Idle</b> vs <b>Asleep</b> (before wake word detected). <br>
-Speech to text runs on the Spectacles and the transcript goes to a <b>GPT-4o</b> agent on the Mac, which picks from the tools below. The session closes after <b>30 seconds</b> of silence. Say <b>"stop"</b> and the robot stops immediately (same Emergency Stop path as in the wrist UI).
-
-Anything the agent starts looks and behaves exactly like a manually placed navigation goal. You can grab the marker and take over at any point which will override the goal set by the agent immediately.
-
-The agent does respond in a few words on the robot and in the debug console. It would be possible to implement TTS into the Lens if needed. It will assume reasonable defaults when user commands are unspecific.
-
-| Tool | What it does |
-|------|--------------|
-| `relative_move` | Walk or turn by an amount relative to where the robot is now |
-| `navigate_to_user` | Come to you, using the position of your headset |
-| `get_user_pose` | Find out where you are standing and which way you face |
-| `cancel_navigation` | Emergency-stop the robot and clear the current goal |
-| `place_marker` | Leave a marker floating in the room |
-| `draw_line` | Draw a line between two points in the room |
-| `clear_annotation` | Remove a marker or line it drew earlier |
-
-> [!NOTE]
-> Agent Mode needs `OPENAI_API_KEY` set in the launcher and an internet connection on the Mac.
-
-<a id="pose-drift"></a>
-
-## Pose Drift
-
-<p align="center">
-  <img src="assets/specs_dimos_drift.gif" alt="Runtime pose drift: AR robot marker and path slowly misalign as the Go2 walks" width="800" />
-</p>
-
-During fast movements (as shown in the GIF above) the <b>RobotMarker</b> can lag behind the real robot position, but will quickly recover when the velocity reduces (i.e. coming to a hold). Drift is also directly proportional to travelled distance and as a function of network quality. The amount of drift varies but is approx. <b>25 cm</b> at a total travel distance of <b>5 m</b>.
-
-The cause is <b>inconsistent odometry data</b> from the robot itself. In simple terms, the robot estimates its current world pose by adding up how far it has moved, and on Unitree hardware those numbers are not consistent, so small errors accumulate over time and distance.
-
-The bridge corrects for this whenever it gets a valid camera frame at the <b>AprilTag</b>. It compares where the tag really is against where the robot reports to be and corrects the alignment to match the observation. Between those corrections the error grows again.
-
-> [!NOTE]
-> Expect drift to accumulate over long distance walks - it is automatically corrected when the April Tag is sighted by the glasses camera.
 <details>
-<summary><h3>Development &amp; Troubleshooting</h3></summary>
+<summary><strong>Provided Blueprints</strong></summary>
 
-Run the full CI suite before opening a PR. It covers both sides and mirrors what GitHub Actions runs.
+<br>
 
-```bash
-./launcher/scripts/run-ci.sh
+A blueprint is a dimOS composition of robot, planning and ARModule.
+
+Run one with `dimos run dimos-ar.<name>`, or pick it in the launcher.
+
+| Blueprint | Robot | What it runs |
+| --- | --- | --- |
+| `unitree-go2-ar` | Unitree Go2 | Navigation, LiDAR and localization |
+| `unitree-go2-ar-agentic` | Unitree Go2 | Same, plus the LLM agent |
+| `openyam-ar-planner` | OpenYAM | Planning, execution and gripper |
+
+</details>
+
+## Setup
+
+<details>
+<summary><strong>Via launcher (recommended)</strong></summary>
+
+<br>
+
+The launcher is a browser app for setting up dimOS and running a robot with AR controls. A **blueprint** is a preset for what to run, such as Go2 navigation or OpenYAM arm control.
+
+<p align="center">
+  <img src="assets/launcher.png" alt="dimOS launcher ready to start the Unitree Go2 AR example recording, with the complete setup and Run blueprint controls visible" width="800" />
+</p>
+
+On macOS, double-click [`Start Launcher.command`](launcher/Start%20Launcher.command). You can also run this from the repository folder.
+
+```sh
+./launcher/scripts/start-launcher.sh
 ```
 
-Python tests on their own, using the Dimensional OS environment:
+1. Open [the launcher](http://127.0.0.1:8790). Under **dimOS install**, choose **Download from GitHub** and click **Install**, or select your existing dimOS folder.
+2. Under **dimOS setup**, pick a blueprint. Under **Robot source**, select your device.
+3. For a live robot, open **Localization** and choose how the headset should align with the robot. Use a **printed AprilTag on the robot**, a previously scanned room with VPS, or both. See the [localization guide](#localization-alignment). If you chose the agent blueprint, enter your OpenAI API key under **Agent**.
+4. Click **Run blueprint**. On a headset connected to the same network, open the displayed **WebXR URL** or enter the host IP and PIN in the Spectacles Lens.
 
-```bash
-cd dimos-ar
-/path/to/dimos/.venv/bin/python3 -m pytest
+> ⓘ **Try it without a robot.** Select **Simulated Hardware** under **Robot source** to use the Go2 demo recording or the OpenYAM simulator.
+
+</details>
+
+<details>
+<summary><strong>Via command line</strong></summary>
+
+<br>
+
+From the repository folder, run `./launcher/scripts/setup.sh` to install dimOS and the AR extension, or to set up an existing dimOS installation. Then run `./launcher/scripts/start.sh` and choose a blueprint from the menu.
+
+To start a Go2 directly, connect it to the same network as the dimOS computer and replace the example IP with your robot's address.
+
+```sh
+./launcher/scripts/start.sh --blueprint unitree_go2_ar --robot-ip 192.168.1.10
 ```
 
-Lens tests on their own. These are plain TypeScript and do not need Lens Studio:
+Use `--robot-ip simulated` to play the Go2 example recording without a robot. For OpenYAM, add `--manipulation` when running setup. **A physical OpenYAM needs a Linux computer** with [SocketCAN configured](dimos-ar/dimos/ar/manipulation/README.md#runtime-and-setup). To run the agent blueprint from the terminal, set `OPENAI_API_KEY` first.
 
-```bash
-cd lens-studio/Tests
-npm test
+</details>
+
+## Localization (Alignment)
+
+Headset tracking, robot odometry and arm kinematics use different coordinate systems. **Localization** aligns them in one shared **map** frame, so robot poses, routes and LiDAR line up with the real room, and goals you place land where you see them.
+
+A **frame** is a coordinate system with an origin and axes. The **body frame** moves with the robot. **Odometry** estimates how the robot has moved since it started tracking, and **odom** is the frame it uses for that estimate. The **map frame** is the shared reference for positions in the room.
+
+<p align="center">
+  <img src="assets/localization_concept.svg" alt="Two headset tracking frames, robot odometry frame and robot body frame aligned with the shared map" width="800" />
+  <br />
+  <sub>Shared map, robot odometry frame and headset tracking frame.</sub>
+</p>
+
+<p align="center">
+  <img src="assets/localization_exchange.svg" alt="ARModule aligns the headset tracking frame and robot odometry frame with the shared map, using headset and dimOS observations." width="800" />
+  <br />
+  <sub>ARModule localizes headset and robot; dimOS executes.</sub>
+</p>
+
+> ⓘ **Policy.** AprilTag and VPS can work together. Tag localization succeeds without VPS; later VPS registration can adopt the scanned map once.
+
+<details>
+<summary><strong>Fiducial marker on the robot</strong></summary>
+
+<br>
+
+<p align="center">
+  <img src="assets/localization_fiducial.svg" alt="AprilTag alignment for a mobile robot and a fixed arm, including the arm base and end-effector frames" width="1000" />
+  <br />
+  <sub>AprilTag alignment: mobile robot and fixed arm.</sub>
+</p>
+
+The shared map initially matches odom. **A tag fixed to the robot aligns the headset tracking frame** with that map. A mobile robot’s body frame moves within odom; a stationary arm has a fixed `base` frame and a moving `gripper_tip` frame, computed from joint feedback.
+
+Configure `marker_id`, `size_m` (black-square edge) and the marker’s `position` / `orientation` relative to the robot base. Prints are in [`assets/markers/`](assets/markers/).
+
+Set them in the launcher, or as `armodule.fiducial_marker_mounts` in `~/.config/dimos/config`. Go2 defaults to marker 0 with a 56 mm black-square edge (70 mm full print). OpenYAM’s CLI blueprint requires an explicit localization provider and marker mount; the launcher supplies its preset.
+
+<p align="center">
+  <img src="assets/specs_dimos_go2tagmount.jpg" alt="Default fiducial marker mount on Unitree Go2" width="400" />
+  <br />
+  <sub>Default Go2 marker mount.</sub>
+</p>
+
+</details>
+
+<details>
+<summary><strong>VPS (Visual Positioning System)</strong></summary>
+
+<br>
+
+<p align="center">
+  <img src="assets/localization_vps.svg" alt="Headset and robot camera localizing against the same scanned VPS map" width="800" />
+  <br />
+  <sub>Headset and robot align with map (VPS).</sub>
+</p>
+
+**VPS registers camera observations against a scanned visual map**. Its first connected registration can adopt that map as the shared reference; existing content stays in place physically. Later fixes update alignment beneath that reference.
+
+For a saved dimOS LiDAR map on Go2, set **dimOS saved map** under Localization. Enter a dimOS keyframe map name or browse to a `.map.db` file. Enable Fiducial marker or VPS for headset localization. The launcher configures `armodule.localization.native_map_file` and `pgovoxelmapper.map_file` together. Set both when using the CLI. For a legacy `.pc2.lcm` point cloud, record a keyframe map with the native `unitree-go2-map` blueprint or clear **dimOS saved map** to start with live mapping. dimOS registers odometry in the saved map and ARModule connects that reference to the shared map. LiDAR and VPS maps have separate origins until registered.
+
+| Provider | Status |
+| --- | --- |
+| [MultiSet](https://www.multiset.ai) | <img src="https://raw.githubusercontent.com/dimensionalOS/dimos/main/assets/readme/tier-stable.svg" width="12" height="12" alt="stable"> stable |
+
+MultiSet takes a **client ID**, **client secret** and **map code**.
+
+Set them in the launcher, or export `MULTISET_CLIENT_ID` and `MULTISET_CLIENT_SECRET` and add `{"type":"vps","map_code":"…"}` to `armodule.localization.providers` in `~/.config/dimos/config`.
+
+</details>
+
+## ARModule
+
+A dimOS **module** is a component that does one job, such as reading a camera or planning a route. Modules exchange typed messages through input and output streams, and a **blueprint** connects those streams into a working robot application. [dimOS modules guide](https://github.com/dimensionalOS/dimos/blob/main/docs/usage/modules.md)
+
+**ARModule** is an add-on module that connects a dimOS blueprint to the SPECS and WebXR clients. It sends robot poses, sensor data, and planned paths to the headset, and passes actions such as navigation goals and arm targets back to dimOS.
+
+```mermaid
+flowchart LR
+  Robot["Robot"] <--> dimOS["dimOS<br>hardware · sensors · planning · execution"]
+  dimOS <--> ARModule["ARModule<br>localization · sessions · interaction authority"]
+  ARModule <-->|"WebSocket control + bulk"| Core["ClientCore"]
+  Core <--> WebXR["WebXR"]
+  Core <--> Specs["SPECS"]
 ```
 
-### Troubleshooting
+In the graph, dimOS handles hardware, planning, and execution. ARModule **aligns the headset and robot in a shared map** so paths, points, and targets appear in the right place. It also manages client connections and coordinates control when several people connect to the same robot.
 
-| Symptom | Things to try |
-|---------|----------------|
-| Lens cannot connect | Check that Spectacles and the Mac are on the same WiFi and that you typed the Bridge IP from the launcher, not `127.0.0.1`. |
-| AprilTag not detected | Get closer, improve the lighting, keep walking around the robot, and check that the tag printed at full size. |
-| Drift after registration | Expected, see [Pose Drift](#pose-drift). Look at the tag while the robot stands still so the bridge can correct itself. |
-| Navigation unavailable | The bridge log reports which capabilities the robot advertised. G1 navigation needs the Unitree DDS packages in the DimOS environment. |
-| Agent does not respond | Check that `OPENAI_API_KEY` is set in the launcher and that the Mac has internet. |
-| Wake word ignored | Turn on the debug console and watch line 7 to see what was transcribed, and check that you are in Agent Mode. |
-| Robot does not move | Registration has to be finished and the robot connected. The agent reply on line 8 turns red or yellow when something failed. |
+> ⓘ **One robot per ARModule.** Multiple headsets can connect to the same ARModule instance, which serves one robot on port **8787**.
+
+<details>
+<summary><strong>Package layout and protocol</strong></summary>
+
+<br>
+
+The package lives in [`dimos-ar/dimos/ar/`](dimos-ar/dimos/ar/). After the module surface, folders follow the capability order above.
+
+| Package | Responsibility |
+| --- | --- |
+| [`module.py`](dimos-ar/dimos/ar/module.py) | dimOS composition and In/Out surface |
+| `websocket/` | Client sessions, control and bulk transport |
+| `replication/` | Shared state across clients and who holds editing control |
+| `localization/` | Shared-map alignment: AprilTag, VPS and native-map registration |
+| `navigation/` | Goals, route previews, joystick |
+| `manipulation/` | Arm planning and execution |
+| `sensors/` | LiDAR and sensor presentation |
+| `robot/` | Robot state, agent mode, Emergency Stop |
+
+The protocol uses two WebSocket lanes: **control** for state, editing control and commands, and **bulk** for LiDAR, navigation maps, images, models and trajectories. The map is streamed only while a client has it open; unchanged grid data is reused after acknowledgement while pose and route updates continue.
+
+</details>
+
+## Clients
+
+ARModule uses this protocol to communicate with its clients. The SPECS and WebXR clients implement it and provide the interface and interactions for controlling robots in AR.
+
+### ClientCore
+
+[ClientCore](clients/core/src/) is the shared TypeScript layer: protocol, sessions, localization, navigation and manipulation. WebXR imports its source directly; SPECS uses the exported `DimOSARClient.lspkg`. Each client adds only its own input and rendering.
+
+> ⓘ **Colocated Multiplayer.** Several clients can be connected at the same time, including a mix of SPECS and WebXR. They share goals, routes and arm targets in the shared map frame.
+
+<details>
+<summary><strong>SPECS</strong></summary>
+
+<br>
+
+SPECS is a **native Spectacles Lens written in TypeScript** as a Lens Studio project. It uses [ClientCore](clients/core/src/) for communication with ARModule and shared robot controls. The Spectacles Interaction Kit (SIK) handles hand input, and the Spectacles UI Kit supplies the panels and controls.
+
+> ⓘ **Rendering on Spectacles.** The Lens has lower visual fidelity than WebXR and displays up to 1,000 LiDAR points. Lower the point limit in **Capabilities** to reduce rendering load.
+
+<p align="center">
+  <img src="assets/specs_golden_menu.png" alt="SPECS main menu in Agent mode" width="48%" />
+  <img src="assets/specs_golden_nav.png" alt="SPECS arm planning preview with the OpenYAM robot" width="48%" />
+</p>
+
+After fetching the project files with Git LFS, open the [Lens Studio project](clients/specs/spectacles-dimensional-os.esproj) in **Lens Studio 5.15.4**. Send the Lens to your Spectacles, then connect using the host IP and PIN shown in the launcher.
+
+</details>
+
+<details>
+<summary><strong>WebXR</strong></summary>
+
+<br>
+
+WebXR is the browser client for **Meta Quest 3 and Quest 3S**. It uses Three.js for 3D rendering, XR Blocks for spatial input and UI, and ClientCore for shared robot controls. You can use **hand tracking or Touch controllers** to operate the panels, place robot goals, and interact with the map. The Quest headsets have more rendering headroom than Spectacles, so this client can draw denser LiDAR and more detailed overlays. [XR Blocks](https://github.com/google/xrblocks) · [ClientCore](clients/core/src/)
+
+> ⓘ **Adding a headset.** For a headset with compatible WebXR and camera access, add a profile with measured camera intrinsics so ARModule can localize from its camera images. [Headset calibration guide](clients/webxr/CALIBRATION.md)
+
+<p align="center">
+  <img src="assets/webxr_golden_menu.png" alt="WebXR main menu and map with a Quest controller" width="48%" />
+  <img src="assets/webxr_golden_nav.png" alt="WebXR navigation path and goal with LiDAR around the Go2" width="48%" />
+</p>
+
+Start a blueprint in the launcher, then open its **WebXR URL** in the Quest browser and follow the setup prompts. For local development, run the web client and ARModule on the same computer. [WebXR setup guide](clients/webxr/README.md)
 
 </details>
 
 ## Contributing
 
-Contributions, ideas and bug reports are welcome. If you are changing something that crosses between the bridge and the Lens, read [`CONTRIBUTING.md`](CONTRIBUTING.md) first, especially the rules on keeping the protocol in sync.
+Contributions, robot integrations and bug reports are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).
 
-## License
+<details>
+<summary><strong>Development</strong></summary>
+
+<br>
+
+Run the full gate once per change set ([policy](AGENTS.md#commit--pull-request-guidelines)):
+
+```sh
+./launcher/scripts/run-ci.sh
+```
+
+Protocol changes update `PROTOCOL.md`, `websocket/protocol.py` and ClientCore's `protocol.ts` together. Test output goes to the ignored `Review Data/` folder; the latest golden videos are `Review Data/webxr_golden-path.mp4` and `Review Data/specs_golden-path.mp4`.
+
+PRs should explain behavior changes, report validation, and include captures for visual changes.
+
+</details>
+
+<br>
 
 MIT License, see [LICENSE](LICENSE).

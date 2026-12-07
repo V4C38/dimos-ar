@@ -1,112 +1,60 @@
-# Contributing — spectacles-dimensional-os
+# Contributing
 
-This monorepo has two main parts:
+## Start here
 
-| Part | Path | Role |
-|------|------|------|
-| **dimos-ar** | [`dimos-ar/`](dimos-ar/) | Platform-agnostic WebSocket bridge on top of DimOS (`ARBridge`, protocol, robot profiles) |
-| **Spectacles Lens** | [`lens-studio/`](lens-studio/) | Lens Studio client — setup wizard, runtime HUD, navigation, robot visuals |
+Use Python 3.12 and Node 22 (`nvm use`). Install Git LFS and ffmpeg/ffprobe. Follow the [README](README.md) for setup and choose the dimOS environment explicitly. Import installed dimOS; upstream changes belong in separate PRs.
 
-The cross-platform contract is [`dimos-ar/PROTOCOL.md`](dimos-ar/PROTOCOL.md) (currently **v16**). The Mac runs the WebSocket server on port **8787**; Spectacles connects as a client.
+## Ownership and structure
 
-Open the Lens project from [`lens-studio/spectacles-dimensional-os.esproj`](lens-studio/spectacles-dimensional-os.esproj), **not** the repo root.
+- `dimos-ar/dimos/ar/`: ARModule and platform-independent server collaborators; tests are colocated.
+- `clients/core/src/`: portable ClientCore, consumed directly by WebXR and exported for Specs. Keep Lens/Three.js APIs out. Core tests live in `clients/core/tests/`.
+- `clients/specs/Assets/Scripts/DimOSSpecsClient/`: Specs composition, input, and rendering. Keep tests outside Assets.
+- `clients/webxr/src/`: WebXR composition, input, and rendering.
+- `launcher/`: setup and owned-process lifecycle; profile calibration is independent of source selection.
 
-## Before you open a PR
+Give each runtime concern one mutable owner. Expose facts through that owner and derive presentation; avoid mirrored lifecycle flags. Keep platform mechanisms in hosts. Use descriptive role names such as Controller, Presenter, View, and Renderer.
 
-```bash
-./launcher/scripts/run-ci.sh
-```
+Group related helpers and classes in cohesive feature modules; a separate owner does not require a separate file. Name a class-owned file after its main class, or use the feature name for a multi-export module. Preserve independent instances, initialization order, and lifecycle boundaries when consolidating. Keep SDK-free geometry and resource helpers below platform views. Give Specs host modules distinct names from Core modules, and verify actual native startup after moves: TypeScript compilation and mocked host tests alone do not prove runtime import resolution. New script metadata must have unique defining metadata, asset-data, primary-asset and component IDs; checking only PrimaryAsset misses native importer collisions. Preserve every identity of existing assets.
 
-This runs `dimos-ar` (ruff, mypy, pytest) and `lens-studio/Tests` (Vitest), matching [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+Open Lens Studio from `clients/specs/spectacles-dimensional-os.esproj`. Manipulate scenes through Lens MCP, never hand edit them. Preserve asset metadata identities. The production Integration Test Harness must retain Auto Run false; Use the [native review workflow](clients/specs/tools/README.md) for temporary scenarios and production handoff.
 
-Do **not** run it inside the Cursor agent sandbox — DimOS logging writes under
-`~/.local/state/dimos/logs/`, and sandboxed runs fail with
-`PermissionError: [Errno 1] Operation not permitted`. Use a normal terminal, or
-ask the agent to run with unrestricted (`all`) permissions.
+The [protocol](dimos-ar/PROTOCOL.md) is canonical: update it, Python protocol, and Core protocol together when changing messages. dimOS owns hardware, planning, execution, and measured feedback; AR owns sessions, authority, coordinate conversion, and presentation. Keep native stop/feedback safeguards until tested upstream equivalents exist.
 
-## Scene wiring
+CI installs the exact source revision in `.dimos-revision`, rather than relying on package version metadata. Run the official mock manipulation contract before changing that baseline. Declare custom-model gripper joints explicitly; joint type alone does not identify a gripper.
 
-Wire cross-tree references on [`ARBridgeServices`](lens-studio/Assets/Scripts/App/ARBridgeServices.ts) (`bridgeSession`, `frameCaptureController`, `robotMarker`, `pointCloudRenderer`, `navigationMarkerPrefab`). Point `ARBridgeCoordinator` at `ARBridgeServices`; point `RegistrationWizard` and `UIManager` at `ARBridgeCoordinator`. On `UIManager`, also wire `mainUIFrame`, `registrationWizard`, and `wristMenuRoot` (required for the Spectacles wrist menu).
+### Small dimOS upstream candidates
 
-Do **not** edit `.scene` files by hand. Use the Lens Studio MCP tools for scene-object investigation and manipulation.
+The existing planner adapter documents why it uses the installed module initialization with an AR subclass. The OpenYAM integration notes similarly keep the adapter local to this repository. Any upstream cleanup goes in a separate dimOS PR.
 
-## Lens architecture
+- **Go2 connection construction.** Extract the stock `GO2Connection` constructor's connection factory call into a protected method whose default delegates to the same installed factory. This gives the AR adapter an override without duplicating configuration, camera metadata, or lifecycle initialization. Add a test for the default factory and for a subclass-supplied resource. Keep existing native blueprints and startup behavior.
+- **Unitree LAN signaling.** Propose a small change in the WebRTC SDK to give its synchronous LAN HTTP requests explicit connect and read deadlines and expose the failure through the existing signaling API. Verify delayed and failed replies on the existing paths. This alone does not guarantee a hard wall-clock deadline on a trickling response. Keep the local subprocess until cancellation can be proven.
 
-**Scene entry scripts**
+Those interfaces are the small upstream seams. Headset status, AR alignment policy, and the launcher connection list belong in this repository.
 
-| Script | Role |
-|--------|------|
-| [`ARBridgeServices.ts`](lens-studio/Assets/Scripts/App/ARBridgeServices.ts) | Composition root — `@input`s and plain runtime service instances |
-| [`ARBridgeCoordinator.ts`](lens-studio/Assets/Scripts/App/ARBridgeCoordinator.ts) | Phase/mode lifecycle, disconnect teardown |
-| [`RegistrationWizard.ts`](lens-studio/Assets/Scripts/App/Registration/RegistrationWizard.ts) | Connect → register → hand off to runtime |
-| [`UIManager.ts`](lens-studio/Assets/Scripts/App/UI/UIManager.ts) | HUD from derived app state |
+## State and shared behavior
 
-**Bridge layer** (`lens-studio/Assets/Scripts/ARBridge/`)
+Keep observations recursively readonly, including tuple and array members. Owners may retain stable references; consumers copy only when they need mutable working data. Do not clone whole session views each frame or cast away readonly contracts.
 
-| Module | Role |
-|--------|------|
-| `Network/` | `ARBridgeSession`, `WebSocketTransport`, `InboundProcessor`, `Protocol.ts` |
-| `Session/InboundRouter` | Fan-out inbound signals to domain clients |
-| `Registration/RegistrationClient` | Single owner of bridge registration session |
-| `Navigation/NavigationClient` | Goal send/cancel, nav status |
-| `Telemetry/`, `Status/`, `Camera/` | Pose, bridge status, capture lifecycle |
+ClientCore owns protocol/session facts, localization capture and submission, replicated authority, navigation intent, manipulation intent and shared presentation decisions. Hosts own SDK input, camera/media access, scene objects, materials and resource disposal. Native following tokens and collaboration leases are separate lifecycles; pending RPCs belong to the request ledger rather than mirrored flags in presentation.
 
-**Operating modes** (runtime, after registration): `manual` and `agent` both keep the navigation UI armed (marker, path, cancel). Goal provenance is `nav_status.goal.source` (`user` \| `agent`). `registrationMode` disarms navigation.
+Use shared spatial math, pose history and presentation projections instead of reimplementing them in each host. Keep units and coordinate conventions explicit at adapter boundaries. Optical world-basis transforms differ from object-pose basis changes. Preserve platform calibration and freshness policies as named inputs rather than hidden branches or copied algorithms.
 
-## Runtime HUD
+Backend controllers own application policy; ARModule wires dimOS services and stream adapters. Native safety/admission checks remain at every trust boundary even when their pure validation primitives are shared. A timeout does not prove native work has stopped. Keep blocking hardware effects outside synchronized state transitions and fence completion by operation/source identity.
 
-- **Editor:** after registration, `UIManager` shows MainUI as a floating panel.
-- **Spectacles:** MainUI is hidden until the user shows their palm; `WristMenuController` interpolates the panel toward `wristMenuRoot` while `PalmGestureGate` debounces show/hide.
-- **Debug mode:** `MainMenuView` exposes a toggle wired to `AppState.debugMode`. When enabled, `RobotMarker` shows direction overlays and `UILogger` streams diagnostics into the on-device log panel, including a dedicated camera capture status line driven by derived `CameraCaptureState`.
-- **Restart registration:** MainUI "Restart" calls back into `RegistrationWizard`, which re-enters registration via `ARBridgeCoordinator.enterRegistration()`.
+Launcher process sessions own their children, readiness and generated configuration. Async UI requests must check selection identity before publishing either success or failure. Shared blueprint/default metadata has one canonical source; frontend gating never replaces backend admission.
 
-## Runtime camera capture
+When extracting an owner, migrate its callers, teardown paths and test fixtures together. Prefer real owners with fake ports over partial objects populated through private fields. Cover valid overlapping lifecycles explicitly; a single phase enum must not erase independent safety, request, execution or presentation facts.
 
-Ownership (do not duplicate lifecycle elsewhere):
+## Core package workflow
 
-| Component | Owns |
-|-----------|------|
-| `CameraCaptureSession` | Capture intent (`obsBudget`), gate debounce, `beginCameraCapture` / `endCameraCapture` |
-| `FrameCaptureController` | `deriveCameraCapture`, `applyCapture`, `DeviceCameraStream` start/stop |
-| `CameraClient` | `camera_info`, JPEG pipeline, ACK-gated cadence |
-| `StatusClient` | Inbound `capture_policy` |
-| `WorldFrameRefiner` / `SimilarityAligner` (bridge) | `CaptureEpisodeState`; sets `capturing_budgeted_complete` on the frame ACK |
+Edit Core only in `clients/core/src/`. Run `python3 clients/specs/tools/core_package.py sync` after changes to update `clients/specs/Packages/DimOSARClient.lspkg` through Lens Studio 5.15. Its authoring project lives outside the repo at `~/Library/Caches/dimos-clientcore-package/`. `check` verifies archive contents without an editor. Divergence fails Specs checks only; Core/WebXR continue testing raw source. Specs host tests consume extracted package code without a raw-source fallback.
 
-Runtime arming uses **pose speed** from `TelemetryClient`, not `nav_status`. The bridge sends `capture_policy` after the first `camera_info`; the Lens must not use hardcoded gate defaults at runtime. Gate failure while intent remains active yields `waiting`; capture ends on `capturing_budgeted_complete`, registration end, or disconnect.
+## Validation
 
-## App-layer naming (`lens-studio/Assets/Scripts/App/`)
+Follow [AGENTS.md](AGENTS.md#commit--pull-request-guidelines) for validation frequency and follow-up exceptions. Run `./launcher/scripts/run-ci.sh` once at the final checkpoint for the completed change set. It includes Python lint/type/unit checks, launcher checks, Core and Specs tests, WebXR tests/build, tooling tests, the official mock manipulation contract, and complete browser integration. Use an unrestricted terminal because dimOS logs outside the repository. Report the checks actually completed and any remaining limits.
 
-Same suffix = same role across feature modules.
+For native changes, follow [native testing](clients/specs/tools/README.md). TypeScript compilation does not prove Preview rendering or scene wiring. Browser transport shims do not prove native Specs input. Keep evidence provenance intact and distinguish simulated results from physical tests. Restore production source, verify Auto Run false and no Review fixtures, and check compiler-cache correspondence before handing back for hardware validation.
 
-| Suffix | Role |
-|--------|------|
-| **`*Presenter`** | Domain/app state → scene visuals (prefab lifecycle, drives views/renderers) |
-| **`*Flow`** | Multi-step wizard lifecycle (`RegistrationFlow`) |
-| **`*Placement`** / feature **`*Controller`** | Ongoing feature shell: state machine, bridge I/O (`NavigationController`) |
-| **`*View`** / **`*UiView`** | HUD or prefab visual binding; no domain logic |
-| **`*Renderer`** | World drawing (lines, point clouds) |
-| **`*Controller`** (input) | User input only (`GroundPlacement`) |
-| **`App/Utilities/`** | Cross-cutting helpers (`AnimationUtilities`, `Utilities.ts`) |
+## Pull requests
 
-## Protocol changes
-
-When the WebSocket contract changes, update in the same change:
-
-- `dimos-ar/dimos/ar/network/protocol.py`
-- `dimos-ar/PROTOCOL.md`
-- `lens-studio/Assets/Scripts/ARBridge/Network/Protocol.ts`
-
-Never edit DimOS source — import from the installed `dimos` package. Keep `dimos-ar/dimos/ar/` platform-agnostic; Spectacles-specific code stays under `lens-studio/`.
-
-## Tests
-
-```bash
-# Lens (Vitest)
-cd lens-studio/Tests && npm test
-
-# Bridge (DimOS .venv)
-cd dimos-ar
-/path/to/dimos/.venv/bin/python3 -m pytest
-```
-
-Vitest covers unit files under `lens-studio/Tests/unit/` (protocol, `AppState`, `InboundRouter`, registration, navigation, camera lifecycle, and related utilities). Do not put `*.test.ts` under `lens-studio/Assets/`.
+Describe the concrete problem and resulting behavior, link issues, report validation, and include images for visual changes. Keep changes organized by owning concern. Do not commit or push after a failed or unavailable gate unless explicitly authorized to skip it.

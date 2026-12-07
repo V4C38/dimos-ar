@@ -1,10 +1,67 @@
 #!/usr/bin/env bash
 # Shared shell helpers for launcher/scripts/setup.sh and launcher/scripts/start.sh.
 # Source this file; do not execute directly.
+print_color() {
+  local fd="$1" color="$2" message="$3"
+  case "${DIMOS_AR_FORCE_COLOR:-}" in
+    ""|0|false|FALSE|False)
+      if [[ ! -t "${fd}" ]]; then printf '%s\n' "${message}" >&"${fd}"; return; fi
+      ;;
+  esac
+  printf '\033[%sm%s\033[0m\n' "${color}" "${message}" >&"${fd}"
+}
+
 python_has_dimos() {
   local py="${1:-}"
   [[ -n "${py}" && -x "${py}" ]] || return 1
   "${py}" -c "import dimos" >/dev/null 2>&1
+}
+
+# uv environments do not necessarily include pip. Install into the selected
+# interpreter without requiring pip to have been seeded when it was created.
+python_pip_install() {
+  local py="$1"
+  shift
+  if "${py}" -m pip --version >/dev/null 2>&1; then
+    "${py}" -m pip install "$@"
+  elif command -v uv >/dev/null 2>&1; then
+    uv pip install --python "${py}" "$@"
+  else
+    "${py}" -m ensurepip --upgrade
+    "${py}" -m pip install "$@"
+  fi
+}
+
+# Prints missing | stale | installed. Exit 0 only when dimOS can discover
+# dimos-ar blueprints via the dimos.blueprints entry points (import alone
+# is not enough — a stale editable install can import dimos.ar with empty
+# metadata).
+python_dimos_ar_status() {
+  local py="${1:-}"
+  [[ -n "${py}" && -x "${py}" ]] || {
+    printf '%s\n' "missing"
+    return 1
+  }
+  "${py}" - <<'PY'
+try:
+    import dimos.ar  # noqa: F401
+except ImportError:
+    print("missing")
+    raise SystemExit(1)
+from importlib.metadata import entry_points
+
+names = {ep.name for ep in entry_points(group="dimos.blueprints")}
+if {"unitree-go2-ar", "unitree-go2-ar-agentic", "openyam-ar-planner",
+    "unitree-go2-ar-replay", "openyam-ar-replay"} <= names:
+    print("installed")
+    raise SystemExit(0)
+print("stale")
+raise SystemExit(1)
+PY
+}
+
+python_has_dimos_ar() {
+  python_dimos_ar_status "${1:-}" >/dev/null
 }
 
 # Resolve a path to an absolute form without ".." segments (for UI / logs).
@@ -25,29 +82,6 @@ resolve_abs_path() {
     return 0
   fi
   printf '%s\n' "${p}"
-}
-
-# True when DimOS is an editable/source install that ships native module trees
-# (FastLio2 cpp/ + RayTracingVoxelMap rust/). PyPI wheels omit these dirs, so
-# G1's nav stack cannot build native binaries from a wheel-only install.
-dimos_has_native_source() {
-  local py="${1:-}"
-  [[ -n "${py}" && -x "${py}" ]] || return 1
-  "${py}" - <<'PY' >/dev/null 2>&1
-import inspect
-import pathlib
-
-try:
-    from dimos.hardware.sensors.lidar.fastlio2 import module as f
-    from dimos.mapping.ray_tracing import module as r
-except Exception:
-    raise SystemExit(1)
-
-fd = pathlib.Path(inspect.getfile(f)).resolve().parent
-rd = pathlib.Path(inspect.getfile(r)).resolve().parent
-ok = (fd / "cpp").is_dir() and (rd / "rust").is_dir()
-raise SystemExit(0 if ok else 1)
-PY
 }
 
 find_dimos_python() {
@@ -74,6 +108,14 @@ find_dimos_python() {
     "${root}/../../dimos/.venv/bin/python3"
     "${root}/dimos-ar/.venv/bin/python3"
   )
+
+  # Also search ordinary project folders below the user's home directory. dimOS
+  # installs are often kept beside this repository, under a user-chosen parent.
+  if [[ -n "${HOME:-}" ]]; then
+    candidates+=("${HOME}"/*/.venv/bin/python3 "${HOME}"/*/.venv/bin/python)
+    candidates+=("${HOME}"/*/*/.venv/bin/python3 "${HOME}"/*/*/.venv/bin/python)
+    candidates+=("${HOME}"/*/*/*/.venv/bin/python3 "${HOME}"/*/*/*/.venv/bin/python)
+  fi
 
   for py in "${candidates[@]}"; do
     if python_has_dimos "${py}"; then
@@ -107,8 +149,8 @@ Tried:
 
 Fix one of these, then retry:
   - Set DIMOS_PYTHON=/path/to/dimos/.venv/bin/python3
-  - Run ./launcher/scripts/setup.sh and point it at your DimOS install
-  - Install dimos-ar into your DimOS venv manually:
+  - Run ./launcher/scripts/setup.sh and point it at your dimOS install
+  - Install dimos-ar into your dimOS venv manually:
       cd "${root}/dimos-ar" && /path/to/dimos/.venv/bin/python3 -m pip install -e ".[dev]"
 EOF
 }
@@ -117,8 +159,41 @@ detect_lan_ip() {
   local iface=""
   local ip=""
   local candidate=""
+  local probe_python="${DIMOS_PYTHON:-${PYTHON:-}}"
 
-  iface="$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')"
+  # The UDP connect only asks the OS for its default-route source address;
+  # it sends no packets and works on both Linux and macOS.
+  if [[ -z "${probe_python}" ]]; then
+    probe_python="$(command -v python3 2>/dev/null || true)"
+  fi
+  if [[ -n "${probe_python}" ]]; then
+    ip="$("${probe_python}" - <<'PY' 2>/dev/null || true
+import socket
+
+try:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.connect(("8.8.8.8", 80))
+        address = sock.getsockname()[0]
+        if address and not address.startswith("127."):
+            print(address)
+except OSError:
+    pass
+PY
+)"
+    if [[ -n "${ip}" ]]; then
+      printf '%s\n' "${ip}"
+      return 0
+    fi
+  fi
+
+  # Native fallbacks for machines without an available Python route probe.
+  ip="$(ip -4 route get 8.8.8.8 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="src") {print $(i+1); exit}}' || true)"
+  if [[ -n "${ip}" ]]; then
+    printf '%s\n' "${ip}"
+    return 0
+  fi
+
+  iface="$(route -n get default 2>/dev/null | awk '/interface:/{print $2}' || true)"
   if [[ -n "${iface}" ]]; then
     ip="$(ipconfig getifaddr "${iface}" 2>/dev/null || true)"
     if [[ -n "${ip}" ]]; then
