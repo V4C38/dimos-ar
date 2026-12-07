@@ -39,6 +39,7 @@ from dimos.ar.navigation.map_feed import NavigationGeometry, NavigationMapFeed
 from dimos.ar.navigation.preview import NavigationPreviewService, PreviewPlanner
 from dimos.ar.navigation.types import NavGoalRequest, NavJoystickRequest, NavState
 from dimos.ar.numeric import quaternion_yaw
+from dimos.ar.pose_recorder import PoseRecorder
 from dimos.ar.replication.controller import InteractionController, InteractionPorts
 from dimos.ar.replication.interaction import (
     InteractionKind,
@@ -84,7 +85,6 @@ from dimos.ar.websocket.protocol import (
     StateSnapshot,
     TimeSync,
     UserMessageRequest,
-    encode_pose,
     encode_state,
     encode_text,
     navigation_payload,
@@ -247,6 +247,7 @@ class ARModule(Module):  # type: ignore[misc]
     _manipulation: ARManipulationSpec | None = None
     _manipulation_service: ManipulationService | None = None
     _interaction_controller: InteractionController
+    _pose_recorder: PoseRecorder | None = None
     _stationary_task: asyncio.Task[None] | None = None
     _resume_task: asyncio.Task[None] | None = None
 
@@ -347,6 +348,7 @@ class ARModule(Module):  # type: ignore[misc]
             self._launcher_feedback: bool | None = None
             self._nav_goal_coordinator = NavGoalCoordinator(
                 frames=lambda: self._localization.frames,
+                movement_projection=lambda: self._localization.movement_projection(),
             )
             self._navigation_map = NavigationMapFeed(
                 peers=self._ws_server.navigation_map_peers,
@@ -361,6 +363,7 @@ class ARModule(Module):  # type: ignore[misc]
                 PreviewPlanner(global_config),
                 frames=lambda: self._localization.frames,
                 odometry=self._odometry.latest,
+                movement_projection=lambda: self._localization.movement_projection(),
                 on_preview=self._on_navigation_preview,
             )
             self._agent_service = ARAgentService(
@@ -372,6 +375,7 @@ class ARModule(Module):  # type: ignore[misc]
                 self._ws_server,
                 frames=lambda: self._localization.frames,
                 robot_position=self._odometry.native_position,
+                pose_position=lambda sample: self._localization.predicted_position(sample),
                 subscriptions=lambda: dict(self._lidar_subscriptions),
             )
             self._robot_observations = RobotObservationBuffer(
@@ -417,6 +421,7 @@ class ARModule(Module):  # type: ignore[misc]
                 headset_travel_threshold_m=self.config.localization.headset_travel_threshold_m,
                 timeout_s=self.config.localization.episode_timeout_s,
                 allow_latest_robot_pose=self._replay_mode,
+                go2_motion_prediction=self.config.robot == RobotName.UNITREE_GO2,
                 on_frame_change=self._on_frame_change,
             )
             self._native_map = (
@@ -500,6 +505,14 @@ class ARModule(Module):  # type: ignore[misc]
             failure = getattr(self, "_build_failure", None)
             raise RuntimeError(f"ARModule build did not complete: {failure}") from failure
         super().start()
+        self._pose_recorder = PoseRecorder.from_desktop()
+        self._localization.pose_recorder = self._pose_recorder
+        if self._pose_recorder is not None:
+            self._pose_recorder.record(
+                "session", schema_version=1, **self._localization.context,
+                robot=str(self.config.robot), replay=self._replay_mode,
+                stationary_base=self.config.stationary_base is not None,
+            )
         self._loop.call_soon_threadsafe(self._localization.start)
         self._loop.call_soon_threadsafe(self._start_native_map)
         if self._navigation_service is not None:
@@ -570,6 +583,8 @@ class ARModule(Module):  # type: ignore[misc]
         ws_server_obj = getattr(self, "_ws_server", None)
         if ws_server_obj is not None:
             ws_server_obj.stop()
+        if self._pose_recorder is not None:
+            self._pose_recorder.close()
         super().stop()
 
     def _spatial_context(self) -> dict[str, str]:
@@ -714,6 +729,8 @@ class ARModule(Module):  # type: ignore[misc]
         client_id: str,
     ) -> None:
         logger.info("AR client session ready", client_id=client_id)
+        if self._pose_recorder is not None:
+            self._pose_recorder.record("client_connected", client_id=client_id)
         self._interaction_controller.state.connect(client_id)
         self._lidar_subscriptions.setdefault(client_id, DEFAULT_LIDAR_SETTINGS)
         if self._manipulation_service is not None:
@@ -724,25 +741,16 @@ class ARModule(Module):  # type: ignore[misc]
         for marker in self._agent_service.marker_snapshot():
             self._ws_server.schedule_send_to_client(client_id, marker)
         self._broadcast_state()
+        self._localization.connect(client_id)
         if self._replay_mode or self.config.stationary_base is not None:
             pose = self._odometry.history.latest()
             if pose is not None:
-                # Preserve the source timestamp while projecting into the current shared map.
-                frames = self._localization.frames
-                position, orientation = transform_pose(
-                    frames.T_map_odom, pose.position, pose.orientation
-                )
                 self._ws_server.schedule_send_to_client(
                     client_id,
-                    encode_pose(
-                        position=position,
-                        orientation=orientation,
-                        ts=pose.ts_server,
-                        shared_frame_id=frames.shared_frame_id,
-                        source_generation=getattr(self, "_recording_generation", None),
+                    self._state_publisher.pose_message(
+                        pose, source_generation=getattr(self, "_recording_generation", None)
                     ),
                 )
-        self._localization.connect(client_id)
 
     def _on_client_suspend(self, client_id: str, deadline: float) -> None:
         self._publish_launcher_connections()
@@ -753,6 +761,8 @@ class ARModule(Module):  # type: ignore[misc]
             self._manipulation_service.suspend(client_id, deadline)
 
     def _on_client_disconnect(self, _websocket: ws_server.ServerConnection, client_id: str) -> None:
+        if self._pose_recorder is not None:
+            self._pose_recorder.record("client_disconnected", client_id=client_id)
         self._previews.cancel(client_id)
         self._interaction_controller.state.disconnect(client_id)
         self._lidar_subscriptions.pop(client_id, None)
@@ -844,6 +854,14 @@ class ARModule(Module):  # type: ignore[misc]
                 reason = "native_retirement_pending"
         return RobotLink(status, self._link_generation, reason is None, reason)
 
+    def _log_go2_link_transition(self) -> None:
+        link = self._robot_link()
+        if link is not None:
+            logger.info(
+                "Go2 AR link transition", status=link.status,
+                reason=link.reason, source_generation=link.source_generation,
+            )
+
     def _retire_stale_link(self) -> None:
         if self._live_odom_at is None or self._has_fresh_live_odometry():
             return
@@ -851,6 +869,7 @@ class ARModule(Module):  # type: ignore[misc]
             return
         self._link_offline = True
         self._link_generation += 1
+        self._log_go2_link_transition()
         if map_feed := getattr(self, "_navigation_map", None):
             map_feed.reset()
         self._cancel_tele_cmd_vel()
@@ -917,7 +936,7 @@ class ARModule(Module):  # type: ignore[misc]
             self._interaction_controller.state.revision,
         ):
             return False
-        self._nav_goal_coordinator.accept_goal(goal)
+        self._nav_goal_coordinator.accept_goal(goal, headset_goal=native_goal is None)
         self._broadcast_state()
         yaw = PoseStamped(position=list(msg.position), orientation=list(msg.orientation)).yaw
         self._interaction_controller.state.set_active_goal(
@@ -1094,6 +1113,11 @@ class ARModule(Module):  # type: ignore[misc]
         _websocket: ws_server.ServerConnection,
         _client_id: str,
     ) -> None:
+        if self._pose_recorder is not None:
+            self._pose_recorder.record(
+                "headset_pose", client_id=_client_id, **self._localization.context,
+                position=msg.position, orientation=msg.orientation, ts_client=msg.ts,
+            )
         self._agent_service.set_pose(msg, client_id=_client_id)
 
     def _on_nav_joystick_request(
@@ -1227,6 +1251,7 @@ class ARModule(Module):  # type: ignore[misc]
             self._live_odom_at = live_time()
             self._link_offline = False
             if changed:
+                self._log_go2_link_transition()
                 self._broadcast_state()
             self._state_publisher.publish_odom(
                 accepted.sample, source_generation=self._link_generation
@@ -1239,6 +1264,21 @@ class ARModule(Module):  # type: ignore[misc]
                 self._state_publisher.publish_odom(accepted.sample, source_generation=source_generation)
             if first_pose:
                 self._publish_launcher_connections()
+        if self._pose_recorder is not None:
+            sample = accepted.sample
+            position, orientation = transform_pose(
+                self._localization.frames.T_map_odom, sample.position, sample.orientation
+            )
+            marker_position, _ = transform_pose(
+                self._localization.frames.T_map_odom,
+                self._localization.predicted_position(sample), sample.orientation,
+            )
+            self._pose_recorder.record(
+                "robot_pose", marker_position=marker_position, **self._localization.context, position=position,
+                orientation=orientation, odom_position=sample.position,
+                odom_orientation=sample.orientation, ts_server=sample.ts_server,
+                ts_odom=sample.ts_odom, odom_frame=sample.frame_id,
+            )
         self._robot_observations.expire(self._odometry.travel())
 
     def _retire_robot_source(self) -> None:

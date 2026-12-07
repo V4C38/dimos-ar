@@ -838,12 +838,16 @@ def encode_pose(
     ts: float,
     shared_frame_id: str = "",
     source_generation: int | None = None,
+    frame_revision: int | None = None,
+    sensor_position: tuple[float, float, float] | None = None,
 ) -> str:
     return encode_text(
         {
             "type": "pose",
             **({"source_generation": source_generation} if source_generation is not None else {}),
             "shared_frame_id": shared_frame_id,
+            **({"frame_revision": frame_revision} if frame_revision is not None else {}),
+            **({"sensor_position": list(sensor_position)} if sensor_position is not None else {}),
             "position": list(position),
             "orientation": list(orientation),
             "ts": ts,

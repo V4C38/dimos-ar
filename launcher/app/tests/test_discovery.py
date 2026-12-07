@@ -210,3 +210,29 @@ async def test_replay_rejects_malformed_stream_schema(monkeypatch):
     }))
     with pytest.raises(TypeError, match="Invalid replay inspection response"):
         await discovery.validate_replay("/selected/python", "anything.db")
+
+
+@pytest.mark.asyncio
+async def test_selected_go2_starts_from_the_scan_shown_to_the_user(app_context, monkeypatch):
+    import app
+
+    monkeypatch.setattr(type(app_context.manager), "selected_python", "/test/python")
+    device = {"id": "serial-A", "address": "192.168.1.4", "transport": "lan"}
+    scan = AsyncMock(side_effect=[[device], []])
+    monkeypatch.setattr(app, "discover_devices", scan)
+    monkeypatch.setattr(app_context.robot_profiles, "snapshot", lambda *args: {})
+    start = AsyncMock()
+    monkeypatch.setattr(app_context.manager, "start_armodule", start)
+
+    assert await app.api_discovery("unitree_go2", app_context) == {"devices": [device]}
+    await app.api_armodule_start(
+        app.StartBody(
+            blueprint="unitree_go2_ar",
+            profile_id="go2",
+            source=app.SourceBody(mode="device", device_id=device["id"]),
+        ),
+        app_context,
+    )
+
+    scan.assert_awaited_once_with("/test/python", "unitree_go2")
+    assert start.await_args.kwargs["robot_ip"] == device["address"]

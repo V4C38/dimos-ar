@@ -178,6 +178,8 @@ export interface LocalizationContext extends SharedFrameContext {
   revision: number;
   map_code?: string;
   reset?: boolean;
+  alignment_projections?: { alignment_id: string; position: Vec3; orientation: Quat }[];
+  preserve_episode_id?: string;
   rebase?: { previous_shared_frame_id: string; position: Vec3; orientation: Quat };
 }
 export interface BaseSighting {
@@ -225,6 +227,7 @@ export interface LocalizationResult {
   odom_reference_id: string;
   tracking_reference_id: string;
   type: "localization_result";
+  frame_revision?: number;
   position: Vec3;
   orientation: Quat;
   confidence: number;
@@ -233,6 +236,8 @@ export interface LocalizationResult {
 
 export interface Pose {
   type: "pose";
+  frame_revision?: number;
+  sensor_position?: Vec3;
   source_generation?: number;
   position: Vec3;
   orientation: Quat;
@@ -430,7 +435,7 @@ export const AR_MODULE_CLIENT_CONFIG = {
   capture: {
     geometry: {
       minDistanceM: 0.35,
-      maxDistanceM: 3.0,
+      maxDistanceM: 6.0,
       lookAtMaxAngleDeg: 45,
       frameSpacingS: 0.5,
     },

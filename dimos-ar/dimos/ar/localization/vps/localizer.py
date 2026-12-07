@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 import math
+import time
 from typing import TYPE_CHECKING, Protocol
 
 import cv2
@@ -13,10 +14,14 @@ from dimos.ar.localization.transforms import fuse_pose_estimates
 from dimos.ar.localization.types import Intrinsics, LocalizedPose, Observation
 from dimos.msgs.geometry_msgs.Pose import Pose
 from dimos.perception.fiducial.marker_pose import is_fisheye_model
+from dimos.utils.logging_config import setup_logger
 from dimos.utils.transform_utils import matrix_to_pose, pose_to_matrix
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
+
+
+logger = setup_logger()
 
 
 @dataclass(frozen=True)
@@ -193,6 +198,8 @@ class VpsLocalizer:
             max_yaw_residual_rad=self._config.max_yaw_residual_rad,
         )
         if fusion is None:
+            logger.info("VPS local fit rejected", reason="geometry", candidates=len(candidates),
+                        capture_ts=observations[-1].ts_server)
             return None
 
         inliers = [candidates[index] for index in fusion.inlier_indices]
@@ -205,6 +212,10 @@ class VpsLocalizer:
             fusion.max_yaw_residual_rad / self._config.max_yaw_residual_rad,
         )
         confidence = max(0.0, min(1.0, 1.0 - worst_normalized_error))
+        logger.info("VPS local fit accepted", capture_ts=observations[-1].ts_server,
+                    confidence=confidence, inliers=len(inliers),
+                    position_residual_m=fusion.max_position_residual_m,
+                    yaw_residual_rad=fusion.max_yaw_residual_rad)
         return LocalizedPose(
             pose=matrix_to_pose(fusion.transform),
             frame_id="map",
@@ -212,12 +223,38 @@ class VpsLocalizer:
         )
 
     async def _candidate_from_observation(self, observation: Observation) -> _VpsCandidate | None:
-        prepared = await self._worker.run(lambda: self._prepare_observation(observation))
-        if prepared is None:
-            return None
-        jpeg, intrinsics = prepared
-        result = await self._client.query(jpeg=jpeg, intrinsics=intrinsics)
-        return self._candidate(observation, result)
+        started = time.monotonic()
+        calibration = observation.intrinsics
+        stage = "preparation"
+        outcome = "error"
+        try:
+            prepared = await self._worker.run(lambda: self._prepare_observation(observation))
+            if prepared is None:
+                outcome = "decode_failed"
+                return None
+            jpeg, intrinsics = prepared
+            stage = "vendor"
+            result = await self._client.query(jpeg=jpeg, intrinsics=intrinsics)
+            if result is None:
+                outcome = "no_pose"
+                return None
+            logger.info("VPS vendor pose", capture_ts=observation.ts_server,
+                        confidence=result.confidence,
+                        T_map_camera=pose_to_matrix(result.camera_pose).tolist())
+            stage = "candidate"
+            candidate = self._candidate(observation, result)
+            outcome = "accepted" if candidate is not None else "confidence_or_geometry"
+            return candidate
+        except BaseException as exc:
+            outcome = type(exc).__name__
+            raise
+        finally:
+            logger.info("VPS localization attempt", stage=stage, outcome=outcome,
+                        capture_ts=observation.ts_server,
+                        elapsed_s=round(time.monotonic() - started, 4),
+                        width=calibration.width, height=calibration.height,
+                        distortion_model=calibration.distortion_model,
+                        intrinsics=[calibration.fx, calibration.fy, calibration.cx, calibration.cy])
 
     def _prepare_observation(self, observation: Observation) -> tuple[bytes, Intrinsics] | None:
         image = cv2.imdecode(

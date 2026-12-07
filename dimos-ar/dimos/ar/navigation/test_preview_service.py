@@ -5,7 +5,7 @@ from dataclasses import replace
 import math
 import threading
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import pytest
@@ -182,4 +182,27 @@ async def test_preview_completion_from_old_frame_is_discarded(change):
         replies.assert_not_awaited()
     finally:
         release.set()
+        await service.close()
+
+
+async def test_go2_headset_preview_uses_corrected_goal_and_projects_the_native_route():
+    from dimos.ar.spatial import RobotMovementProjection
+
+    planner = Mock(return_value=[(4.0, 0.0, 0.0), (5.6, 0.0, 0.0)])
+    reply = AsyncMock()
+    service = NavigationPreviewService(
+        SimpleNamespace(plan=planner),
+        frames=_frames,
+        odometry=lambda: SimpleNamespace(position=(4, 0, 0)),
+        on_preview=reply,
+        movement_projection=lambda: RobotMovementProjection((4, 0)),
+    )
+    try:
+        service.request(NavGoalRequest((6, 0, 0), (0, 0, 0, 1), True, "scaled"), "a")
+        async with asyncio.timeout(1):
+            while not reply.await_count:
+                await asyncio.sleep(0.01)
+        planner.assert_called_once_with((4, 0), (5.6, 0))
+        assert reply.await_args.args[2].pose == (6, 0, 0, 0)
+    finally:
         await service.close()

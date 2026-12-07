@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Protocol
 from dimos.ar.async_execution import BoundedWorker
 from dimos.ar.navigation.types import NavGoalFrame, NavGoalRequest
 from dimos.ar.robot.odometry import AcceptedOdometry
-from dimos.ar.spatial import FrameSnapshot, transform_point, transform_pose
+from dimos.ar.spatial import FrameSnapshot, RobotMovementProjection, transform_point, transform_pose
 from dimos.mapping.occupancy.path_resampling import smooth_resample_path
 from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
 from dimos.msgs.geometry_msgs.Quaternion import Quaternion
@@ -108,10 +108,12 @@ class NavigationPreviewService:
         frames: Callable[[], FrameSnapshot],
         odometry: Callable[[], AcceptedOdometry | None],
         on_preview: Callable[[str, NavGoalRequest, NavGoalFrame], Awaitable[None]],
+        movement_projection: Callable[[], RobotMovementProjection | None] = lambda: None,
     ) -> None:
         self._closed = False
         self._planner = planner
         self._frames = frames
+        self._movement_projection = movement_projection
         self._odometry = odometry
         self._on_preview = on_preview
         self._worker = BoundedWorker("ar-preview")
@@ -133,7 +135,10 @@ class NavigationPreviewService:
             return
         pose = self._odometry()
         snapshot = self._frames()
-        self._tasks[client_id] = asyncio.create_task(self._run(request, client_id, pose, snapshot))
+        projection = self._movement_projection()
+        self._tasks[client_id] = asyncio.create_task(
+            self._run(request, client_id, pose, snapshot, projection)
+        )
 
     async def _reply_busy(self, request: NavGoalRequest, client_id: str) -> None:
         try:
@@ -192,10 +197,10 @@ class NavigationPreviewService:
 
     async def _run(
         self, request: NavGoalRequest, client_id: str, pose: AcceptedOdometry | None,
-        snapshot: FrameSnapshot,
+        snapshot: FrameSnapshot, projection: RobotMovementProjection | None,
     ) -> None:
         try:
-            frame = await self._worker.run(lambda: self.compute(request, pose, snapshot))
+            frame = await self._worker.run(lambda: self.compute(request, pose, snapshot, projection))
             busy = self._busy_replies.get(client_id)
             if busy is not None:
                 busy.cancel()
@@ -213,7 +218,8 @@ class NavigationPreviewService:
                 self._tasks.pop(client_id, None)
 
     def compute(
-        self, request: NavGoalRequest, pose: AcceptedOdometry | None, snapshot: FrameSnapshot
+        self, request: NavGoalRequest, pose: AcceptedOdometry | None, snapshot: FrameSnapshot,
+        projection: RobotMovementProjection | None = None,
     ) -> NavGoalFrame:
         empty = self._empty(request, snapshot)
         if pose is None:
@@ -222,6 +228,8 @@ class NavigationPreviewService:
             native_position, _native_orientation = transform_pose(
                 snapshot.T_odom_map, request.position, request.orientation
             )
+            if projection is not None:
+                native_position = projection.unproject(native_position)
             path = self._planner.plan(pose.position[:2], native_position[:2])
             if not path:
                 return empty
@@ -229,7 +237,11 @@ class NavigationPreviewService:
                 position=list(request.position), orientation=list(request.orientation)
             ).yaw
             poses = [
-                (*transform_point(snapshot.T_map_odom, (x, y, native_position[2])), yaw)
+                (*transform_point(
+                    snapshot.T_map_odom,
+                    projection.project((x, y, native_position[2])) if projection is not None
+                    else (x, y, native_position[2]),
+                ), yaw)
                 for x, y, _z in path
             ]
             return NavGoalFrame(

@@ -129,7 +129,7 @@ export async function bootstrap(
           server_info: {
             robot_ip: "192.168.1.42",
             dimos_version: "0.4.0",
-            armodule_version: "0.2.0",
+            armodule_version: "2.0.0",
           },
           robot: { ...shared.fixtures.robot, ...(armIdentity ? { display_name: "OpenYAM" } : {}) },
           ...(options.navigationMap === "recording" ? { source: { kind: "recording", read_only: true, name: "fixture.db" } } : {}),

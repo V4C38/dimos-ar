@@ -23,7 +23,7 @@ from dimos.ar.navigation.types import (
     NavOutcome,
     NavState,
 )
-from dimos.ar.spatial import FrameSnapshot, transform_pose
+from dimos.ar.spatial import FrameSnapshot, RobotMovementProjection, transform_pose
 from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
 from dimos.msgs.geometry_msgs.Twist import Twist
 from dimos.msgs.nav_msgs.Path import Path
@@ -182,8 +182,13 @@ class _NativePath:
 
 
 class NavGoalCoordinator:
-    def __init__(self, *, frames: Callable[[], FrameSnapshot]) -> None:
+    def __init__(
+        self, *, frames: Callable[[], FrameSnapshot],
+        movement_projection: Callable[[], RobotMovementProjection | None] = lambda: None,
+    ) -> None:
         self._frames = frames
+        self._movement_projection = movement_projection
+        self._headset_goal = False
         self._lock = threading.Lock()
         self._following_path = False
         self._outcome: NavOutcome | None = None
@@ -214,6 +219,9 @@ class NavGoalCoordinator:
         position, orientation = transform_pose(
             snapshot.T_odom_map, msg.position, msg.orientation
         )
+        projection = self._movement_projection()
+        if projection is not None:
+            position = projection.unproject(position)
         # Freeze the native target at admission. Later map corrections only
         # change its presentation, never its identity or native execution.
         return PoseStamped(
@@ -222,7 +230,7 @@ class NavGoalCoordinator:
 
     def submit_goal(self, msg: NavGoalRequest) -> PoseStamped:
         goal = self.prepare_shared_goal(msg)
-        self.accept_goal(goal)
+        self.accept_goal(goal, headset_goal=True)
         return goal
 
     def prepare_map_goal(self, xy: tuple[float, float]) -> tuple[PoseStamped, NavGoalRequest]:
@@ -237,8 +245,9 @@ class NavGoalCoordinator:
             NavGoalRequest(position, orientation),
         )
 
-    def accept_goal(self, goal: PoseStamped) -> None:
+    def accept_goal(self, goal: PoseStamped, *, headset_goal: bool = False) -> None:
         with self._lock:
+            self._headset_goal = headset_goal
             self._outcome = None
             self._retired_at = time.time()
             self._requested_goal_ts = float(goal.ts)
@@ -279,21 +288,28 @@ class NavGoalCoordinator:
             if self._native_goal_pose is None or self._requested_goal_ts is None:
                 return None
             return NavGoalFrame(
-                pose=self._project_pose(self._native_goal_pose, snapshot), path_poses=[],
+                pose=self._project_pose(
+                    self._native_goal_pose, snapshot,
+                    self._movement_projection() if self._headset_goal else None,
+                ), path_poses=[],
                 ts=self._requested_goal_ts, shared_frame_id=snapshot.shared_frame_id,
             )
 
-    @staticmethod
-    def _project_path(path: _NativePath, snapshot: FrameSnapshot) -> NavGoalFrame:
-        poses = [NavGoalCoordinator._project_pose(native, snapshot) for native in path.poses]
+    def _project_path(self, path: _NativePath, snapshot: FrameSnapshot) -> NavGoalFrame:
+        projection = self._movement_projection() if self._headset_goal else None
+        poses = [self._project_pose(native, snapshot, projection) for native in path.poses]
         return NavGoalFrame(
             pose=poses[-1] if poses else None, path_poses=poses,
             ts=path.ts, shared_frame_id=snapshot.shared_frame_id,
         )
 
     @staticmethod
-    def _project_pose(native: _NativePose, snapshot: FrameSnapshot) -> tuple[float, float, float, float]:
-        position, orientation = transform_pose(snapshot.T_map_odom, native[:3], native[3:])
+    def _project_pose(
+        native: _NativePose, snapshot: FrameSnapshot,
+        projection: RobotMovementProjection | None = None,
+    ) -> tuple[float, float, float, float]:
+        estimate = projection.project(native[:3]) if projection is not None else native[:3]
+        position, orientation = transform_pose(snapshot.T_map_odom, estimate, native[3:])
         projected = PoseStamped(position=position, orientation=orientation)
         return (*position, projected.yaw)
 

@@ -51,11 +51,17 @@ export class ClientTrackingOriginStore {
       const pose = composePose(rebase, this.current);
       this.current = { ...this.current, ...pose, shared_frame_id: context.shared_frame_id };
     } else if (context.reset || previous && !this.acceptsContext(context)) this.current = null;
+    const projection = context.alignment_projections?.find(value => value.alignment_id === this.current?.alignment_id);
+    if (projection && this.current) this.current = { ...this.current, ...projection };
     this.context = { ...context };
     return true;
   }
+  acceptsFrameRevision(revision: number | undefined): boolean {
+    return revision === undefined || revision === this.context?.revision;
+  }
   acceptsAlignment(result: ReadonlyFacts<LocalizationResult>): boolean {
-    return this.acceptsContext(result) && result.tracking_reference_id === this.trackingReference;
+    return this.acceptsContext(result) && result.tracking_reference_id === this.trackingReference &&
+      this.acceptsFrameRevision(result.frame_revision);
   }
   setFromLocalizationResult(result: ReadonlyFacts<LocalizationResult>): ReadonlyFacts<ClientTrackingOrigin> {
     if (!this.acceptsAlignment(result)) throw new Error("Localization reference changed");

@@ -235,7 +235,7 @@ class WebSocketServer:
         )
         self._bridge_scheduled = False
         self._bridge_task: asyncio.Task[None] | None = None
-        self._bridge_binary: dict[str | None, tuple[str, bytes, int | None]] = {}
+        self._bridge_binary: dict[str | None, tuple[str, bytes, int | None, int | None]] = {}
         self._bulk_preparations: set[asyncio.Task[None]] = set()
         self._closed = False
 
@@ -1272,7 +1272,7 @@ class WebSocketServer:
                 elif self._bridge_binary:
                     client_id, data = self._bridge_binary.popitem()
                     self._queue_bulk_binary(client_id, data[1], shared_frame_id=data[0],
-                                            source_generation=data[2])
+                                            source_generation=data[2], frame_revision=data[3])
                     continue
                 else:
                     self._bridge_scheduled = False
@@ -1330,26 +1330,29 @@ class WebSocketServer:
         asyncio.run_coroutine_threadsafe(close_connections(), self._loop)
 
     def schedule_broadcast_binary(
-        self, data: bytes, *, shared_frame_id: str = "", source_generation: int | None = None
+        self, data: bytes, *, shared_frame_id: str = "", source_generation: int | None = None,
+        frame_revision: int | None = None,
     ) -> None:
         self._post_binary(None, data, shared_frame_id=shared_frame_id,
-                          source_generation=source_generation)
+                          source_generation=source_generation, frame_revision=frame_revision)
 
     def schedule_send_binary_to_client(
         self, client_id: str, data: bytes, *, shared_frame_id: str = "",
         source_generation: int | None = None,
+        frame_revision: int | None = None,
     ) -> None:
         self._post_binary(client_id, data, shared_frame_id=shared_frame_id,
-                          source_generation=source_generation)
+                          source_generation=source_generation, frame_revision=frame_revision)
 
     def _post_binary(
         self, client_id: str | None, data: bytes, *, shared_frame_id: str,
         source_generation: int | None = None,
+        frame_revision: int | None = None,
     ) -> None:
         if self._closed or len(data) > 65_536:
             return
         with self._bridge_lock:
-            self._bridge_binary[client_id] = (shared_frame_id, data, source_generation)
+            self._bridge_binary[client_id] = (shared_frame_id, data, source_generation, frame_revision)
             if not self._bridge_scheduled:
                 self._bridge_scheduled = True
                 self._loop.call_soon_threadsafe(self._start_bridge)
@@ -1357,6 +1360,7 @@ class WebSocketServer:
     def _queue_bulk_binary(
         self, client_id: str | None, data: bytes, *, shared_frame_id: str,
         source_generation: int | None = None,
+        frame_revision: int | None = None,
     ) -> None:
         if client_id is None:
             peers = self._peers()
@@ -1364,7 +1368,7 @@ class WebSocketServer:
             connection = self._connection(client_id)
             peers = (connection.bulk_peer,) if connection is not None and connection.bulk_peer is not None else ()
         for peer in peers:
-            peer.lidar(data, shared_frame_id=shared_frame_id, source_generation=source_generation)
+            peer.lidar(data, shared_frame_id=shared_frame_id, source_generation=source_generation, frame_revision=frame_revision)
 
     def schedule_send_to(self, websocket: ws_server.ServerConnection, text: str) -> None:
         self._post_text(websocket, text)

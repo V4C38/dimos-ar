@@ -70,6 +70,7 @@ class LauncherContext:
     robot_profiles: RobotProfiles
     settings_path: Path | None = None
     preferences_path: Path | None = None
+    go2_discovery: tuple[str, list[dict[str, Any]]] | None = None
 
     @property
     def settings_file(self) -> Path:
@@ -532,7 +533,14 @@ async def prepare_and_start(body: StartBody, context: LauncherContext) -> dict[s
         if not python:
             raise HTTPException(status_code=409, detail="Select a dimOS environment first")
         try:
-            devices = await discover_devices(python, robot)
+            scan = context.go2_discovery
+            if (robot == "unitree_go2" and source.mode == "device" and scan is not None
+                    and scan[0] == python and any(device["id"] == source.device_id for device in scan[1])):
+                # The selected row already resolves to a LAN address. The actual
+                # WebRTC connection verifies reachability during startup.
+                devices = scan[1]
+            else:
+                devices = await discover_devices(python, robot)
         except (TypeError, ValueError, OSError, TimeoutError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     try:
@@ -705,7 +713,10 @@ async def api_discovery(robot: Literal["unitree_go2", "openyam"], context: Conte
     if not python:
         raise HTTPException(status_code=409, detail="Select a dimOS environment first")
     try:
-        return {"devices": await discover_devices(python, robot)}
+        devices = await discover_devices(python, robot)
+        if robot == "unitree_go2" and context.manager.selected_python == python:
+            context.go2_discovery = (python, devices)
+        return {"devices": devices}
     except (TypeError, ValueError, OSError, TimeoutError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

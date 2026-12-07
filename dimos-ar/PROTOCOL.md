@@ -83,12 +83,51 @@ that display tick's work budget.
 Existing image-age checks, localization timeouts, and pose acceptance rules are
 unchanged; transport must not deliberately make a fresh image stale.
 
+### Asset downloads
+
+On the paired bulk socket, request the reference advertised by control. For example:
+
+```json
+{"type":"bulk_get","kind":"route","epoch":"e1","id":"r1","revision":"rev1"}
+```
+
+The server queues the matching revision's `bulk_record` parts. If the reference
+is unavailable, it returns `bulk_error` with `code: "asset_unavailable"` and the
+same `kind`, `epoch`, `id`, and `revision`. Each reference field is a nonempty
+string of up to 256 characters. Assets are limited to 16 MiB. The 16 KiB JSON
+asset record limit is separate from the 64 KiB bulk LiDAR/map record limit.
+
+### Binary uploads
+
+For a localization capture, send a declaration on bulk with the current
+`capture_id` and the exact encoded LOCA payload length:
+
+```json
+{"type":"bulk_upload_begin","kind":"localization","upload_id":42,"total_bytes":80000,"capture_id":"current-capture"}
+```
+
+Wait for `{"type":"bulk_upload_ready","upload_id":42}` before sending binary
+chunks. Each starts with the 12-byte little-endian ARB2 header: four ASCII bytes
+`ARB2`, a uint32 upload ID, and a uint32 byte offset into the inner payload.
+Start at offset zero and advance by the payload bytes sent. Each chunk including
+the header is at most 16 KiB. The server allows one active upload per paired
+socket, up to 4 MiB, with a 30-second upload and 5-second progress limit.
+
+The server returns `bulk_upload_result` with the upload ID and status
+`accepted` or `rejected` after processing the final chunk. An accepted upload
+only confirms transport acceptance. The localization outcome arrives separately
+on control. A retired capture can be rejected with `code: "capture_retired"`.
+Send `{"type":"bulk_upload_cancel","upload_id":42}` to retire the matching
+upload and receive `status: "cancelled"`. Invalid or expired transfers can close
+the bulk socket with code 1008. Speech uses the same upload slot and framing
+with its own declaration and size limits.
+
 ## Transport
 
 - Plain WebSocket on port **8787**. The dimOS machine runs the server; AR devices
   connect as clients.
-- JSON text frames for control and telemetry. Binary frames for
-  `localization_observations` (client → server) and `lidar` (server → client).
+- Control uses JSON text frames. The paired bulk socket carries JSON metadata
+  and binary records, including ARB2 upload chunks and LiDAR/map downloads.
 - Every JSON message is an object with a `type` field.
 - **Text framing:** outbound JSON text frames end with a single newline (`\n`).
   Clients accumulate incoming text and split on `\n` to recover complete
@@ -178,13 +217,21 @@ the marker arrow uses local +X forward. Tracking yaw zero therefore renders as
 Lens marker yaw +90 degrees, pointing along Lens -Z. Outgoing goals invert this
 mapping so their terminal robot heading matches the displayed arrow.
 
-### Metric source calibration
+### Go2 movement prediction
 
-The shared map is rigid and metric. ARModule does not apply an anisotropic XY
-multiplier to poses, LiDAR, paths or goals, and hello has no
-`odom_scale_correction_factor`. Any movement calibration belongs to the sensor
-source before mapping, localization and planning; physical ranges, dimensions and
-camera/marker mounts remain metric. Shared/native conversions are rigid transforms.
+The robot marker uses an odometry estimate between localization fixes. For Go2
+live and replay input, ARModule multiplies the X/Y displacement since the most
+recent capture-time anchor by 1.25. An accepted localization establishes a new
+anchor at its measured pose. Vertical displacement, orientation, camera and
+tag mounts, physical sensor geometry, paths, and goals retain their native
+metric scale. When the predictive marker and nominal odometry positions differ,
+`pose.sensor_position` gives the nominal map-space position for LiDAR clearance.
+
+A headset-placed Go2 destination is converted through the current headset
+alignment and the inverse of the robot movement estimate before native
+navigation admission. The headset projects its preview and route through the
+forward movement estimate. Native map taps, planner geometry, and the admitted
+native destination retain native coordinates.
 
 ## Multiple clients and replication
 
@@ -294,6 +341,19 @@ does not overwrite a previously executing goal/route. Selected arm planning
 releases editing authority when the hand opens; checked plans bind to the shared
 target revision rather than remaining owned by their creating client.
 
+Send `interaction_request` with `action:"cancel_navigation"`, unique `request_id`,
+current `epoch`, and finite `goal_ts` matching the active navigation goal's `ts`.
+A connected client may cancel that manual goal without holding its movement lease.
+The ordinary `interaction_result` acknowledges acceptance or rejection; clients
+must not display successful cancellation before acceptance. A stale epoch or goal
+cannot cancel a replacement goal. Repeated request IDs return the cached result
+without repeating native effects. Manipulation ownership and agent mode reject this
+operation. Accepted cancellation retires navigation authority, previews and the
+active goal, stops native navigation through its guarded recovery service, and
+broadcasts the resulting state. Native admission stays closed until stop recovery
+is confirmed. It does not latch E-stop or modify manipulation state. Dedicated
+`estop_request` remains a global latched stop, including when a goal is active.
+
 ### Motion ownership and completion
 
 | Phase | Owner and completion | Release, takeover and disconnect |
@@ -363,6 +423,8 @@ last-client loss cancels motion through controlled Stop without adding an
 Emergency Stop latch. Native feedback freshness and the control heartbeat keep
 their independent 0.5-second safety limits; retaining a visual model for two
 seconds never authorizes motion using stale observations.
+
+`hello.odom_reference_id` is a required opaque identifier for the current server odometry reference. It remains unchanged across client socket reconnects and changes when the server or robot odometry source restarts. Clients may restore a retained localization only when both `odom_reference_id` and `shared_frame_id` match the accepted alignment and the headset tracking space has not reset. A client that missed root adoption must relocalize. Missing identifiers invalidate hello; changed identifiers require re-localization; navigation commands remain disabled during reconnect.
 
 ## Handshake
 
@@ -460,12 +522,20 @@ connection, and replies with `hello`.
 | `speech_transcription` | boolean (optional) | Server accepts browser audio for draft-only local dictation. Missing means unsupported. Agent capability is still required. |
 | `speech_transcription_reason` | string (optional) | At most 512 characters. Actionable installation reason when local dictation is unavailable. Clients can still use native browser recognition. |
 
-`navigation.available` is true when any nested input is available. Clients that
+`navigation.available` describes motion availability. A recording may advertise
+`nav_map.available: true` while motion is unavailable. Clients that
 need a specific input check that nested key; Specs point-and-click checks
 `nav_goal`. `capabilities.manipulation.available` is true only when the
 native manipulation Spec is connected; an unavailable capability still has its key
 and reason. Missing capability keys invalidate hello.
 Go2 deployments do not load arm runtime dependencies.
+
+`hello.server_info` is an optional object with optional string fields `robot_ip`,
+`dimos_version`, and `armodule_version`. Versions describe installed packages in
+ARModule's running process. The robot address comes from effective dimOS configuration;
+replay/simulation is displayed as `Simulated`. Missing metadata means unavailable,
+not disconnected. Clients ignore unknown fields.
+The page's server address remains distinct from the robot address.
 
 For this hello, open the advertised bulk route and send its matching credentials:
 
@@ -802,14 +872,12 @@ alignments and a bounded pool for reconnects.
 Map-mode capture requests add `episode_id` (opaque identity) and `purpose`:
 `headset` requests one `any_angle` frame; `robot` requests a three-frame
 `robot_los_preferred` tag batch with `wait_timeout_s` (default 3 seconds).
-For robot correction, expiry of this gate wait ends headset capture and falls
-back to the robot camera; it does not send headset pixels to VPS. An immediately
-visible tag is still attempted with zero preference duration. Once capture has
-started, its normal bounded collection/processing deadline replaces the gate wait.
-Losing the gate discards a partial tag batch and returns to the bounded wait.
-The preference deadline belongs to the whole episode; losing LOS or repeating
-waiting progress does not renew it. Explicit mixed-mode re-localization uses the
-same gate as automatic correction.
+The default gate accepts estimated distances from 0.35 to 6 metres within
+45 degrees of the camera's optical axis. The preferred gate controls when
+capture begins. If it expires, the headset captures the same tag batch without a
+geometry check. Once the batch starts, it runs to completion within the
+collection deadline, even when the projected pose moves outside the gate.
+Explicit re-localization requests a tag batch without a geometry check.
 
 Without an accepted alignment, setup tries VPS first. Two unsuccessful actual robot
 or headset VPS queries allow a marker attempt. Unavailable runtime camera/pose data,
@@ -828,17 +896,25 @@ this fallback does not make missing configured `T_base_camera_optical` valid.
 `localization_capture_progress` (client → server) contains `episode_id`, `phase`
 (`waiting`, `capturing`, `submitted`, or `unavailable`), and nonnegative `travel_m`.
 `submitted` also requires `capture_ts`: the newest batch timestamp in client time.
-Send this JSON context immediately before the existing LOCA binary batch. The
+Send this JSON context on control before submitting the LOCA batch through the
+bulk upload exchange. LOCA is the inner payload, carried in ARB2 chunks. The
 server correlates its converted timestamp to the batch within one microsecond;
 stale or superseded episode progress is ignored. The binary layout is unchanged.
 
-All providers produce `T_map_tracking`. Robot corrections instead update
-`T_map_odom` (or its optional native-map composition) and project robot-derived
-state without asking clients to recompose provider-specific origins. A tag
-correction may update robot placement only when observed by an independently
-VPS-aligned headset. One observation never updates both independent alignments.
-Failed corrections preserve the accepted estimate; capture/reference and revision
-checks apply equally to tag, VPS and native map updates.
+Headset alignment is represented by `T_map_tracking`. A tag-only measurement
+can correct robot placement relative to the observing headset. A tag measurement
+from an independently aligned headset can also establish a shared robot anchor.
+A headset-only VPS measurement corrects headset placement. Failed corrections
+preserve the accepted estimate. A valid robot or headset VPS result can apply
+from a single query regardless of the size of the correction.
+
+The control stream fences robot poses and localization results with
+`frame_revision`, matching the current `localization_context.revision`. LiDAR
+bulk headers carry the same revision. On a frame change the server can send an
+absolute `alignment_projections` entry for each accepted or pending alignment of
+that client. The client applies the entry matching its current alignment ID and
+retires old projected data. `preserve_episode_id` on a verified same-odometry
+rebase keeps the exact capture submission open for its matching result.
 
 A completed robot capture can include `base_sighting` on its episode-specific
 `localization_status` when it yields a valid rigid tag measurement without a
@@ -856,14 +932,9 @@ Capture-related status includes `episode_id` and, after submission, its server-c
 capture `ts`; optional nonnegative `retry_after_s` describes an admission wait.
 Clients ignore stale capture status and retire matching submission deadlines.
 `reason:"vps_failed_using_marker"` without an episode ID announces the marker
-fallback in the current context. Clients briefly show “VPS could not localize.
-Look at the robot marker.” Initial query failures reset with the tracking reference
-or an accepted alignment. Transient capture/processing failures retry automatically;
-a healthy camera can remain open between attempts and closes when setup is left.
-Robot-only status can arrive without a capture identity. Failure displays the
-2.5-second yellow triangle/`!` notification “Tracking Inaccurate”; corresponding
-success clears it. Gate waiting and query deferral do not warn. Emergency-stop
-feedback takes priority.
+fallback in the current context. Initial query failures reset with the tracking
+reference or an accepted alignment. Transient capture and processing failures
+retry automatically. Robot-only status can arrive without a capture identity.
 
 Every robot/headset camera-query HTTP POST shares a limit of three dispatches per
 rolling 30 seconds. Authentication is excluded; a repeated query after token refresh
@@ -873,6 +944,16 @@ between shared robot work and headset captures. A collecting headset owns its ne
 cloud turn. Failed attempts retry after two seconds, subject to admission, without
 a retry-count ceiling. Images are recaptured after waits; tags remain available
 while cloud queries are rate-limited.
+
+`localization_status` carries the current shared and odometry identities in every
+mode. Provider `map_code` is optional metadata. Robot-scoped `deferred` reasons
+`robot_pose_unavailable` and `robot_pose_available` may omit `episode_id`. Clients
+reject stale shared/odom references. Live telemetry state is independent of
+headset capture. A missing pose at the capture timestamp defers only that capture
+with the episode-scoped reason `capture_pose_unavailable`.
+Unavailable camera/pose data and cloud admission waits are not unsuccessful VPS
+queries and must not announce that VPS failed. Initial setup still tries two actual
+unsuccessful VPS queries before tag fallback, then alternates tag and VPS attempts.
 
 ### `pose`
 
@@ -903,11 +984,12 @@ and use `path_poses: []` when the map/odometry is unavailable or planning fails.
 Preview coordinates use the same shared-map projection as active paths.
 
 Active navigation in shared `map`: the planned route plus the terminal pose where
-the robot intends to finish. Sent whenever dimOS publishes a path update.
+the robot intends to finish. Published through revisioned `interaction_state`
+facts and a `route_ref` that identifies bulk route records. The following
+examples show assembled route data.
 
 ```json
 {
-  "type": "nav_goal",
   "pose": [1.0, 1.0, 0.0, 0.785],
   "path_poses": [[0.0, 0.0, 0.0, 0.785], [0.5, 0.5, 0.0, 0.785], [1.0, 1.0, 0.0, 0.785]],
   "ts": 1710000000.123
@@ -930,7 +1012,6 @@ or no plan exists. `pose` is omitted on clear:
 
 ```json
 {
-  "type": "nav_goal",
   "path_poses": [],
   "ts": 1710000000.123
 }
@@ -1124,6 +1205,15 @@ a change invalidates an outstanding preview and schedules a refresh. It is indep
 of `state.nav`. Preview requests use a 0.35 s minimum interval, 0.20 m movement gate,
 and also refresh after material heading changes or a new costmap. Confirmation sends
 a normal goal even if no preview path is available.
+
+A preview request may include `preview_id`, a non-empty string of at most 128
+characters, only alongside `preview: true`. The server echoes it on every preview
+response, including empty paths and responses while that client’s planner is busy.
+New clients supply an identifier and accept only the current matching reply.
+Navigation previews and routes use revisioned interaction snapshots and bulk references.
+A client retires a request after five seconds, discards late replies, and queues its
+latest aim under the normal throttle. A preview reply without an identifier disables
+preview for that connection. Neither condition prevents normal goal confirmation.
 
 ### `nav_joystick_request`
 
@@ -1413,34 +1503,12 @@ stale returns `No client pose`.
 
 ## Message inventory
 
-| Client → server | Server → client |
-|-----------------|-----------------|
-| `hello_request` | `hello` |
-| `state_request` | `state` |
-| `interaction_request` | `interaction_state`, `interaction_result` |
-| `manipulation_request` (optional) | `manipulation_state`, `manipulation_result` |
-| `localization_start_request` | `localization_observations_request` |
-| `localization_observations` (binary) | `localization_result` |
-| `nav_goal_request` | `interaction_state` |
-| `nav_joystick_request` | `pose` |
-| `estop_request` | `lidar` (binary) |
-| `lidar_settings_request` | `agent_message` |
-| `user_message_request` | `agent_skill` |
-| `client_pose` | `localization_context` |
-| `client_presence` (optional) | `presence_state` (optional) |
-| `localization_tracking` | `localization_context` |
-| `localization_capture_progress` | `localization_status` |
-
-**Inbound naming.** Commands use `*_request` (`nav_goal_request`,
-`estop_request`, `user_message_request`). Unsolicited telemetry uses a bare
-noun (`client_pose`). Binary payloads use a bare noun
-(`localization_observations`). Handshake-only: `hello_request`. Server-initiated
-exception: `localization_observations_request`.
-
-**Agent conversation.** `user_message_request` is wearer text to the dimOS
-agent (gated on `hello.capabilities.agent`). `agent_message` is assistant text
-only. `agent_skill` is a tool invocation, not a chat turn. On the dimOS side
-the inbound string is published as `human_input: Out[str]`.
+| Lane | Direction | Messages |
+| --- | --- | --- |
+| Control | Client → server | `hello_request`, `state_request`, `interaction_request`, `manipulation_request`, `navigation_map_request`, `nav_goal_request`, `nav_joystick_request`, `estop_request`, `resume_operation_request`, `lidar_settings_request`, `user_message_request`, `client_pose`, `client_presence`, `client_error`, `localization_start_request`, `localization_tracking`, `localization_capture_progress` |
+| Control | Server → client | `hello`, `state`, `interaction_state`, `interaction_result`, `manipulation_state`, `manipulation_result`, `pose`, `agent_message`, `agent_skill`, `presence_state`, `localization_observations_request`, `localization_context`, `localization_result`, `localization_status`, `speech_transcription_result` |
+| Bulk | Client → server | `bulk_hello_request`, `bulk_get`, `navigation_map_grid_ack`, `bulk_upload_begin`, `bulk_upload_cancel`, `speech_transcription_cancel`, ARB2 upload chunks |
+| Bulk | Server → client | `bulk_hello`, `bulk_record`, `bulk_error`, `bulk_upload_ready`, `bulk_upload_result`, binary LiDAR and navigation map records |
 
 **Browser dictation.** When `hello.speech_transcription` is true and agent capability
 is available, a browser can upload a recording on its authenticated bulk socket:
@@ -1472,37 +1540,6 @@ on bulk retires the matching waiter; upload cancellation still uses its upload I
 Clients discard replies after cancellation, disconnection or replacement recording.
 Dictation only edits the wearer draft: it never publishes `human_input` or issues
 an agent goal until the wearer explicitly presses Send.
-
-Paired requests: `hello_request` → `hello`, `state_request` → `state`,
-`localization_observations_request` → `localization_observations` →
-`localization_result` (on success), `nav_goal_request` → revisioned
-`interaction_state` navigation facts (via dimOS planner). `nav_joystick_request` takes effect through dimOS
-`MovementManager` (`tele_cmd_vel`).
-`estop_request` and `lidar_settings_request` take effect through
-a broadcast `state` update. `user_message_request` takes effect through outbound `agent_message`
-and `state.agent.idle`. `client_pose` is unsolicited inbound telemetry for
-`ar_get_client_pose`. `pose` and `lidar` are unsolicited outbound telemetry.
-
-
-### Preview request correlation
-
-A preview request may include `preview_id`, a non-empty string of at most 128
-characters, only alongside `preview: true`. The server echoes it on every preview
-response, including empty paths and responses while that client’s planner is busy.
-New clients supply an identifier and accept only the current matching reply.
-Navigation previews and routes use revisioned interaction snapshots and bulk references.
-A client retires a request after five seconds, discards late replies, and queues its
-latest aim under the normal throttle. A preview reply without an identifier disables
-preview for that connection. Neither condition prevents normal goal confirmation.
-
-### Optional server display metadata
-
-`hello.server_info` is an optional object with optional string fields `robot_ip`,
-`dimos_version`, and `armodule_version`. Versions describe installed packages in
-ARModule's running process. The robot address comes from effective dimOS configuration;
-replay/simulation is displayed as `Simulated`. Missing metadata means unavailable,
-not disconnected. Older servers may omit the object; clients ignore unknown fields.
-The page's server address remains distinct from the robot address.
 
 ## Localization qualification and coordinate correction
 
@@ -1545,23 +1582,12 @@ conservative quality score rather than a calibrated probability.
 `heading_threshold_deg` (30), `marker_preference_s` (3), and
 `headset_travel_threshold_m` (10). Distances must be finite and positive, angle is
 in (0, 180], and preference is finite and nonnegative. Changes apply at restart.
-`episode_timeout_s` defaults to 12. Historical `anchor_max_age_s` and
-`robot_timing_uncertainty_s` settings remain readable for configuration compatibility;
-they do not expire accepted independent map alignments or impose stillness.
+`episode_timeout_s` defaults to 12.
 A robot clock/frame reset retires pending work and connections; AR navigation
 requires restarting dimOS mapping with a fresh map.
 
-The rigid metric boundary is defined under
-[metric source calibration](#metric-source-calibration). The read-only
-`tools/check_go2_registration.py` utility is a historical recording diagnostic: it
-compares a proposed packet translation and fixed XY scaling against unchanged
-world geometry. Those comparisons can reject an unsafe correction; they do not
-qualify physical metric scale or prescribe a runtime mapping. Headset camera
-calibration procedures are in [CALIBRATION.md](../clients/webxr/CALIBRATION.md).
-
-### Odometry reference continuity
-
-`hello.odom_reference_id` is a required opaque identifier for the current server odometry reference. It remains unchanged across client socket reconnects and changes when the server or robot odometry source restarts. Clients may restore a retained localization only when both `odom_reference_id` and `shared_frame_id` match the accepted alignment and the headset tracking space has not reset. A client that missed root adoption must relocalize. Missing identifiers invalidate hello; changed identifiers require re-localization; navigation commands remain disabled during reconnect.
+See [metric source calibration](#metric-source-calibration) for the rigid metric
+boundary and [WebXR calibration](../clients/webxr/CALIBRATION.md) for headset camera setup.
 
 ## Manipulation details
 
@@ -1819,31 +1845,3 @@ plans remain tracked until completion or timeout but never block advisory IK or
 authorize Execute. Native timeout quarantine remains in effect until actual work
 returns. Advisory evaluation uses the configured solver iteration budget in its
 separate worker, preserving collision checks and exact Plan/Execute validation.
-
-### Marker-only localization telemetry
-
-`localization_status` carries the current shared and odometry identities in every
-mode. Provider `map_code` is optional metadata. Robot-scoped `deferred` reasons
-`robot_pose_unavailable` and `robot_pose_available` may omit `episode_id`. Clients
-reject stale shared/odom references. Live telemetry state is independent of
-headset capture. A missing pose at the capture timestamp defers only that capture
-with the episode-scoped reason `capture_pose_unavailable`.
-Unavailable camera/pose data and cloud admission waits are not unsuccessful VPS
-queries and must not announce that VPS failed. Initial setup still tries two actual
-unsuccessful VPS queries before tag fallback, then alternates tag and VPS attempts.
-
-
-### Cancel a navigation goal without E-stop
-
-Send `interaction_request` with `action:"cancel_navigation"`, unique `request_id`,
-current `epoch`, and finite `goal_ts` matching the active navigation goal's `ts`.
-A connected client may cancel that manual goal without holding its movement lease.
-The ordinary `interaction_result` acknowledges acceptance or rejection; clients
-must not display successful cancellation before acceptance. A stale epoch or goal
-cannot cancel a replacement goal. Repeated request IDs return the cached result
-without repeating native effects. Manipulation ownership and agent mode reject this
-operation. Accepted cancellation retires navigation authority, previews and the
-active goal, stops native navigation through its guarded recovery service, and
-broadcasts the resulting state. Native admission stays closed until stop recovery
-is confirmed. It does not latch E-stop or modify manipulation state. Dedicated
-`estop_request` remains a global latched stop, including when a goal is active.

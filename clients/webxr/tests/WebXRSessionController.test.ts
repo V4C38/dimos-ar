@@ -11,7 +11,7 @@ function fixture() {
   const effects = { suspend: vi.fn(), reset: vi.fn(), resume: vi.fn(), recoverUnknownReset: vi.fn(),
     reviewAlignment: vi.fn(), inputSourcesChanged: vi.fn(), detach: vi.fn(), end: vi.fn() };
   const controller = new WebXRSessionController({ renderer: () => renderer, localized: () => localized,
-    setupCompleted: () => localized, ...effects });
+    setupCompleted: () => true, ...effects });
   let viewer: XRViewerPose | null = { emulatedPosition: false } as XRViewerPose;
   const frame = { getViewerPose: () => viewer } as unknown as XRFrame;
   return { controller, session, original, offset, renderer, effects, frame,
@@ -30,30 +30,36 @@ describe("immersive session lifecycle", () => {
     expect(f.controller.sample(5010, f.frame)?.reference).toBe(f.original);
     expect(f.effects.reset).toHaveBeenCalledOnce();
     expect(f.effects.suspend).toHaveBeenCalledOnce();
-    expect(f.effects.reviewAlignment).toHaveBeenCalledWith("headset-resume");
+    expect(f.effects.reviewAlignment).not.toHaveBeenCalled();
     expect(f.controller.sample(5020, f.frame)?.deltaS).toBeCloseTo(0.01);
   });
 
-  it("compensates reported resets and delegates unknown resets without clearing alignment", () => {
+  it("compensates known resets and reviews an unknown reset once after tracking returns", () => {
     const f = fixture(); f.controller.start(f.session as unknown as XRSession); f.controller.sample(0, f.frame);
     const inverse = {};
     f.original.dispatchEvent(Object.assign(new Event("reset"), { transform: { inverse } }));
     expect(f.original.getOffsetReferenceSpace).toHaveBeenCalledWith(inverse);
     expect(f.renderer.setReferenceSpace).toHaveBeenCalledWith(f.offset);
     f.controller.sample(10, f.frame);
+    expect(f.effects.reviewAlignment).not.toHaveBeenCalled();
+    f.offset.dispatchEvent(new Event("reset"));
+    f.setLocalized(false);
     f.offset.dispatchEvent(new Event("reset"));
     expect(f.effects.recoverUnknownReset).toHaveBeenCalledOnce();
     expect(f.effects.reset).toHaveBeenCalledOnce();
     expect(f.controller.tracking).toBe(false);
+    f.controller.sample(20, f.frame);
+    expect(f.effects.reviewAlignment).toHaveBeenCalledWith("reference-reset");
+    expect(f.effects.reviewAlignment).toHaveBeenCalledOnce();
   });
 
-  it("reviews extended pose loss and ignores stale session events after replacement or teardown", () => {
+  it("resumes quietly after extended pose loss and ignores stale session events after replacement or teardown", () => {
     const f = fixture(); f.controller.start(f.session as unknown as XRSession); f.controller.sample(0, f.frame);
     f.setViewer(null); f.controller.sample(100, f.frame);
     expect(f.controller.tracking).toBe(false);
     f.setViewer({ emulatedPosition: false } as XRViewerPose);
     expect(f.controller.sample(1200, f.frame)?.deltaS).toBe(0);
-    expect(f.effects.reviewAlignment).toHaveBeenCalledWith("tracking-loss");
+    expect(f.effects.reviewAlignment).not.toHaveBeenCalled();
     const replacement = Object.assign(new EventTarget(), { visibilityState: "visible" });
     f.controller.start(replacement as unknown as XRSession);
     f.session.dispatchEvent(new Event("inputsourceschange"));

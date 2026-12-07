@@ -1,4 +1,4 @@
-<h1 align="center">Augmented Reality: the Interface for Physical AI</h1>
+<h1 align="center">Augmented Reality: the interface for robotics</h1>
 
 <p align="center">
   <a href="https://github.com/V4C38/spectacles-dimensional-os"><img src="https://img.shields.io/badge/GitHub-repo-181717?style=flat-square&logo=github&logoColor=white" alt="GitHub"></a>
@@ -39,7 +39,7 @@
   </tr>
   <tr>
     <td><b>Arms</b></td>
-    <td><img src="https://raw.githubusercontent.com/dimensionalOS/dimos/main/assets/readme/tier-beta.svg" width="14" height="14" alt="beta">&nbsp;<a href="https://shop.anvil.bot/products/openyam">OpenYAM</a></td>
+    <td><img src="https://raw.githubusercontent.com/dimensionalOS/dimos/main/assets/readme/tier-stable.svg" width="14" height="14" alt="stable">&nbsp;<a href="https://shop.anvil.bot/products/openyam">OpenYAM</a></td>
   </tr>
   <tr>
     <td><b>HMDs</b></td>
@@ -72,6 +72,41 @@
 <br>
 
 <details>
+<summary><strong>Requirements</strong></summary>
+
+<br>
+
+Install Git, Git LFS, Python 3.12 and Node 22. Install Git LFS before cloning so the checkout can hydrate the Lens packages, demo media and printable markers.
+
+```sh
+git lfs install
+git clone https://github.com/V4C38/spectacles-dimensional-os.git
+cd spectacles-dimensional-os
+git lfs pull
+```
+
+</details>
+
+## Capabilities
+
+A **capability** is a function the running stack exposes. ARModule reports the set when a client connects, and the client shows only the controls that are available.
+
+<p align="center">
+  <img src="assets/specs_dimos_arwalk.gif" alt="OpenYAM arm control and motion preview in dimOS AR" width="800" />
+</p>
+
+| Capability | Description | Quadruped | Arm |
+| --- | --- | :---: | :---: |
+| **Localization** | Aligns headset and robot in one shared space | ✓ | ✓ |
+| **Navigation** | Place goals, set heading, preview routes, joystick | ✓ | |
+| **Manipulation** | Move the arm target, preview IK, execute checked plans, gripper | | ✓ |
+| **LiDAR** | Live LiDAR in the room | ✓ | |
+| **Agentic I/O** | Talk or type to the agent, hear and read its replies, see its actions in space | ✓ | |
+| **Emergency Stop** | Stops the robot, always reachable | ✓ | ✓ |
+
+You switch between **Manual** (spatial controls) and **Agent** mode in the main menu.
+
+<details>
 <summary><strong>Provided Blueprints</strong></summary>
 
 <br>
@@ -88,25 +123,6 @@ Run one with `dimos run dimos-ar.<name>`, or pick it in the launcher.
 
 </details>
 
-## Capabilities
-
-A **capability** is a function the running stack exposes. ARModule reports the set when a client connects, and the client shows only the controls that are available.
-
-| Capability | Description | Quadruped | Arm |
-| --- | --- | :---: | :---: |
-| **Localization** | Aligns headset and robot in one shared space | ✓ | ✓ |
-| **Navigation** | Place goals, set heading, preview routes, joystick | ✓ | |
-| **Manipulation** | Move the arm target, preview IK, execute checked plans, gripper | | ✓ |
-| **LiDAR** | Live LiDAR in the room | ✓ | |
-| **Agentic I/O** | Talk or type to the agent, hear and read its replies, see its actions in space | ✓ | |
-| **Emergency Stop** | Stops the robot, always reachable | ✓ | ✓ |
-
-You switch between **Manual** (spatial controls) and **Agent** mode in the main menu.
-
-<p align="center">
-  <img src="assets/specs_dimos_arwalk.gif" alt="Spatial robot controls and LiDAR visualization on SPECS" width="800" />
-</p>
-
 ## Setup
 
 <details>
@@ -114,41 +130,24 @@ You switch between **Manual** (spatial controls) and **Agent** mode in the main 
 
 <br>
 
-The launcher is a small local web app that installs dimOS, starts the robot stack with ARModule and the WebXR server, and shows the host IP, PIN, and WebXR URL.
+The launcher is a browser app for setting up dimOS and running a robot with AR controls. A **blueprint** is a preset for what to run, such as Go2 navigation or OpenYAM arm control.
 
 <p align="center">
   <img src="assets/launcher.png" alt="dimOS launcher ready to start the Unitree Go2 AR example recording, with the complete setup and Run blueprint controls visible" width="800" />
 </p>
 
-Double-click [`Start Launcher.command`](launcher/Start%20Launcher.command), or run:
+On macOS, double-click [`Start Launcher.command`](launcher/Start%20Launcher.command). You can also run this from the repository folder.
 
 ```sh
 ./launcher/scripts/start-launcher.sh
 ```
 
-1. Open **http://127.0.0.1:8790**, keep the terminal open.
-2. **Install** dimOS, or point to an existing install. The tested revision is in [`.dimos-revision`](.dimos-revision).
-3. Pick the robot (**Go2** / **OpenYAM**) and source (**Device**, **Simulated**, **Recording**).
-4. Choose [localization](#localization-alignment), press **Start**, and use the displayed **WebXR URL** for WebXR or the host IP and **PIN** for Spectacles.
+1. Open [the launcher](http://127.0.0.1:8790). Under **dimOS install**, choose **Download from GitHub** and click **Install**, or select your existing dimOS folder.
+2. Under **dimOS setup**, pick a blueprint. Under **Robot source**, select your device.
+3. For a live robot, open **Localization** and choose how the headset should align with the robot. Use a **printed AprilTag on the robot**, a previously scanned room with VPS, or both. See the [localization guide](#localization-alignment). If you chose the agent blueprint, enter your OpenAI API key under **Agent**.
+4. Click **Run blueprint**. On a headset connected to the same network, open the displayed **WebXR URL** or enter the host IP and PIN in the Spectacles Lens.
 
-Install Graphviz on the dimOS host to generate blueprint diagrams
-(`sudo apt install graphviz` on Ubuntu or `brew install graphviz` on macOS).
-Run `dot -V` in the same environment that launches dimOS to confirm it is available.
-
-Agent mode needs an `OPENAI_API_KEY`.
-
-WebXR dictation uses the browser's speech API when available, with local Whisper
-as a fallback. The standard dimOS agent dependencies include its Whisper backend.
-For a minimal install, add only the speech dependencies in the selected dimOS
-environment from the repository root:
-
-```sh
-/path/to/dimos/.venv/bin/python3 -m pip install -e './dimos-ar[speech]'
-```
-
-Reconnect after installing the speech dependencies.
-The first recording can prepare the local model; dictation fills a draft and Send
-remains explicit.
+> ⓘ **Try it without a robot.** Select **Simulated Hardware** under **Robot source** to use the Go2 demo recording or the OpenYAM simulator.
 
 </details>
 
@@ -157,25 +156,23 @@ remains explicit.
 
 <br>
 
-These are external dimOS blueprints. The namespace is the package name.
+From the repository folder, run `./launcher/scripts/setup.sh` to install dimOS and the AR extension, or to set up an existing dimOS installation. Then run `./launcher/scripts/start.sh` and choose a blueprint from the menu.
+
+To start a Go2 directly, connect it to the same network as the dimOS computer and replace the example IP with your robot's address.
 
 ```sh
-dimos run dimos-ar.unitree-go2-ar
-dimos run dimos-ar.unitree-go2-ar-agentic
-dimos run dimos-ar.openyam-ar-planner
+./launcher/scripts/start.sh --blueprint unitree_go2_ar --robot-ip 192.168.1.10
 ```
 
-A real Go2 takes `--robot-ip`. Install Graphviz on the dimOS host to generate blueprint diagrams
-(`sudo apt install graphviz` on Ubuntu or `brew install graphviz` on macOS).
-Run `dot -V` in the same environment that launches dimOS to confirm it is available.
-
-Agent mode needs an `OPENAI_API_KEY`.
+Use `--robot-ip simulated` to play the Go2 example recording without a robot. For OpenYAM, add `--manipulation` when running setup. **A physical OpenYAM needs a Linux computer** with [SocketCAN configured](dimos-ar/dimos/ar/manipulation/README.md#runtime-and-setup). To run the agent blueprint from the terminal, set `OPENAI_API_KEY` first.
 
 </details>
 
 ## Localization (Alignment)
 
 Headset tracking, robot odometry and arm kinematics use different coordinate systems. **Localization** aligns them in one shared **map** frame, so robot poses, routes and LiDAR line up with the real room, and goals you place land where you see them.
+
+A **frame** is a coordinate system with an origin and axes. The **body frame** moves with the robot. **Odometry** estimates how the robot has moved since it started tracking, and **odom** is the frame it uses for that estimate. The **map frame** is the shared reference for positions in the room.
 
 <p align="center">
   <img src="assets/localization_concept.svg" alt="Two headset tracking frames, robot odometry frame and robot body frame aligned with the shared map" width="800" />
@@ -202,7 +199,7 @@ Headset tracking, robot odometry and arm kinematics use different coordinate sys
   <sub>AprilTag alignment: mobile robot and fixed arm.</sub>
 </p>
 
-The shared map initially matches odom. A tag fixed to the robot aligns the headset tracking frame with that map. A mobile robot’s body frame moves within odom; a stationary arm has a fixed `base` frame and a moving `gripper_tip` frame, computed from joint feedback.
+The shared map initially matches odom. **A tag fixed to the robot aligns the headset tracking frame** with that map. A mobile robot’s body frame moves within odom; a stationary arm has a fixed `base` frame and a moving `gripper_tip` frame, computed from joint feedback.
 
 Configure `marker_id`, `size_m` (black-square edge) and the marker’s `position` / `orientation` relative to the robot base. Prints are in [`assets/markers/`](assets/markers/).
 
@@ -227,7 +224,7 @@ Set them in the launcher, or as `armodule.fiducial_marker_mounts` in `~/.config/
   <sub>Headset and robot align with map (VPS).</sub>
 </p>
 
-VPS registers camera observations against a scanned visual map. Its first connected registration can adopt that map as the shared reference; existing content stays in place physically. Later fixes update alignment beneath that reference.
+**VPS registers camera observations against a scanned visual map**. Its first connected registration can adopt that map as the shared reference; existing content stays in place physically. Later fixes update alignment beneath that reference.
 
 For a saved dimOS LiDAR map on Go2, set **dimOS saved map** under Localization. Enter a dimOS keyframe map name or browse to a `.map.db` file. Enable Fiducial marker or VPS for headset localization. The launcher configures `armodule.localization.native_map_file` and `pgovoxelmapper.map_file` together. Set both when using the CLI. For a legacy `.pc2.lcm` point cloud, record a keyframe map with the native `unitree-go2-map` blueprint or clear **dimOS saved map** to start with live mapping. dimOS registers odometry in the saved map and ARModule connects that reference to the shared map. LiDAR and VPS maps have separate origins until registered.
 
@@ -243,7 +240,9 @@ Set them in the launcher, or export `MULTISET_CLIENT_ID` and `MULTISET_CLIENT_SE
 
 ## ARModule
 
-ARModule is an add-on to [dimOS](https://github.com/dimensionalOS/dimos). It does not modify dimOS source. It provides the [capabilities](#capabilities) by passing dimOS data and streams through to the AR clients and back: an adapter, with spatial alignment as the part that places that data in the room. Any dimOS blueprint can include it. Connect the In/Out streams and the clients see the robot.
+A dimOS **module** is a component that does one job, such as reading a camera or planning a route. Modules exchange typed messages through input and output streams, and a **blueprint** connects those streams into a working robot application. [dimOS modules guide](https://github.com/dimensionalOS/dimos/blob/main/docs/usage/modules.md)
+
+**ARModule** is an add-on module that connects a dimOS blueprint to the SPECS and WebXR clients. It sends robot poses, sensor data, and planned paths to the headset, and passes actions such as navigation goals and arm targets back to dimOS.
 
 ```mermaid
 flowchart LR
@@ -253,6 +252,10 @@ flowchart LR
   Core <--> WebXR["WebXR"]
   Core <--> Specs["SPECS"]
 ```
+
+In the graph, dimOS handles hardware, planning, and execution. ARModule **aligns the headset and robot in a shared map** so paths, points, and targets appear in the right place. It also manages client connections and coordinates control when several people connect to the same robot.
+
+> ⓘ **One robot per ARModule.** Multiple headsets can connect to the same ARModule instance, which serves one robot on port **8787**.
 
 <details>
 <summary><strong>Package layout and protocol</strong></summary>
@@ -272,13 +275,13 @@ The package lives in [`dimos-ar/dimos/ar/`](dimos-ar/dimos/ar/). After the modul
 | `sensors/` | LiDAR and sensor presentation |
 | `robot/` | Robot state, agent mode, Emergency Stop |
 
-The protocol uses two WebSocket lanes: **control** for state, editing control and commands, and **bulk** for LiDAR, navigation maps, images, models and trajectories. The map is streamed only while a client has it open; unchanged grid data is reused after acknowledgement while pose and route updates continue. One backend serves one robot on port **8787**; multiple clients can connect.
+The protocol uses two WebSocket lanes: **control** for state, editing control and commands, and **bulk** for LiDAR, navigation maps, images, models and trajectories. The map is streamed only while a client has it open; unchanged grid data is reused after acknowledgement while pose and route updates continue.
 
 </details>
 
 ## Clients
 
-SPECS and WebXR implement the protocol and provide the UI.
+ARModule uses this protocol to communicate with its clients. The SPECS and WebXR clients implement it and provide the interface and interactions for controlling robots in AR.
 
 ### ClientCore
 
@@ -291,16 +294,16 @@ SPECS and WebXR implement the protocol and provide the UI.
 
 <br>
 
-A native Lens for Spectacles, built in Lens Studio. Hands pinch the panels and grab goals or the arm target in space. The navigation map opens below the menu when navigation maps are available. Poke the map or aim the laser and pinch briefly to place a navigation goal. Hold and drag to pan, drag the robot marker to reposition a goal, and use two hands to scale the map. Poke the compass or follow pin to change the map view. The Capabilities page controls map visibility and navigation via the map. The main menu provides the emergency stop.
+SPECS is a **native Spectacles Lens written in TypeScript** as a Lens Studio project. It uses [ClientCore](clients/core/src/) for communication with ARModule and shared robot controls. The Spectacles Interaction Kit (SIK) handles hand input, and the Spectacles UI Kit supplies the panels and controls.
+
+> ⓘ **Rendering on Spectacles.** The Lens has lower visual fidelity than WebXR and displays up to 1,000 LiDAR points. Lower the point limit in **Capabilities** to reduce rendering load.
 
 <p align="center">
-  <img src="assets/specs_golden_menu.png" alt="SPECS runtime menu" width="48%" />
-  <img src="assets/specs_golden_nav.png" alt="SPECS navigation goal in the room" width="48%" />
+  <img src="assets/specs_golden_menu.png" alt="SPECS main menu in Agent mode" width="48%" />
+  <img src="assets/specs_golden_nav.png" alt="SPECS arm planning preview with the OpenYAM robot" width="48%" />
 </p>
 
-Install **Git LFS** before cloning, then run `git lfs install` and `git lfs pull` in the checkout. The Lens packages are included in Git LFS; no local Core package rebuild is needed. Open [`clients/specs/spectacles-dimensional-os.esproj`](clients/specs/spectacles-dimensional-os.esproj) in **Lens Studio 5.15.4** and wait for the first package import and TypeScript compilation to finish. Lens Studio generates its ignored `Cache/` locally. Send the Lens to the headset and connect with the launcher PIN.
-
-If Lens Studio reports “Failed to perform file operation on folder” for `Cache/TypeScript`, see the [cache recovery instructions](clients/specs/tools/README.md#typescript-cache-folder-error).
+After fetching the project files with Git LFS, open the [Lens Studio project](clients/specs/spectacles-dimensional-os.esproj) in **Lens Studio 5.15.4**. Send the Lens to your Spectacles, then connect using the host IP and PIN shown in the launcher.
 
 </details>
 
@@ -309,18 +312,16 @@ If Lens Studio reports “Failed to perform file operation on folder” for `Cac
 
 <br>
 
-A Three.js and WebXR client for Quest 3 and Quest 3S. Hands and controllers can use the navigation map to inspect and place goals, pan and scale the view, and follow or recenter on the robot. The main menu provides the emergency stop.
+WebXR is the browser client for **Meta Quest 3 and Quest 3S**. It uses Three.js for 3D rendering, XR Blocks for spatial input and UI, and ClientCore for shared robot controls. You can use **hand tracking or Touch controllers** to operate the panels, place robot goals, and interact with the map. The Quest headsets have more rendering headroom than Spectacles, so this client can draw denser LiDAR and more detailed overlays. [XR Blocks](https://github.com/google/xrblocks) · [ClientCore](clients/core/src/)
+
+> ⓘ **Adding a headset.** For a headset with compatible WebXR and camera access, add a profile with measured camera intrinsics so ARModule can localize from its camera images. [Headset calibration guide](clients/webxr/CALIBRATION.md)
 
 <p align="center">
-  <img src="assets/webxr_golden_menu.png" alt="WebXR runtime menu with a hand" width="48%" />
-  <img src="assets/webxr_golden_nav.png" alt="WebXR navigation goal placed by hand" width="48%" />
+  <img src="assets/webxr_golden_menu.png" alt="WebXR main menu and map with a Quest controller" width="48%" />
+  <img src="assets/webxr_golden_nav.png" alt="WebXR navigation path and goal with LiDAR around the Go2" width="48%" />
 </p>
 
-```sh
-cd clients/webxr && npm ci && npm run dev
-```
-
-Open the URL. No PIN; the dev server connects on its own. Run ARModule on the same machine for the `/ar` proxy.
+Start a blueprint in the launcher, then open its **WebXR URL** in the Quest browser and follow the setup prompts. For local development, run the web client and ARModule on the same computer. [WebXR setup guide](clients/webxr/README.md)
 
 </details>
 

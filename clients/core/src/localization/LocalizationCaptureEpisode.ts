@@ -58,7 +58,7 @@ type CaptureEpisode =
   | { phase: "idle"; request: CaptureRequest | null; retryAt: number | null }
   | { phase: "waiting_for_geometric_gate"; request: CaptureRequest }
   | { phase: "waiting_for_retry"; request: CaptureRequest; retryAt: number }
-  | { phase: "capturing"; request: CaptureRequest; observations: LocalizationObservation[]; nextAt: number }
+  | { phase: "capturing"; request: CaptureRequest; observations: LocalizationObservation[]; nextAt: number; retriedFrame: boolean }
   | { phase: "awaiting_result"; request: CaptureRequest; capturedCount: number }
   | { phase: "failed"; request: CaptureRequest | null; failure: CaptureFailure; retryAt: number | null };
 
@@ -287,13 +287,10 @@ export class LocalizationCaptureEpisode {
     }
     if (episode.phase === "waiting_for_geometric_gate") {
       try {
-        if (this.geometricGatePasses()) this.enterCapturing(episode.request);
-        else if (this.preferredTimedOut(episode.request, now)) {
-          if (this.request?.purpose === "robot") {
-            this.captureProgress("unavailable");
-            this.resetIdle();
-          } else this.enterCapturing(episode.request);
-        }
+        if (this.preferredTimedOut(episode.request, now)) {
+          this.trace("geometric-gate-expired", "Capturing without a reliable projected robot position");
+          this.enterCapturing(episode.request);
+        } else if (this.geometricGatePasses()) this.enterCapturing(episode.request);
       } catch (error) {
         this.enterFailed(errorMessage(error));
         return;
@@ -405,7 +402,7 @@ export class LocalizationCaptureEpisode {
   }
 
   private requiresContinuousGate(): boolean {
-    return this.request?.capture_policy === "robot_los_required" || this.request?.purpose === "robot";
+    return this.request?.capture_policy === "robot_los_required";
   }
 
   private shouldWaitForGeometricGate(): boolean {
@@ -427,7 +424,7 @@ export class LocalizationCaptureEpisode {
   }
 
   private enterCapturing(request: CaptureRequest): void {
-    this.episode = { phase: "capturing", request, observations: [], nextAt: this.clock.now() };
+    this.episode = { phase: "capturing", request, observations: [], nextAt: this.clock.now(), retriedFrame: false };
     this.captureProgress("capturing");
     this.camera.start();
   }
@@ -446,7 +443,7 @@ export class LocalizationCaptureEpisode {
         catch (settleError) { this.captureFailed(settleError); }
       });
     } catch (error) {
-      this.captureFailed(error);
+      this.onCaptureSettled(episode, null, error);
     }
   }
 
@@ -463,10 +460,16 @@ export class LocalizationCaptureEpisode {
         this.captureFailed(gateError);
         return;
       }
+      if (episode.request.message.episode_id && !episode.retriedFrame && isRetryableCaptureError(error)) {
+        episode.retriedFrame = true;
+        episode.nextAt = this.clock.now() + this.geometry.frameSpacingS;
+        this.trace("capture-retry", errorMessage(error));
+        return;
+      }
       this.captureFailed(error);
       return;
     }
-    if (episode.request.message.purpose === "robot" && this.shouldWaitForGeometricGate()) {
+    if (this.requiresContinuousGate() && this.shouldWaitForGeometricGate()) {
       this.onRequest(episode.request.message);
       return;
     }
@@ -506,12 +509,7 @@ export class LocalizationCaptureEpisode {
   }
 
   private captureFailed(error: unknown): void {
-    if (this.request?.episode_id) {
-      this.captureProgress("unavailable");
-      this.resetIdle(false);
-      return;
-    }
-    this.enterFailed(errorMessage(error));
+    this.enterFailed(error === null ? "Camera returned no observation" : errorMessage(error));
     if (error !== null && typeof error === "object" && "retryable" in error && error.retryable === false && this.episode.phase === "failed") {
       this.episode.retryAt = null;
       this.camera.stop();
@@ -522,6 +520,7 @@ export class LocalizationCaptureEpisode {
     this.recoveryUntil = null;
     this.recoveryRequestedUntil = null;
     if (this.request?.episode_id) {
+      this.trace("capture-unavailable", reason);
       this.captureProgress("unavailable");
       this.resetIdle(false);
       return;
@@ -549,6 +548,10 @@ export class LocalizationCaptureEpisode {
     this.traceSink?.({ stage, atS: this.clock.now(), phase: this.episode.phase,
       captured: this.view().capturedCount ?? 0, detail });
   }
+}
+
+function isRetryableCaptureError(error: unknown): boolean {
+  return error !== null && typeof error === "object" && "retryable" in error && error.retryable === true;
 }
 
 function requireGeometry(geometry: CaptureGeometry): CaptureGeometry {

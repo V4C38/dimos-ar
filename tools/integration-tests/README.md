@@ -12,8 +12,7 @@ compact hand golden path (setup, navigation, map interactions, agent, LiDAR and 
 short controller walkthrough, then validates their media
 and coverage. Detailed behavior remains covered by backend and client unit tests.
 The native Specs command and Lens Studio prerequisites are described in
-`clients/specs/tools/README.md`. Native runs use Lens Studio 5.15 CLAD, disposable
-the production project by default in the documented workflow, actual SUK/SIK controls and source-project restoration.
+`clients/specs/tools/README.md`. Native runs use Lens Studio 5.15 CLAD and actual SUK/SIK controls. The recommended workflow uses `--production-project` with source restoration. The CLI defaults to a disposable project.
 
 Outputs are ignored and live under:
 
@@ -100,9 +99,6 @@ native run, including focused probes, must pass the source handoff audit.
 
 `python dimos-ar/tools/run_mock_manipulation_contract.py` exercises the installed dimOS planning/control composition through the current AR control/bulk protocol. Install `dimos-ar[manipulation,dev]` in the selected Python 3.12 environment first. The runner always selects mock hardware, disables relay/localization, uses a temporary configuration, chooses a localhost test port, and owns cleanup of its process group. The local CI gate and ARModule GitHub job run this contract; a browser mock planner does not replace it.
 
-Successful non-golden raw recordings are discarded after validation unless extra
-media is requested. Golden footage, screenshots, logs and failure recordings remain.
-
 ## Browser coverage boundary
 
 Browser CI contains two walkthroughs: the compact hand golden path (including
@@ -114,6 +110,9 @@ The catalog limits WebXR applicability to these walkthroughs; Specs also runs th
 declared native regressions.
 
 ## Review evidence
+
+Successful non-golden raw recordings are discarded after validation unless extra
+media is requested. Golden footage, screenshots, logs and failure recordings remain.
 
 The complete functional gate has no numeric test cutoff. Both client integration
 runners produce the canonical golden-path video by default and retain failure

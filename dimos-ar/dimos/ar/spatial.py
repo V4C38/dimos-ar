@@ -66,6 +66,26 @@ class FrameSnapshot:
         )
 
 
+@dataclass(frozen=True)
+class RobotMovementProjection:
+    """Convert between reported odometry and the marker's predicted movement."""
+
+    anchor_xy: tuple[float, float]
+    scale: float = 1.25
+
+    def project(self, position: Sequence[float]) -> tuple[float, float, float]:
+        return self._convert(position, self.scale)
+
+    def unproject(self, position: Sequence[float]) -> tuple[float, float, float]:
+        return self._convert(position, 1 / self.scale)
+
+    def _convert(
+        self, position: Sequence[float], scale: float
+    ) -> tuple[float, float, float]:
+        x, y = self.anchor_xy
+        return x + (position[0] - x) * scale, y + (position[1] - y) * scale, position[2]
+
+
 def transform_point(matrix: Matrix, position: Sequence[float]) -> tuple[float, float, float]:
     point = matrix[:3, :3] @ np.asarray(position, dtype=np.float64) + matrix[:3, 3]
     return float(point[0]), float(point[1]), float(point[2])

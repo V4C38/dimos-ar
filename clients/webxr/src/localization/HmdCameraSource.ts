@@ -165,7 +165,7 @@ export class HmdCameraSource implements CameraTrackingSource, CameraCaptureSourc
         try {
           const ts = frameTimeToClientClock(selectFrameTimestamp(metadata), this.clock, this.performanceNow());
           const pose = this.poseHistory.read(ts);
-          if (!pose) throw new Error("no viewer pose for capture timestamp");
+          if (!pose) throw Object.assign(new Error("no viewer pose for capture timestamp"), { retryable: true });
           // encode() draws synchronously here, before the video advances. The asynchronous
           // JPEG completion cannot change the pixels, timestamp, profile or sampled pose.
           const encoded = this.jpeg.encode(nextVideo);

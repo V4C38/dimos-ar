@@ -15,7 +15,7 @@ from dimos.ar.localization.coordinator import LocalizationCoordinator
 from dimos.ar.localization.types import LocalizedPose, TagResult, TagSighting
 from dimos.ar.localization.vps.admission import VpsAdmission
 from dimos.ar.robot.odometry import PoseBuffer
-from dimos.ar.spatial import frozen_matrix
+from dimos.ar.spatial import frozen_matrix, transform_point
 from dimos.ar.websocket.protocol import LocalizationCaptureProgress, LocalizationTracking, TimeSync
 from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
 from dimos.utils.transform_utils import matrix_to_pose
@@ -28,7 +28,7 @@ def transform(x=0, y=0, yaw=0):
 
 
 @pytest.fixture
-async def setup():
+async def setup(request):
     history = PoseBuffer()
     for ts in (99.9, 100.0, 100.1):
         history.push(PoseStamped(ts=ts, position=[0, 0, 0]), ts_server=ts)
@@ -64,6 +64,7 @@ async def setup():
         marker_preference_s=3,
         headset_travel_threshold_m=10,
         timeout_s=0.05,
+        go2_motion_prediction=getattr(request, "param", False),
         clock=lambda: 10.0,
         wall_clock=lambda: 100.0,
         on_frame_change=lambda frame, rebase: changes.append((frame, rebase)),
@@ -310,14 +311,15 @@ async def test_local_capture_runs_while_cloud_busy_and_checks_capture_timestamp(
     blocked.set()
 
 
-async def test_repeated_gate_wait_does_not_extend_deadline(setup):
+async def test_capture_watchdog_allows_client_los_wait_and_does_not_extend_on_wait(setup):
     from dimos.ar.websocket.protocol import LocalizationCaptureProgress
 
     f = setup
     episode = f.service._request("client", f.client, "robot")
     deadline = episode.deadline
+    assert deadline > 13
     f.service.progress(
-        LocalizationCaptureProgress(episode_id=episode.id, phase="capturing", travel_m=0),
+        LocalizationCaptureProgress(episode_id=episode.id, phase="waiting", travel_m=0),
         "client",
         TimeSync(ts_client=0.0, ts_server=0.0),
     )
@@ -327,6 +329,44 @@ async def test_repeated_gate_wait_does_not_extend_deadline(setup):
         TimeSync(ts_client=0.0, ts_server=0.0),
     )
     assert episode.deadline == deadline
+
+
+async def test_tag_only_gate_miss_gets_one_any_angle_capture(setup):
+    f = setup
+    f.service._vps = None
+    f.service._request("client", f.client, "robot")
+    f.service._finish("client", "deferred", "capture_unavailable")
+    f.service._tick()
+    retry = f.client.episode
+    assert retry is not None and retry.ungated
+    f.service._finish("client", "deferred", "capture_unavailable")
+    assert f.client.fallback is None
+
+
+async def test_mixed_mode_keeps_robot_vps_fallback_after_gate_miss(setup):
+    f = setup
+    f.service._vps_adopted = True
+    f.service._request("client", f.client, "robot")
+    f.service._finish("client", "deferred", "capture_unavailable")
+    f.service._robot_retry = 20
+    f.service._tick()
+    assert f.client.fallback == "robot"
+    assert f.client.episode is None
+    assert f.service._cloud_task is None
+    f.service._robot_retry = 0
+    f.service._tick()
+    assert f.service._cloud_task is not None
+    assert f.client.episode is None
+
+
+async def test_capture_watchdog_retires_inactive_episode(setup):
+    f = setup
+    episode = f.service._request("client", f.client, "robot")
+    f.client.active = False
+    f.service._clock = lambda: episode.deadline + 1
+    f.service._tick()
+    assert f.client.episode is None
+    assert f.messages[-1][1]["reason"] == "capture_timeout"
 
 
 async def test_shutdown_waits_for_owned_jobs_before_closing_provider(setup):
@@ -489,3 +529,148 @@ async def test_randomized_native_vps_composition_roundtrips(setup):
         np.testing.assert_allclose(
             f.service.frames.T_odom_map @ f.service.frames.T_map_odom @ point, point, atol=1e-12
         )
+
+
+@pytest.mark.parametrize("setup", [True], indirect=True)
+async def test_go2_fix_replaces_prediction_at_capture_time_and_scales_only_later_move(setup):
+    service = setup.service
+    shutter = setup.odometry.history.at_image_ts(100.0)
+    start = replace(shutter, position=(-1.6, 0, 0.1), ts_server=99.0)
+    current = replace(shutter, position=(0.4, -0.8, 0.2), ts_server=100.1)
+    assert service.predicted_position(start) == start.position
+    assert service.predicted_position(shutter) == pytest.approx((0.4, 0, 0))
+    assert service.predicted_position(current) == pytest.approx((0.9, -1.0, 0.2))
+
+    measured_edge = transform(20, 3, math.pi / 2)
+    assert service._commit_robot(
+        LocalizedPose(matrix_to_pose(measured_edge), "map", 0.9),
+        ts=shutter.ts_server,
+        travel=0,
+        heading=0,
+        snapshot=service.frames,
+        anchor=shutter,
+    )
+    frames = service.frames
+    assert transform_point(frames.T_map_odom, service.predicted_position(shutter)) == pytest.approx(
+        (20, 3, 0)
+    )
+    assert transform_point(frames.T_map_odom, service.predicted_position(current)) == pytest.approx(
+        (21, 3.5, 0.2)
+    )
+    native_projection = transform_point(frames.T_map_odom, current.position)
+    assert native_projection == pytest.approx((20.8, 3.4, 0.2))
+    assert transform_point(frames.T_odom_map, native_projection) == pytest.approx(current.position)
+    assert setup.odometry.history.at_image_ts(100.0) is shutter
+
+    service.reset()
+    assert service.predicted_position(current) == current.position
+
+
+@pytest.mark.parametrize("setup", [True], indirect=True)
+async def test_go2_tag_only_fix_corrects_headset_projection_without_changing_shared_prediction(setup):
+    service = setup.service
+    shutter = setup.odometry.history.at_image_ts(100.0)
+    start = replace(shutter, position=(-1.6, 0, 0), ts_server=99.0)
+    current = replace(shutter, position=(0.4, 0, 0), ts_server=100.1)
+    service.predicted_position(start)
+    shared_at_shutter = service.predicted_position(shutter)
+    shared_current = service.predicted_position(current)
+
+    await tag(setup)
+    acknowledge(setup)
+
+    assert service.predicted_position(shutter) == shared_at_shutter
+    assert service.predicted_position(current) == shared_current
+    T_tracking_map = np.linalg.inv(setup.client.alignment.T_map_tracking)
+    assert transform_point(T_tracking_map, shared_at_shutter) == pytest.approx((-1, -2, 0))
+    assert transform_point(T_tracking_map, shared_current) == pytest.approx((-0.5, -2, 0))
+
+    # A robot-only map update and rebase must preserve the measured headset-relative pose.
+    assert service._commit_robot(
+        LocalizedPose(matrix_to_pose(transform(20, 3, math.pi / 2)), "map", 0.9),
+        ts=shutter.ts_server,
+        travel=0,
+        heading=0,
+        snapshot=service.frames,
+        anchor=shutter,
+    )
+    updated_shared = transform_point(service.frames.T_map_odom, service.predicted_position(current))
+    T_tracking_map = np.linalg.inv(setup.client.alignment.T_map_tracking)
+    assert transform_point(T_tracking_map, updated_shared) == pytest.approx((-0.5, -2, 0))
+
+
+async def test_large_headset_vps_correction_applies_on_first_result(setup):
+    f = setup
+    await tag(f)
+    acknowledge(f)
+    assert f.service._commit_robot(
+        LocalizedPose(matrix_to_pose(transform()), "map", 0.9),
+        ts=100.0,
+        travel=0,
+        heading=0,
+        snapshot=f.service.frames,
+    )
+    f.vps.localize.return_value = LocalizedPose(matrix_to_pose(transform(2, 2)), "map", 0.9)
+    episode = f.service._request("client", f.client, "headset")
+    episode.capture_ts = 100.01
+    await f.service._headset("client", f.client, episode, _observation(100.01))
+
+    assert len(results(f)) == 2
+    assert results(f)[-1]["position"] == [2.0, 2.0, 0.0]
+
+
+async def test_large_robot_vps_correction_applies_on_first_result(setup):
+    f = setup
+    assert f.service._commit_robot(
+        LocalizedPose(matrix_to_pose(transform()), "map", 0.9),
+        ts=99.9,
+        travel=0,
+        heading=0,
+        snapshot=f.service.frames,
+    )
+    accepted = f.service.frames
+    f.vps.localize.return_value = LocalizedPose(matrix_to_pose(transform(0.9)), "map", 0.9)
+
+    sample = SimpleNamespace(
+        observation=_observation(100.01), source_generation=0, frames=accepted, travel_m=0.0
+    )
+    f.service._robot_images.newest = lambda **_: sample
+    await f.service._robot()
+
+    assert f.service.frames.revision == accepted.revision + 1
+    assert transform_point(f.service.frames.T_map_odom, (0, 0, 0)) == pytest.approx((0.9, 0, 0))
+
+
+async def test_headset_vps_miss_retries_tag_without_line_of_sight_gate(setup):
+    f = setup
+    episode = f.service._request("client", f.client, "headset")
+    episode.capture_ts = 100.0
+    await f.service._headset("client", f.client, episode, _observation(100.0))
+
+    f.client.retry_at = 0
+    f.service._tick()
+
+    request = f.messages[-1][1]
+    assert request["type"] == "localization_observations_request"
+    assert request["purpose"] == "robot"
+    assert request["capture_policy"] == "any_angle"
+
+
+async def test_manual_tag_realign_reissues_headset_origin_after_robot_correction(setup):
+    f = setup
+    await tag(f)
+    acknowledge(f)
+    f.client.alignment = replace(f.client.alignment, source="vps")
+    prior = f.client.alignment
+    f.service.manual("client")
+    episode = f.client.episode
+    episode.capture_ts = 100.0
+
+    await f.service._tag("client", f.client, episode, (_observation(100.0),))
+
+    result = results(f)[-1]
+    assert result["alignment_id"] != prior.id
+    assert result["frame_revision"] == f.service.frames.revision == 1
+    acknowledge(f)
+    assert f.client.alignment.source == "vps"
+    np.testing.assert_allclose(f.client.alignment.T_map_tracking, prior.T_map_tracking)

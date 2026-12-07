@@ -36,7 +36,7 @@ export class WebXRApp extends xb.Script {
       resume: () => {
         this.inputController.setEnabled(true);
         client.resumeTracking();
-        if (client.ui.wizardStep === "localization" && !client.originStore.hasTrackingOrigin &&
+        if (!client.ui.setupCompleted && client.ui.wizardStep === "localization" && !client.originStore.hasTrackingOrigin &&
             client.episode.view().phase === "idle") client.ui.restartLocalization();
       },
       recoverUnknownReset: () => client.recoverUnknownTrackingReset(),

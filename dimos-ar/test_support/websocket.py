@@ -30,7 +30,7 @@ def _pick_free_port() -> int:
 
 def _sample_hello(_client_id: str) -> HelloBody:
     return HelloBody(
-        server_info={"robot_ip": "10.0.0.42", "armodule_version": "0.2.0"},
+        server_info={"robot_ip": "10.0.0.42", "armodule_version": "2.0.0"},
         robot=RobotDescription(
             display_name=UNITREE_GO2_PROFILE.display_name,
             body_bounds_m=UNITREE_GO2_PROFILE.body_bounds_m,

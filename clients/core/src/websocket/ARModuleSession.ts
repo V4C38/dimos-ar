@@ -790,6 +790,7 @@ export class ARModuleSession {
         }
         break;
       case "pose": {
+        if (!this.clientTrackingOriginStore.acceptsFrameRevision(message.frame_revision)) return;
         const link = this.state?.robot_link;
         if (link && (link.status !== "online" || message.source_generation !== link.source_generation)) return;
         const replayGeneration = this.state?.playback?.source_generation;
@@ -804,8 +805,20 @@ export class ARModuleSession {
         const previous = this.clientTrackingOriginStore.sharedFrameContext;
         if (!this.clientTrackingOriginStore.setSharedFrameContext(message)) return;
         const changed = previous?.shared_frame_id !== message.shared_frame_id;
+        const verifiedRebase = changed && !message.reset && message.rebase !== undefined &&
+          previous?.shared_frame_id === message.rebase.previous_shared_frame_id;
+        const keepSubmission = verifiedRebase && message.preserve_episode_id !== undefined &&
+          this.captureEpisodeId === message.preserve_episode_id;
+        if (previous?.revision !== message.revision) {
+          this.bulk.setFrameRevision(message.revision);
+          if (this.pose?.frame_revision !== undefined && this.pose.frame_revision !== message.revision) this.pose = null;
+          this.lidar = null;
+        }
         if (changed || message.reset) {
-          this.control.clear(); this.cancelLocalizationSubmission(); this.captureId = this.captureEpisodeId = null;
+          this.control.clear();
+          if (!keepSubmission) {
+            this.cancelLocalizationSubmission(); this.captureId = this.captureEpisodeId = null;
+          }
           this.assetReplies.discardSpatial(changed ? message.rebase : undefined); this.presence.reset();
           this.bulk.setSharedFrame(message.shared_frame_id);
           this.pose = this.lidar = this.manipulation = null;

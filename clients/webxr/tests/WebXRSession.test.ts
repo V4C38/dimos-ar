@@ -381,9 +381,10 @@ it("sends each emergency stop once immediately and keeps feedback pressed for 35
   f.client.emergencyStop(); expect(socket.commands("estop_request")).toHaveLength(2);
 });
 
-it("retires tracking-reset origins and stale results while keeping review dismissable", () => {
+it("retires stale tracking origins and starts recovery after review dismissal", () => {
   const f = fixture(); const socket = f.connect(); submitAlignment(f.client, 9); socket.result();
   expect(f.client.originStore.hasTrackingOrigin).toBe(true);
+  f.client.ui.completeSetup();
   f.client.recoverUnknownTrackingReset();
   expect(f.client.originStore.T_map_tracking).toBeNull();
   socket.receive({ ...alignment, position: [9, 0, 0], ts: 99 });
@@ -393,6 +394,23 @@ it("retires tracking-reset origins and stale results while keeping review dismis
   f.client.ui.dismissAlignmentReview();
   expect(f.client.ui.snapshot().alignmentReview?.pending).toBe(false);
   expect(f.client.originStore.T_map_tracking).toBeNull();
+  const recovered = f.connect();
+  expect(recovered.commands("localization_start_request")).toHaveLength(0);
+  f.tick(); f.tick();
+  expect(recovered.commands("localization_start_request")).toHaveLength(1);
+  expect(f.client.ui.snapshot().alignmentReview?.pending).toBe(false);
+  expect(f.client.ui.setupCompleted).toBe(true);
+});
+
+it("keeps robot link recovery out of the headset tracking review", () => {
+  const f = fixture(); const socket = f.connect(); submitAlignment(f.client, 9); socket.result();
+  f.client.ui.completeSetup();
+  socket.receive({ ...state, robot_link: { status: "online", source_generation: 1, motion_ready: true, reason: null } });
+  socket.receive({ ...state, robot_link: { status: "offline", source_generation: 1, motion_ready: false, reason: "odometry_stale" } });
+  socket.receive({ ...state, robot_link: { status: "online", source_generation: 2, motion_ready: true, reason: null } });
+  expect(f.client.ui.setupCompleted).toBe(true);
+  expect(f.client.ui.snapshot().alignmentReview).toBeNull();
+  expect(f.client.originStore.hasTrackingOrigin).toBe(true);
 });
 
 it("keeps per-mode sensor ranges and applies point limits locally", () => {

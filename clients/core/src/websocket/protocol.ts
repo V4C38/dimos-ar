@@ -241,9 +241,23 @@ export function decodeOutboundObject(data: Record<string, unknown>): Exclude<Out
       const revision = requireInteger(data, "revision");
       if (revision < 0) throw new Error("Invalid shared frame revision");
       const rebase = data.rebase === undefined ? undefined : asObject(data.rebase, "rebase");
+      const rawProjections = data.alignment_projections;
+      let projections: unknown[] | undefined;
+      if (rawProjections !== undefined) {
+        if (!Array.isArray(rawProjections) || rawProjections.length > 2) {
+          throw new Error("Invalid alignment projections");
+        }
+        projections = rawProjections;
+      }
       return { type: "localization_context", ...decodeSharedFrameContext(data), revision,
         ...(data.map_code === undefined ? {} : { map_code: boundedString(data, "map_code") }),
         ...(data.reset === undefined ? {} : { reset: requireBoolean(data, "reset") }),
+        ...(data.preserve_episode_id === undefined ? {} : { preserve_episode_id: boundedString(data, "preserve_episode_id") }),
+        ...(projections === undefined ? {} : { alignment_projections: projections.map(item => {
+          const projection = asObject(item, "alignment projection");
+          return { alignment_id: boundedString(projection, "alignment_id"),
+            position: requireVec3(projection, "position"), orientation: requireQuat(projection, "orientation") };
+        }) }),
         ...(rebase === undefined ? {} : { rebase: { previous_shared_frame_id: boundedString(rebase, "previous_shared_frame_id"),
           position: requireVec3(rebase, "position"), orientation: requireQuat(rebase, "orientation") } }) };
     }
@@ -798,10 +812,17 @@ function decodeLocalizationStatus(data: Record<string, unknown>): LocalizationSt
     ...(data.ts === undefined ? {} : { ts: finiteField(data, "ts") }) };
 }
 
+function decodeFrameRevision(data: Record<string, unknown>): { frame_revision?: number } {
+  if (data.frame_revision === undefined) return {};
+  const revision = requireInteger(data, "frame_revision");
+  if (revision < 0) throw new Error("Invalid frame revision");
+  return { frame_revision: revision };
+}
+
 function decodeLocalizationResult(data: Record<string, unknown>): LocalizationResult {
   const confidence = finiteField(data, "confidence");
   if (confidence < 0 || confidence > 1) throw new Error("Invalid localization confidence");
-  return { type: "localization_result", ...decodeSharedFrameContext(data),
+  return { type: "localization_result", ...decodeSharedFrameContext(data), ...decodeFrameRevision(data),
     alignment_id: boundedString(data, "alignment_id"), tracking_reference_id: boundedString(data, "tracking_reference_id"),
     position: requireVec3(data, "position"), orientation: requireQuat(data, "orientation"), confidence, ts: finiteField(data, "ts") };
 }
@@ -809,6 +830,8 @@ function decodeLocalizationResult(data: Record<string, unknown>): LocalizationRe
 function decodePose(data: Record<string, unknown>): Pose {
   return {
     type: "pose",
+    ...decodeFrameRevision(data),
+    ...(data.sensor_position === undefined ? {} : { sensor_position: requireVec3(data, "sensor_position") }),
     ...(data.source_generation === undefined ? {} : { source_generation: decodeSourceGeneration(data) }),
     position: requireVec3(data, "position"),
     orientation: requireQuat(data, "orientation"),

@@ -25,7 +25,10 @@ class _RecordingBroadcast:
     def schedule_broadcast_text(self, text: str) -> None:
         self.text_payloads.append(text)
 
-    def schedule_broadcast_binary(self, data: bytes, *, shared_frame_id: str = "") -> None:
+    def schedule_broadcast_binary(
+        self, data: bytes, *, shared_frame_id: str = "", source_generation: int | None = None,
+        frame_revision: int | None = None,
+    ) -> None:
         self.binary_payloads.append(data)
 
 
@@ -370,7 +373,13 @@ def _publish_odom(publisher, pose):
     ))
 
 
-def test_nonidentity_shared_frame_projects_pose_and_cloud_without_scaling_ranges():
+@pytest.mark.parametrize(
+    ("predicted", "projected"),
+    [(None, [8.0, 21.0, 0.0]), ((1.25, 2.5, 0.0), [7.5, 21.25, 0.0])],
+)
+def test_nonidentity_shared_frame_projects_pose_and_cloud_without_scaling_ranges(
+    predicted, projected
+):
     from dataclasses import replace
 
     from dimos.ar.robot.odometry import PoseSample
@@ -380,10 +389,15 @@ def test_nonidentity_shared_frame_projects_pose_and_cloud_without_scaling_ranges
     transform = frozen_matrix(np.array([[0., -1., 0., 10.], [1., 0., 0., 20.],
                                         [0., 0., 1., 0.], [0., 0., 0., 1.]]))
     frame = replace(FrameSnapshot.initial("test"), T_map_odom=transform)
-    publisher = _publisher(sink, frames=lambda: frame, robot_position=lambda: (1., 2., 0.))
+    publisher = _publisher(
+        sink,
+        frames=lambda: frame,
+        robot_position=lambda: (1.0, 2.0, 0.0),
+        pose_position=(lambda _sample: predicted) if predicted is not None else None,
+    )
     publisher.publish_odom(PoseSample((1., 2., 0.), (0., 0., 0., 1.), 1., 1., "odom"))
     pose = json.loads(sink.text_payloads[-1])
-    assert pose["position"] == [8., 21., 0.]
+    assert pose["position"] == projected
     assert pose["shared_frame_id"] == frame.shared_frame_id
     cloud = _FakePointCloud2(np.array([[1., 2., 0.5], [2., 2., 0.5]], dtype=np.float32))
     publisher.publish_lidar(cloud, lidar=LidarSettings(True, 0.1, 1.5, 5))

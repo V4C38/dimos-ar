@@ -4,6 +4,7 @@ import { ClientTrackingOriginStore, mapToClientTrackingPoint, mapToClientTrackin
 
 import { LocalizationCaptureEpisode, type LocalizationCaptureConfig } from "../src/localization/LocalizationCaptureEpisode";
 
+import { AR_MODULE_CLIENT_CONFIG } from "../src/ClientContracts";
 import type { CameraCaptureSource, CameraTrackingSource, CaptureGeometry, Intrinsics, LocalizationObservation, LocalizationObservationsRequest, Quat, Vec3, YawPose } from "../src/ClientContracts";
 import { decodeLocalizationObservations } from "../src/websocket/protocol";
 import { ARModuleSession } from "../src/websocket/ARModuleSession";
@@ -324,10 +325,9 @@ function setOriginLookingAtRobot(session: ARModuleSession): void {
   deliverPose(session, [0, 0, 1]);
 }
 
-it("keeps one mixed-mode gate deadline when LOS loss discards a partial batch", async () => {
+it("finishes a preferred tag batch even if the projected robot leaves the gate", async () => {
   const f = makeController();
-  setOriginLookingAtRobot(f.session);
-  f.originStore.setSharedFrameContext({ type: "localization_context", shared_frame_id: "fixture-map", odom_reference_id: "fixture-odom", revision: 0 });
+  seedOrigin(f.session);
   deliverPose(f.session, [0, 0, -1]);
   deliverRequest(f.session, { type: "localization_observations_request", capture_id: "tag",
     episode_id: "episode", purpose: "robot", capture_policy: "robot_los_preferred",
@@ -335,17 +335,40 @@ it("keeps one mixed-mode gate deadline when LOS loss discards a partial batch", 
   expect(f.controller.view().phase).toBe("waiting_for_geometric_gate");
   f.clock.nowS = 1;
   deliverPose(f.session, [0, 0, 1]);
-  f.controller.tick(); await settleCapture();
+  f.controller.tick();
+  await settleCapture();
   expect(f.controller.view().capturedCount).toBe(1);
-  f.clock.nowS = 2;
+
   deliverPose(f.session, [0, 0, -1]);
+  for (const nowS of [2.5, 4]) {
+    f.clock.nowS = nowS;
+    f.controller.tick();
+    await settleCapture();
+  }
+  expect(f.controller.view().phase).toBe("awaiting_result");
+  expect(f.transport.texts.some(text => text.includes('"phase":"unavailable"'))).toBe(false);
+  expect(f.transport.binaries).toHaveLength(1);
+  f.controller.dispose();
+});
+
+it("retries one transient camera frame in the same tag episode", async () => {
+  const f = makeController();
+  f.capture.failWith = Object.assign(new Error("no pose for frame"), { retryable: true });
+  deliverRequest(f.session, { type: "localization_observations_request", capture_id: "tag",
+    episode_id: "episode", purpose: "robot", capture_policy: "any_angle",
+    observation_count: 1, result_timeout_s: 15 });
   f.controller.tick();
-  expect(f.controller.view()).toMatchObject({ phase: "waiting_for_geometric_gate", capturedCount: 0 });
-  f.clock.nowS = 3.1;
+  await settleCapture();
+  expect(f.controller.view().phase).toBe("capturing");
+  expect(f.capture.calls).toBe(1);
+
+  f.capture.failWith = null;
+  f.clock.nowS = 1.5;
   f.controller.tick();
-  expect(f.controller.view().phase).toBe("idle");
-  expect(f.transport.texts.some(text => text.includes('"phase":"unavailable"'))).toBe(true);
-  expect(f.transport.binaries).toHaveLength(0);
+  await settleCapture();
+  expect(f.capture.calls).toBe(2);
+  expect(f.controller.view().phase).toBe("awaiting_result");
+  expect(f.transport.texts.some(text => text.includes('"phase":"unavailable"'))).toBe(false);
   f.controller.dispose();
 });
 
@@ -368,6 +391,10 @@ describe("geometric gate", () => {
 
   it("passes when optical +Z points at a robot inside the distance band", () => {
     expect(passesGeometricGate(camera, [0, 0, 1], GEOMETRY)).toBe(true);
+  });
+
+  it("accepts a distant tag directly ahead with the production gate", () => {
+    expect(passesGeometricGate(camera, [0, 0, 5], AR_MODULE_CLIENT_CONFIG.capture.geometry)).toBe(true);
   });
 
   it("fails when the robot is too close, too far, or 90 degrees off optical +Z", () => {
@@ -1129,10 +1156,10 @@ it("keeps the request gate deadline through suspension but grants a replacement 
     episode_id: "old", purpose: "robot", capture_policy: "robot_los_preferred", observation_count: 3,
     wait_timeout_s: 3, result_timeout_s: 15 };
   deliverRequest(f.session, request); f.clock.nowS = 2; f.controller.suspend(); f.controller.resume();
-  f.clock.nowS = 3.1; f.controller.tick(); expect(f.controller.view().phase).toBe("idle");
+  f.clock.nowS = 3.1; f.controller.tick(); expect(f.controller.view().phase).toBe("capturing");
   deliverRequest(f.session, { ...request, capture_id: "new", episode_id: "new" });
   f.clock.nowS = 5; f.controller.tick(); expect(f.controller.view().phase).toBe("waiting_for_geometric_gate");
-  f.clock.nowS = 6.2; f.controller.tick(); expect(f.controller.view().phase).toBe("idle");
+  f.clock.nowS = 6.2; f.controller.tick(); expect(f.controller.view().phase).toBe("capturing");
   expect(f.transport.binaries).toHaveLength(0); f.controller.dispose();
 });
 

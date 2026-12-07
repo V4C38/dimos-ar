@@ -19,6 +19,7 @@ from dimos.ar.robot.emergency_stop import EmergencyStopController
 from dimos.ar.robot.odometry import RobotOdometry
 from dimos.ar.robot.profiles.profile import RobotProfile
 from dimos.ar.robot.profiles.unitree_go2 import UNITREE_GO2_PROFILE
+from dimos.ar.robot.state_publisher import RobotStatePublisher
 from dimos.ar.sensors.lidar_settings import LidarSettings
 from dimos.ar.spatial import FrameSnapshot
 from dimos.protocol.rpc.spec import RPCSpec
@@ -92,6 +93,11 @@ def _module_with_localization(
     )
     module._replay_mode = False
     module._ws_server = _FakeWs()  # type: ignore[assignment]
+    module._state_publisher = RobotStatePublisher(
+        module._ws_server,
+        frames=lambda: module._localization.frames,
+        robot_position=module._odometry.native_position,
+    )
     module._profile = profile
     module.human_input = SimpleNamespace(transport=None, publish=lambda _text: None)
     module._capabilities = CapabilitySet.from_supported(

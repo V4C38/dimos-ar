@@ -60,6 +60,28 @@ describe("shared frame adoption", () => {
     expect(failures).toEqual([]);
   });
 
+  it("discards LiDAR from a prior projection revision within the same map", () => {
+    const port = new PairedBulk(), received: Uint8Array[] = [];
+    let handlers!: WebSocketTransportHandlers;
+    const bind = port.bind.bind(port);
+    port.bind = value => { handlers = value; bind(value); };
+    const bulk = new BulkTransfer({ now: () => 0 }, () => {}, value => received.push(value), () => {});
+    bulk.connect(port, { client_id: "client", bulk_token: "token", bulk_epoch: "fixture-epoch", shared_frame_id: "session-map" });
+    bulk.tick();
+    const begin = (id: number, revision: number) => port.receive({ type: "bulk_binary_begin", kind: "lidar",
+      epoch: "fixture-epoch", id, total_bytes: 16, shared_frame_id: "session-map", frame_revision: revision });
+    const data = (id: number) => fixtureBinaryPackets(new Uint8Array(16).fill(id), id)[0]!;
+    bulk.setFrameRevision(1);
+    begin(1, 1); bulk.tick();
+    bulk.setFrameRevision(2);
+    handlers.onTransportBinary(data(1));
+    begin(2, 1); bulk.tick();
+    handlers.onTransportBinary(data(2));
+    begin(3, 2); bulk.tick();
+    handlers.onTransportBinary(data(3)); bulk.tick();
+    expect(received).toEqual([new Uint8Array(16).fill(3)]);
+  });
+
   it.each(["session-map", "vps-map"])("restores a disconnected headset only in its retained frame (%s)", sharedFrame => {
     const { session, clock, store } = fixture();
     session.onTransportClose();
@@ -68,6 +90,30 @@ describe("shared frame adoption", () => {
     expect(session.view().connection).toBe("ready");
     expect(store.hasTrackingOrigin).toBe(sharedFrame === "session-map");
     expect(session.view().alignmentRequired === true).toBe(sharedFrame !== "session-map");
+  });
+
+  it("applies the matching projection and fences buffered poses from older revisions", () => {
+    const { session, store } = fixture();
+    const context: LocalizationContext = {
+      type: "localization_context", shared_frame_id: "session-map",
+      odom_reference_id: "fixture-odom", revision: 1,
+    };
+    wire(session, context);
+    const pose = { type: "pose", shared_frame_id: "session-map", frame_revision: 1,
+      position: [3, 0, 0], orientation: [0, 0, 0, 1], ts: 100 };
+    wire(session, pose);
+    expect(session.view().pose?.position).toEqual([3, 0, 0]);
+    wire(session, { ...context, revision: 2, alignment_projections: [
+      { alignment_id: "pending", position: [1, 0, 0], orientation: [0, 0, 0, 1] },
+      { alignment_id: "alignment", position: [4, 0, 0], orientation: [0, 0, 0, 1] },
+    ] });
+    expect(store.T_map_tracking?.position).toEqual([4, 0, 0]);
+    expect(session.view().pose).toBeNull();
+    wire(session, { ...pose, ts: 101 });
+    expect(session.view().pose).toBeNull();
+    wire(session, { ...pose, frame_revision: 2, position: [5, 0, 0], sensor_position: [4.8, 0, 0] });
+    expect(session.view().pose?.position).toEqual([5, 0, 0]);
+    expect(session.view().pose?.sensor_position).toEqual([4.8, 0, 0]);
   });
 
   it("rebases an accepted origin once and discards queued serialized old-frame input", () => {

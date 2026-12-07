@@ -9,7 +9,7 @@
 - `launcher/app/` and `launcher/scripts/`: local launcher, tests, setup, and CI scripts.
 - `assets/`: documentation media and printable AprilTags in `markers/`.
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) for architecture and scene wiring.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup and contributor workflows. For architecture, use the [client guide](docs/clients.md) or [ARModule guide](docs/armodule.md). Use the [physical testing guide](docs/physical-testing.md) for headset and robot runs.
 
 ## Build, Test, and Development Commands
 
@@ -34,7 +34,7 @@ History uses short descriptive subjects, such as â€œJoystick navigation supportâ
 
 Run focused tests during development and batch related fixes. Run `./launcher/scripts/run-ci.sh` once at the final checkpoint before committing, amending or pushing code. A failed, interrupted or unavailable gate forbids commit/push unless the user explicitly authorizes skipping validation. One checkpoint covers commit and push of the same change set.
 
-For small follow-up fixes, rerun relevant tests only. Documentation, formatting, whitespace and Git metadata changes need no repeated full gate. Repeat it for substantial cross-system risk, failures requiring broader verification, or an explicit request. Report completed/deferred checks and platform limits; never describe interrupted checks as passed. Honor explicit commit/push instructions without further tests and disclose validation limits.
+For small follow-up fixes, rerun relevant tests only. Documentation, formatting, whitespace and Git metadata changes need no repeated full gate. Repeat it for substantial cross-system risk, failures requiring broader verification, or an explicit request. Report completed/deferred checks and platform limits; never describe interrupted checks as passed. If the user explicitly waives validation, disclose the checks that were skipped or incomplete.
 
 GitHub Actions must use the same gate with job selectors, sharing installation, versions and checks. Local macOS host libraries differ from Ubuntu 24.04 CI; local success does not guarantee remote success.
 
@@ -42,7 +42,7 @@ After pushing, inspect the GitHub Actions run for the exact pushed commit and wa
 
 ## Architecture & Protocol Rules
 
-Import installed dimOS; do not edit upstream source. Reuse ClientCore without copying it or adding platform APIs. Change `dimos-ar/PROTOCOL.md`, Python `websocket/protocol.py`, and Core `clients/core/src/websocket/protocol.ts` together. Manipulate Lens `.scene` files through Lens Studio MCP tools rather than hand editing.
+Import installed dimOS; do not edit upstream source. Reuse ClientCore without copying it or adding platform APIs. For wire contract changes, update `dimos-ar/PROTOCOL.md`, Python `websocket/protocol.py`, and Core `clients/core/src/websocket/protocol.ts` together. Verify documentation corrections against both implementations. Manipulate Lens `.scene` files through Lens Studio MCP tools rather than hand editing.
 
 Stay within the requested behavior. Reuse supported dimOS interfaces and existing flows, with one owner per concern. Add safeguards, blocking states, restart requirements, or fallbacks only when explicitly requested or required by a concrete dependency. Never fabricate data or silently switch modes. AR localization is advisory and must never gate native navigation. Ship backend and clients as one version. Do not add backward compatibility, legacy protocol branches, or mixed-version support.
 

@@ -282,3 +282,26 @@ def test_map_correction_refreshes_admitted_goal_before_first_path() -> None:
     assert coordinator.nav_state().state == "idle"
     coordinator.on_native_status(goal.ts, "failed")
     assert coordinator.refresh_projection() is None
+
+
+def test_headset_goal_inverts_go2_movement_at_localization_anchor() -> None:
+    from dimos.ar.spatial import RobotMovementProjection
+
+    snapshot = replace(_frames(), T_map_odom=_map_transform())
+    coordinator = NavGoalCoordinator(
+        frames=lambda: snapshot,
+        movement_projection=lambda: RobotMovementProjection((4, 2)),
+    )
+    # Two metres of intended odometry-X movement appear along map Y.
+    goal = coordinator.submit_goal(_nav_goal_request(x=8, y=3, z=2.33))
+    assert tuple(goal.position) == pytest.approx((5.6, 2, 0.33))
+    active = coordinator.refresh_projection()
+    assert active is not None and active.pose is not None
+    assert active.pose[:3] == pytest.approx((8, 3, 2.33))
+
+    native, _ = coordinator.prepare_map_goal((6, 2))
+    coordinator.accept_goal(native)
+    active = coordinator.refresh_projection()
+    assert tuple(native.position) == (6, 2, 0)
+    assert active is not None and active.pose is not None
+    assert active.pose[:3] == pytest.approx((8, 3, 2))

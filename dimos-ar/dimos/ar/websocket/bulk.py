@@ -265,12 +265,15 @@ class BulkPeer:
         self._wake.set()
 
     def lidar(
-        self, data: bytes, *, shared_frame_id: str = "", source_generation: int | None = None
+        self, data: bytes, *, shared_frame_id: str = "", source_generation: int | None = None,
+        frame_revision: int | None = None,
     ) -> None:
         if len(data) <= MAX_BULK_RECORD_BYTES:
             header: dict[str, Any] = {"shared_frame_id": shared_frame_id}
             if source_generation is not None:
                 header["source_generation"] = source_generation
+            if frame_revision is not None:
+                header["frame_revision"] = frame_revision
             self._lidar = (header, data)
             self._wake.set()
 

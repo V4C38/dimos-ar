@@ -15,7 +15,7 @@ from dimos.ar.sensors.lidar_filter import (
     prepare_lidar_points,
 )
 from dimos.ar.sensors.lidar_settings import LidarSettings
-from dimos.ar.spatial import FrameSnapshot, transform_pose
+from dimos.ar.spatial import FrameSnapshot, transform_point, transform_pose
 from dimos.ar.timing_diagnostics import TimingSummary
 from dimos.ar.websocket.protocol import encode_lidar_binary, encode_pose
 from dimos.msgs.sensor_msgs.PointCloud2 import PointCloud2
@@ -33,9 +33,15 @@ DEFAULT_LIDAR_MAX_HZ = 2.0
 class _BroadcastSink(Protocol):
     def schedule_broadcast_text(self, text: str) -> None: ...
 
-    def schedule_broadcast_binary(self, data: bytes, *, shared_frame_id: str, source_generation: int | None = None) -> None: ...
+    def schedule_broadcast_binary(
+        self, data: bytes, *, shared_frame_id: str, source_generation: int | None = None,
+        frame_revision: int | None = None,
+    ) -> None: ...
 
-    def schedule_send_binary_to_client(self, client_id: str, data: bytes, *, shared_frame_id: str, source_generation: int | None = None) -> None: ...
+    def schedule_send_binary_to_client(
+        self, client_id: str, data: bytes, *, shared_frame_id: str,
+        source_generation: int | None = None, frame_revision: int | None = None,
+    ) -> None: ...
 
 
 class RobotStatePublisher:
@@ -47,6 +53,7 @@ class RobotStatePublisher:
         *,
         frames: Callable[[], FrameSnapshot],
         robot_position: Callable[[], tuple[float, float, float] | None],
+        pose_position: Callable[[PoseSample], tuple[float, float, float]] | None = None,
         pose_max_hz: float = DEFAULT_POSE_MAX_HZ,
         lidar_max_hz: float = DEFAULT_LIDAR_MAX_HZ,
         lidar_voxel_size_m: float = 0.05,
@@ -56,6 +63,7 @@ class RobotStatePublisher:
         self._ws = ws_server
         self._subscriptions = subscriptions
         self._frames = frames
+        self._pose_position = pose_position
         self._pose_max_hz = pose_max_hz
         self._lidar_max_hz = lidar_max_hz
         self._lidar_voxel_size_m = lidar_voxel_size_m
@@ -132,11 +140,20 @@ class RobotStatePublisher:
         if not _is_finite_pose(sample.position, sample.orientation):
             return
         self._pose_last_emit_mono = time.monotonic()
+        self._ws.schedule_broadcast_text(self.pose_message(sample, source_generation=source_generation))
+
+    def pose_message(self, sample: PoseSample, *, source_generation: int | None = None) -> str:
         frame = self._frames()
-        position, orientation = transform_pose(frame.T_map_odom, sample.position, sample.orientation)
-        self._ws.schedule_broadcast_text(
-            encode_pose(position=position, orientation=orientation, ts=sample.ts_server,
-                        shared_frame_id=frame.shared_frame_id, source_generation=source_generation)
+        estimate = self._pose_position(sample) if self._pose_position else sample.position
+        sensor_position = (
+            transform_point(frame.T_map_odom, sample.position)
+            if estimate != sample.position else None
+        )
+        position, orientation = transform_pose(frame.T_map_odom, estimate, sample.orientation)
+        return encode_pose(
+            position=position, orientation=orientation, ts=sample.ts_server,
+            shared_frame_id=frame.shared_frame_id, source_generation=source_generation,
+            frame_revision=frame.revision, sensor_position=sensor_position,
         )
 
     def publish_lidar(
@@ -187,24 +204,16 @@ class RobotStatePublisher:
                     or current.revision != frame.revision):
                 return
             if subscriptions is None:
-                if source_generation is None:
-                    self._ws.schedule_broadcast_binary(payload, shared_frame_id=frame.shared_frame_id)
-                else:
-                    self._ws.schedule_broadcast_binary(
-                        payload, shared_frame_id=frame.shared_frame_id,
-                        source_generation=source_generation,
-                    )
+                self._ws.schedule_broadcast_binary(
+                    payload, shared_frame_id=frame.shared_frame_id,
+                    source_generation=source_generation, frame_revision=frame.revision,
+                )
             else:
                 for client_id in clients:
-                    if source_generation is None:
-                        self._ws.schedule_send_binary_to_client(
-                            client_id, payload, shared_frame_id=frame.shared_frame_id
-                        )
-                    else:
-                        self._ws.schedule_send_binary_to_client(
-                            client_id, payload, shared_frame_id=frame.shared_frame_id,
-                            source_generation=source_generation,
-                        )
+                    self._ws.schedule_send_binary_to_client(
+                        client_id, payload, shared_frame_id=frame.shared_frame_id,
+                        source_generation=source_generation, frame_revision=frame.revision,
+                    )
         self._lidar_last_emit_mono = time.monotonic()
         processing_ms = (time.monotonic() - started) * 1000
         self._lidar_timing.record(

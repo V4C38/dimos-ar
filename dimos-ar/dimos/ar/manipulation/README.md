@@ -62,7 +62,7 @@ Mixed tag/VPS fallback can accept a relative tag origin after an initial VPS mis
 when the configured runtime is admitted. It does not fabricate a VPS registration.
 VPS still requires a map code and configured robot-camera extrinsic at startup;
 this does not establish mixed OpenYAM support without those prerequisites. The
-[protocol](../../../PROTOCOL.md#independent-map-localization) owns the three-second
+[protocol](../../../PROTOCOL.md#unified-map-localization) owns the three-second
 preference deadline and map-versus-relative result distinction.
 
 ## Select, Preview and Execute

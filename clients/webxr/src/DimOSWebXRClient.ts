@@ -3,7 +3,6 @@ import type { ReadonlyFacts } from "@dimos-ar-client/ClientContracts";
 import { clientTrackingToWebxrPoint } from "./utilities/WebXRCoordinates";
 import { ClientTrackingOriginStore, composePose, type ClientTrackingOrigin as MutableClientTrackingOrigin } from "@dimos-ar-client/localization/ClientTracking";
 import { WebXRManipulationController } from "./manipulation/WebXRManipulationController";
-import { AlignmentWarning, alignmentDistance } from "@dimos-ar-client/presentation/NotificationCenter";
 import { ClientPosePublisher } from "@dimos-ar-client/agent/AgentTransport";
 import { ViewerNotificationPresenter } from "./presentation/ViewerNotificationPresenter";
 import { reportDiagnostic } from "./diagnostics/Diagnostics";
@@ -45,7 +44,7 @@ export interface DimOSWebXRClientDeps {
 }
 
 export class DimOSWebXRClient {
-  private readonly alignmentWarning = new AlignmentWarning();
+  private trackingRecoveryPending = false;
   readonly notifications = new ViewerNotificationPresenter();
   private stopFeedbackRemaining = 0;
   private localizationBaseline: {origin: ClientTrackingOrigin; reference: string | undefined; hello: unknown} | null = null;
@@ -152,7 +151,6 @@ export class DimOSWebXRClient {
       this.applyView();
     });
     this.unsubscribeOutbound = this.session.subscribeOutbound((message) => {
-      this.alignmentWarning.observe(message);
       if (message.type === "localization_context" && message.rebase) {
         this.markers.rebase(message.rebase);
         const baseline = this.localizationBaseline;
@@ -193,6 +191,7 @@ export class DimOSWebXRClient {
     }
     this.camera.samplePose(cameraPose.position, cameraPose.orientation);
     if (pumpSession) this.pumpSession();
+    this.startTrackingRecovery();
     this.episode.tick();
     const now = this.clock.now();
     this.ui.tick(now);
@@ -362,11 +361,25 @@ export class DimOSWebXRClient {
 
   recoverUnknownTrackingReset(): void {
     this.suspend();
+    this.trackingRecoveryPending = this.ui.setupCompleted;
+    this.localizationBaseline = null;
+    this.originStore.clear();
     this.episode.resetTrackingReference();
-    this.session.restartPreservingTrackingOrigin();
+    this.session.stop();
+    this.session.start();
+  }
+
+  private startTrackingRecovery(): void {
+    if (!this.trackingRecoveryPending) return;
+    const view = this.session.view();
+    if (view.connection !== "ready" || view.capabilities?.localization.available !== true ||
+        this.camera.availabilityError() !== null) return;
+    this.trackingRecoveryPending = false;
+    this.episode.requestStart();
   }
 
   invalidateTracking(): void {
+    this.trackingRecoveryPending = false;
     const step = this.ui.setupCompleted ? "localization" : this.ui.wizardStep;
     this.suspend();
     // Retire the socket so a result from the old reference space cannot restore alignment.
@@ -383,6 +396,7 @@ export class DimOSWebXRClient {
   }
 
   restartSetup(): void {
+    this.trackingRecoveryPending = false;
     this.localizationBaseline = null;
     this.setRobotSelected(false);
     this.speech.stop();
@@ -460,7 +474,7 @@ export class DimOSWebXRClient {
       points: view.lidar?.points ?? null,
       origin,
       mode: this.ui.lidarMode,
-      robot: view.pose?.position ?? null,
+      robot: view.pose?.sensor_position ?? view.pose?.position ?? null,
       baseHeightM: view.hello?.robot.base_height_m ?? 0,
       orientation: view.pose?.orientation,
       bounds: view.hello?.robot.body_bounds_m,
@@ -483,8 +497,6 @@ export class DimOSWebXRClient {
     try { viewer = this.camera.trackingPosition?.() ?? null; }
     catch { /* Tracking sampling may be unavailable between visible frames. */ }
     if (viewer) this.navigation.setViewerPosition(clientTrackingToWebxrPoint(viewer));
-    this.alignmentWarning.update(alignmentDistance(view, origin, viewer),
-      view.hello?.localization?.providers.includes("vps") === true, this.episode.view().phase, this.notifications);
     this.previewRoute.apply(this.navigation.previewPath(), origin, this.navigation.isAiming(), this.robot.floorWorldY(), this.navigation.draftMarker.pose().position[1],
       { preview: true, startCircle: this.robot.floorCircleBounds(), endCircle: this.navigation.draftMarker.circleBounds() });
     if (origin !== this.lastMarkerOrigin) {

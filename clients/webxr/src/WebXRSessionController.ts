@@ -19,7 +19,6 @@ export class WebXRSessionController {
   private sessionValue: XRSession | null = null;
   private reference: XRReferenceSpace | null = null;
   private trackingValue = false;
-  private lostAt: number | null = null;
   private pendingReview: string | null = null;
   private lastFrameTime: number | null = null;
 
@@ -58,14 +57,14 @@ export class WebXRSessionController {
     if (renderer.getReferenceSpace() !== reference) renderer.setReferenceSpace(reference);
     const viewer = frame.getViewerPose(reference);
     if (!viewer || viewer.emulatedPosition) {
-      this.lostAt ??= time;
       if (this.trackingValue) this.suspend();
       return null;
     }
-    if (this.lostAt !== null && time - this.lostAt >= 1000 && this.ports.localized()) this.pendingReview ??= "tracking-loss";
-    this.lostAt = null;
     if (!this.trackingValue) {
-      if (this.pendingReview && this.ports.setupCompleted()) this.ports.reviewAlignment(this.pendingReview);
+      if (this.pendingReview && this.ports.setupCompleted()) {
+        reportDiagnostic("alignment-review", { reason: this.pendingReview });
+        this.ports.reviewAlignment(this.pendingReview);
+      }
       this.pendingReview = null;
       this.trackingValue = true;
       this.ports.resume();
@@ -95,7 +94,6 @@ export class WebXRSessionController {
 
   private reset(): void {
     this.pendingReview = null;
-    this.lostAt = null;
     this.lastFrameTime = null;
     this.trackingValue = false;
     this.ports.reset();
@@ -103,17 +101,18 @@ export class WebXRSessionController {
 
   private readonly onInputChange = () => this.ports.inputSourcesChanged();
   private readonly onVisibility = () => {
-    if (this.sessionValue?.visibilityState === "hidden" && this.ports.localized()) this.pendingReview = "headset-resume";
     if (this.sessionValue?.visibilityState !== "visible") this.suspend();
   };
   private readonly onReset = (event: Event) => {
     const transform = (event as XRReferenceSpaceEvent).transform;
     reportDiagnostic("reference-space-reset", { compensated: Boolean(transform) });
-    const localized = this.ports.localized();
-    if (localized) this.pendingReview = "reference-reset";
     if (!transform || !this.reference) {
-      if (localized) { this.suspend(); this.ports.recoverUnknownReset(); }
-      else this.reset();
+      if (this.pendingReview !== null) return;
+      if (this.ports.localized()) {
+        this.pendingReview = "reference-reset";
+        this.suspend();
+        this.ports.recoverUnknownReset();
+      } else this.reset();
       return;
     }
     const reference = this.reference.getOffsetReferenceSpace(transform.inverse);

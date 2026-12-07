@@ -287,6 +287,7 @@ def test_replay_hello_sends_retained_metric_pose(replay: bool, has_pose: bool) -
             {
                 "type": "pose",
                 "shared_frame_id": module._localization.frames.shared_frame_id,
+                "frame_revision": module._localization.frames.revision,
                 "position": [2.5, -3.75, 0.33],
                 "orientation": [0.0, 0.0, 0.0, 1.0],
                 "ts": 10.0,
@@ -1025,7 +1026,7 @@ def test_new_goal_broadcasts_cleared_state_after_admission() -> None:
     module._nav_goal_coordinator = SimpleNamespace(
         nav_state=lambda: NavState("idle", None),
         prepare_shared_goal=lambda _msg: PoseStamped(),
-        accept_goal=lambda _goal: None,
+        accept_goal=lambda _goal, **_kwargs: None,
     )
     module._broadcast_state = lambda: order.append("state")  # type: ignore[method-assign]
     module.goal_request = SimpleNamespace(

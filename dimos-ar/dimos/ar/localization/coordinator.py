@@ -7,7 +7,7 @@ poses; camera/extrinsic composition stays in the existing numerical localizers.
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 import math
@@ -18,7 +18,7 @@ from uuid import uuid4
 import numpy as np
 
 from dimos.ar.async_execution import BoundedWorker
-from dimos.ar.localization.transforms import fuse_pose_estimates, normalize_pose_estimate
+from dimos.ar.localization.transforms import normalize_pose_estimate
 from dimos.ar.localization.types import (
     AsyncLocalizer,
     LocalizedPose,
@@ -29,8 +29,9 @@ from dimos.ar.localization.types import (
 from dimos.ar.localization.vps.admission import QueryDeferredError, VpsAdmission
 from dimos.ar.localization.vps.robot_observation_buffer import RobotObservationBuffer
 from dimos.ar.numeric import quaternion_yaw
+from dimos.ar.pose_recorder import PoseRecorder
 from dimos.ar.robot.odometry import PoseSample, RobotOdometry
-from dimos.ar.spatial import FrameSnapshot, Matrix, frozen_matrix
+from dimos.ar.spatial import FrameSnapshot, Matrix, RobotMovementProjection, frozen_matrix
 from dimos.ar.websocket.protocol import (
     LocalizationCaptureProgress,
     LocalizationTracking,
@@ -93,7 +94,6 @@ class CaptureEpisode:
     phase: str = "requested"
     capture_ts: float | None = None
     travel_m: float = 0.0
-    gate_deadline: float | None = None
     frames: FrameSnapshot | None = None
     ungated: bool = False
     sighting_only: bool = False
@@ -111,6 +111,8 @@ class Client:
     retry_at: float = 0.0
     manual: bool = True
     waiting_for_pose: bool = False
+    fallback: Literal["robot", "headset", "any_angle"] | None = None
+    fallback_until: float = 0.0
 
 
 class LocalizationCoordinator:
@@ -133,6 +135,7 @@ class LocalizationCoordinator:
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
         allow_latest_robot_pose: bool = False,
+        go2_motion_prediction: bool = False,
         on_frame_change: Callable[[FrameSnapshot, Matrix | None], None] | None = None,
     ) -> None:
         self._odometry, self._robot_images = odometry, robot_images
@@ -141,6 +144,8 @@ class LocalizationCoordinator:
         self._send, self._on_frame_change = send, on_frame_change
         self._clock, self._wall_clock = clock, wall_clock
         self._allow_latest_robot_pose = allow_latest_robot_pose
+        self._go2_motion_prediction = go2_motion_prediction
+        self._motion_anchor: PoseSample | None = None
         self._distance, self._angle = travel_threshold_m, math.radians(heading_threshold_deg)
         self._preference, self._headset_distance = marker_preference_s, headset_travel_threshold_m
         self._timeout = timeout_s
@@ -156,13 +161,11 @@ class LocalizationCoordinator:
         self._robot_heading: float | None = None
         self._robot_retry = 0.0
         self._robot_ts = -math.inf
-        self._robot_queries: deque[tuple[Observation, LocalizedPose, FrameSnapshot]] = deque(
-            maxlen=3
-        )
         self._last_robot_query_ts = -math.inf
         self._tag_constraint: tuple[str, Alignment] | None = None
         self._native_ts = -math.inf
         self._closed = False
+        self.pose_recorder: PoseRecorder | None = None
 
     @property
     def frames(self) -> FrameSnapshot:
@@ -181,20 +184,41 @@ class LocalizationCoordinator:
 
     def _emit(self, key: str, body: dict[str, Any]) -> None:
         self._send(key, encode_text(body))
+        if self.pose_recorder is not None:
+            self.pose_recorder.record("localization_message", client_id=key, message=body)
 
-    def _publish_frames(self, snapshot: FrameSnapshot, rebase: Matrix | None = None) -> None:
+    def _publish_frames(
+        self, snapshot: FrameSnapshot, rebase: Matrix | None = None, *,
+        tag_projection: Matrix | None = None,
+        preserve_submission: tuple[str, str] | None = None,
+    ) -> None:
         previous = self._frames
         self._frames = snapshot
-        if rebase is not None:
-            for identity, alignment in tuple(self._issued.items()):
+        if self.pose_recorder is not None:
+            self.pose_recorder.record(
+                "frame_change", **self.context, ts_server=snapshot.ts,
+                confidence=snapshot.confidence, native_map_id=snapshot.native_map_id,
+                T_map_odom=snapshot.T_map_odom.tolist(),
+                T_map_native=snapshot.T_map_native.tolist(),
+                T_native_odom=(
+                    snapshot.T_native_odom.tolist() if snapshot.T_native_odom is not None else None
+                ),
+                previous_shared_frame_id=previous.shared_frame_id,
+                T_new_map_old_map=rebase.tolist() if rebase is not None else None,
+            )
+        for identity, alignment in tuple(self._issued.items()):
+            projection = tag_projection if alignment.source == "tag" else None
+            if rebase is not None:
+                projection = rebase if projection is None else projection @ rebase
+            if projection is not None:
                 self._issued[identity] = replace(
                     alignment,
                     shared_frame_id=snapshot.shared_frame_id,
-                    T_map_tracking=frozen_matrix(rebase @ alignment.T_map_tracking),
+                    T_map_tracking=frozen_matrix(projection @ alignment.T_map_tracking),
                 )
-            for client in self._clients.values():
-                if client.alignment is not None:
-                    client.alignment = self._issued[client.alignment.id]
+        for client in self._clients.values():
+            if client.alignment is not None:
+                client.alignment = self._issued[client.alignment.id]
         if self._on_frame_change is not None:
             self._on_frame_change(snapshot, rebase)
         payload: dict[str, Any] = {"type": "localization_context", **self.context}
@@ -203,8 +227,25 @@ class LocalizationCoordinator:
                 "previous_shared_frame_id": previous.shared_frame_id,
                 **pose_payload(rebase),
             }
-        for key in self._clients:
-            self._emit(key, payload)
+        for key, client in self._clients.items():
+            body = dict(payload)
+            if preserve_submission is not None and key == preserve_submission[0]:
+                body["preserve_episode_id"] = preserve_submission[1]
+            if tag_projection is not None:
+                identities = set()
+                if client.alignment is not None:
+                    identities.add(client.alignment.id)
+                if client.pending_alignment is not None:
+                    identities.add(client.pending_alignment[0])
+                projections = [
+                    {"alignment_id": identity, **pose_payload(projected_alignment.T_map_tracking)}
+                    for identity in sorted(identities)
+                    if (projected_alignment := self._issued.get(identity)) is not None
+                    and projected_alignment.source == "tag"
+                ]
+                if projections:
+                    body["alignment_projections"] = projections
+            self._emit(key, body)
 
     def on_native_reference(
         self, T_native_odom: Matrix, *, ts_server: float, native_map_id: str
@@ -228,6 +269,12 @@ class LocalizationCoordinator:
         self._native_ts = ts_server
         if before.T_native_odom is not None and np.allclose(before.T_native_odom, native):
             return False
+        if before.T_native_odom is not None and self._go2_motion_prediction:
+            pose = self._odometry.history.at_server_ts(
+                ts_server, fallback_to_latest=self._allow_latest_robot_pose
+            )
+            if pose is not None:
+                self._anchor_motion(pose)
         self._publish_frames(
             replace(
                 before,
@@ -263,20 +310,49 @@ class LocalizationCoordinator:
                 episode.sighting_only = True
             else:
                 self._finish(key, "deferred", "robot_link_lost")
-        self._robot_queries.clear()
 
     def reset(self) -> None:
         for task in tuple(self._jobs):
             task.cancel()
+        self._motion_anchor = None
         self._clients.clear()
         self._issued.clear()
         self._frames = FrameSnapshot.initial(self._odometry.reference_id)
         self._vps_adopted = False
         self._robot_travel = self._robot_heading = None
         self._robot_ts = self._native_ts = self._last_robot_query_ts = -math.inf
-        self._robot_queries.clear()
         self._tag_constraint = None
         self._robot_retry = 0.0
+
+    def movement_projection(self) -> RobotMovementProjection | None:
+        if not self._go2_motion_prediction or self._motion_anchor is None:
+            return None
+        x, y, _ = self._motion_anchor.position
+        return RobotMovementProjection((x, y))
+
+    def predicted_position(self, sample: PoseSample) -> tuple[float, float, float]:
+        if not self._go2_motion_prediction:
+            return sample.position
+        if self._motion_anchor is None:
+            self._motion_anchor = sample
+        projection = self.movement_projection()
+        assert projection is not None
+        return projection.project(sample.position)
+
+    def _anchor_motion(self, pose: PoseSample) -> None:
+        if self._motion_anchor is None or pose.ts_server >= self._motion_anchor.ts_server:
+            self._motion_anchor = pose
+
+    def _apply_robot_anchor(
+        self, pose: PoseSample | None, T_map_odom: Matrix
+    ) -> Matrix:
+        previous = self._frames.T_map_odom
+        if pose is None:
+            return frozen_matrix(T_map_odom @ np.linalg.inv(previous))
+        offset = np.eye(4)
+        offset[:3, 3] = np.asarray(pose.position) - self.predicted_position(pose)
+        self._anchor_motion(pose)
+        return frozen_matrix(T_map_odom @ offset @ np.linalg.inv(previous))
 
     def connect(self, client_id: str) -> None:
         self._clients[client_id] = Client()
@@ -290,6 +366,7 @@ class LocalizationCoordinator:
         if client is None:
             return
         client.manual = True
+        client.fallback = None
         client.retry_at = 0.0
         self._robot_retry = 0.0
         episode = client.episode
@@ -315,6 +392,7 @@ class LocalizationCoordinator:
         if isinstance(message, LocalizationTracking):
             if client.reference and client.reference != message.tracking_reference_id:
                 client.alignment = client.pending_alignment = client.episode = None
+                client.fallback = None
                 client.manual = True
             elif message.travel_m < client.travel_m:
                 return
@@ -329,6 +407,11 @@ class LocalizationCoordinator:
                     and alignment.shared_frame_id == self._frames.shared_frame_id
                     and message.travel_m >= alignment.travel_m
                 ):
+                    if client.alignment is not alignment and self.pose_recorder is not None:
+                        self.pose_recorder.record(
+                            "alignment_acknowledged", client_id=client_id,
+                            alignment_id=alignment.id, **self.context,
+                        )
                     client.alignment = alignment
                     if (
                         client.pending_alignment is None
@@ -349,8 +432,6 @@ class LocalizationCoordinator:
             self._finish(client_id, "deferred", "capture_unavailable")
             client.retry_at = now + 2
             return
-        if message.phase == "waiting" and episode.phase in ("requested", "capturing"):
-            episode.deadline = episode.gate_deadline or now + max(0.25, self._preference)
         if message.phase == "capturing" and episode.phase in ("requested", "waiting"):
             episode.deadline = now + self._timeout
         episode.phase, episode.travel_m = message.phase, message.travel_m
@@ -371,6 +452,16 @@ class LocalizationCoordinator:
             self._finish(client_id, "deferred", "fresh_capture_required")
             client.retry_at = self._clock() + 0.25
             return
+        if self.pose_recorder is not None:
+            frames = episode.frames or self._frames
+            for observation in observations:
+                self.pose_recorder.record(
+                    "headset_capture_pose", client_id=client_id, episode_id=episode.id,
+                    tracking_reference_id=client.reference, ts_server=observation.ts_server,
+                    shared_frame_id=frames.shared_frame_id,
+                    odom_reference_id=frames.odom_reference_id, revision=frames.revision,
+                    T_tracking_camera=pose_to_matrix(observation.camera_pose).tolist(),
+                )
         episode.phase = "processing"
         if episode.purpose == "robot":
             self._tag_jobs.add(self._spawn(self._tag(client_id, client, episode, tuple(observations))))
@@ -440,7 +531,7 @@ class LocalizationCoordinator:
     def _tick(self) -> None:
         now = self._clock()
         active = [(key, client) for key, client in self._clients.items() if self._active(client)]
-        for key, client in active:
+        for key, client in list(self._clients.items()):
             if client.episode is not None and now >= client.episode.deadline:
                 self._finish(key, "failed", "capture_timeout")
                 client.retry_at = now + 2
@@ -464,17 +555,35 @@ class LocalizationCoordinator:
                     },
                 )
         for key, client in active:
+            if client.episode is not None or now < client.retry_at:
+                continue
+            if client.fallback in ("robot", "headset") and now >= client.fallback_until:
+                client.fallback = None
+            if client.fallback == "robot":
+                if not available or self._robot_due() or not self._vps_adopted:
+                    continue
+                client.fallback = None
+                if self._headset_due(client):
+                    client.fallback = "headset"
+            if client.fallback == "any_angle":
+                client.fallback = None
+                self._request(key, client, "robot", ungated=True)
+                continue
+            if client.fallback == "headset":
+                if self._vps_adopted and self._admission.delay() == 0 and (
+                    self._cloud_task is None or self._cloud_task.done()
+                ):
+                    self._request(key, client, "headset")
+                continue
             if (
-                client.episode is None
-                and now >= client.retry_at
-                and not self._vps_adopted
+                not self._vps_adopted
                 and self._vps is not None
                 and client.alignment is not None
                 and self._admission.delay() == 0
                 and (self._cloud_task is None or self._cloud_task.done())
             ):
                 self._request(key, client, "headset")
-            elif client.episode is None and now >= client.retry_at and self._headset_due(client):
+            elif self._headset_due(client):
                 if self._marker is not None:
                     self._request(key, client, "robot")
                 elif self._vps is not None and self._vps_adopted and self._admission.delay() == 0:
@@ -485,6 +594,7 @@ class LocalizationCoordinator:
                     (key, client)
                     for key, client in active
                     if client.episode is None
+                    and client.fallback is None
                     and client.alignment is not None
                     and client.alignment.source == "vps"
                     and client.travel_m - client.alignment.travel_m < self._headset_distance
@@ -496,6 +606,11 @@ class LocalizationCoordinator:
                 self._request(*eligible, "robot")
                 return
         if available and active:
+            if self._vps_adopted and self._marker is not None and any(
+                client.episode is not None and client.episode.purpose == "robot"
+                for _, client in active
+            ):
+                return
             self._launch_robot()
 
     def _request(
@@ -503,10 +618,9 @@ class LocalizationCoordinator:
         *, ungated: bool = False,
     ) -> CaptureEpisode:
         preferred = purpose == "robot" and not ungated
-        deadline = self._clock() + (max(0.25, self._preference) if preferred else self._timeout)
+        deadline = self._clock() + self._timeout + (self._preference if preferred else 0)
         episode = CaptureEpisode(
-            uuid4().hex, purpose, deadline, gate_deadline=deadline if preferred else None,
-            ungated=ungated,
+            uuid4().hex, purpose, deadline, ungated=ungated,
         )
         client.episode = episode
         self._clients.move_to_end(key)
@@ -530,6 +644,24 @@ class LocalizationCoordinator:
         if client is None or client.episode is None:
             return
         episode = client.episode
+        if status != "succeeded" and episode.purpose == "robot" and reason in (
+            "capture_unavailable", "capture_timeout", "capture_pose_unavailable",
+            "tag_unavailable", "tag_localization_failed",
+        ):
+            if self._vps is not None:
+                client.fallback = "robot" if self._robot_due() or not self._vps_adopted else "headset"
+                # Allow at least one full query window after any existing admission delay.
+                client.fallback_until = self._clock() + self._admission.delay() + 30
+            elif not episode.ungated and reason in ("capture_unavailable", "capture_timeout"):
+                client.fallback = "any_angle"
+        if (
+            status == "failed"
+            and episode.purpose == "headset"
+            and self._marker is not None
+        ):
+            # A cloud miss must return to the local tag path, even while cloud
+            # admission is closed or the projected robot is outside the LOS hint.
+            client.fallback = "any_angle"
         self._emit(
             key,
             {
@@ -610,14 +742,39 @@ class LocalizationCoordinator:
             del self._issued[identity]
         client.pending_alignment = (alignment.id, self._clock() + 3)
         client.manual = False
-        self._emit(key, alignment.wire(episode.capture_ts))
+        client.fallback = None
+        if self.pose_recorder is not None:
+            self.pose_recorder.record(
+                "alignment", client_id=key, alignment_id=alignment.id, source=source,
+                tracking_reference_id=alignment.tracking_reference_id, **self.context,
+                ts_server=ts, confidence=confidence, T_map_tracking=transform.tolist(),
+            )
+        self._emit(key, {**alignment.wire(episode.capture_ts), "frame_revision": self._frames.revision})
         client.episode = None
 
-    async def _query(self, observation: Observation) -> LocalizedPose | None:
+    async def _query(
+        self, observation: Observation, frames: FrameSnapshot, *, client_id: str | None = None
+    ) -> LocalizedPose | None:
         assert self._vps is not None
         token = self._admission.capture_ts.set(observation.ts_server)
+        logger.info("VPS capture selected", client_id=client_id,
+                    source="robot" if client_id is None else "headset",
+                    capture_ts=observation.ts_server,
+                    capture_age_s=self._wall_clock() - observation.ts_server,
+                    shared_frame_id=frames.shared_frame_id, revision=frames.revision)
         try:
-            return await self._vps.localize([observation])
+            localized = await self._vps.localize([observation])
+            if self.pose_recorder is not None:
+                self.pose_recorder.record(
+                    "vps_query", client_id=client_id, map_code=self._map_code,
+                    shared_frame_id=frames.shared_frame_id,
+                    odom_reference_id=frames.odom_reference_id, revision=frames.revision,
+                    ts_server=observation.ts_server,
+                    T_reference_camera=pose_to_matrix(observation.camera_pose).tolist(),
+                    T_vps_reference=pose_to_matrix(localized.pose).tolist() if localized else None,
+                    confidence=localized.confidence if localized else None,
+                )
+            return localized
         finally:
             self._admission.capture_ts.reset(token)
 
@@ -632,6 +789,7 @@ class LocalizationCoordinator:
             and client.reference == alignment.tracking_reference_id
             and alignment.odom_reference_id == self._odometry.reference_id
             and client.travel_m - alignment.travel_m < self._headset_distance
+            and not self._robot_due()
         )
 
     def _launch_robot(self) -> None:
@@ -643,7 +801,7 @@ class LocalizationCoordinator:
             or self._admission.delay() > 0
             or (self._cloud_task is not None and not self._cloud_task.done())
             or any(
-                c.episode is not None and c.episode.purpose == "headset"
+                self._active(c) and c.episode is not None and c.episode.purpose == "headset"
                 for c in self._clients.values()
             )
         ):
@@ -658,6 +816,8 @@ class LocalizationCoordinator:
         travel: float,
         heading: float,
         snapshot: FrameSnapshot,
+        anchor: PoseSample | None = None,
+        preserve_submission: tuple[str, str] | None = None,
     ) -> bool:
         if (
             snapshot.odom_reference_id != self._frames.odom_reference_id
@@ -693,6 +853,11 @@ class LocalizationCoordinator:
                 else upper
             )
             identity = before.shared_frame_id
+        projection = self._apply_robot_anchor(anchor, T_map_odom)
+        tag_projection = projection
+        if rebase is not None:
+            tag_projection = frozen_matrix(projection @ np.linalg.inv(rebase))
+        preserve_tag_projection = rebase is None or anchor is not None
         self._robot_ts = ts
         self._robot_travel, self._robot_heading = travel, heading
         self._vps_adopted = True
@@ -707,6 +872,8 @@ class LocalizationCoordinator:
                 confidence=localized.confidence,
             ),
             rebase,
+            tag_projection=tag_projection if preserve_tag_projection else None,
+            preserve_submission=preserve_submission,
         )
         return True
 
@@ -725,7 +892,7 @@ class LocalizationCoordinator:
                 self._robot_retry = self._clock() + 2
                 return
             async with asyncio.timeout(self._timeout):
-                localized = await self._query(observation)
+                localized = await self._query(observation, snapshot)
             if generation != self._odometry.generation or self._has_tag_constraint():
                 return
             self._last_robot_query_ts = ts
@@ -733,43 +900,17 @@ class LocalizationCoordinator:
                 self._robot_retry = self._clock() + 2
                 return
 
-            self._robot_queries.append((observation, localized, snapshot))
-            comparable = [
-                (capture, result) for capture, result, frames in self._robot_queries
-                if frames.odom_reference_id == snapshot.odom_reference_id
-                and frames.native_map_id == snapshot.native_map_id
-            ]
-            fit = fuse_pose_estimates(
-                [np.asarray(pose_to_matrix(result.pose), dtype=np.float64)
-                 for _, result in comparable],
-                anchors=[np.asarray(pose_to_matrix(capture.camera_pose), dtype=np.float64)[:3, 3]
-                         for capture, _ in comparable],
-                max_tilt_rad=math.radians(5),
-                max_position_residual_m=0.35,
-                max_yaw_residual_rad=math.radians(12),
-            )
-            if (
-                fit is None or len(fit.inlier_indices) < 2
-                or fit.inlier_indices[-1] != len(comparable) - 1
-            ):
-                self._robot_retry = self._clock() + 2
-                return
-            contributing = [comparable[index] for index in fit.inlier_indices]
             if self._commit_robot(
-                LocalizedPose(
-                    matrix_to_pose(fit.transform),
-                    "map",
-                    min(result.confidence for _, result in contributing),
-                ),
+                localized,
                 ts=ts,
                 travel=sample.travel_m,
                 heading=quaternion_yaw(pose.orientation),
                 snapshot=snapshot,
+                anchor=pose,
             ):
-                self._robot_queries.clear()
                 logger.info(
                     "robot VPS correction committed",
-                    capture_times=[capture.ts_server for capture, _ in contributing],
+                    capture_ts=ts,
                     odom_reference_id=snapshot.odom_reference_id,
                 )
             else:
@@ -790,7 +931,7 @@ class LocalizationCoordinator:
         )
         try:
             async with asyncio.timeout(self._timeout):
-                localized = await self._query(observation)
+                localized = await self._query(observation, snapshot, client_id=key)
             if not self._current(
                 key, client, episode, generation, reference, snapshot.shared_frame_id
             ):
@@ -801,12 +942,12 @@ class LocalizationCoordinator:
                 self._finish(key, "failed", "headset_localization_failed")
                 client.retry_at = self._clock() + 2
                 return
+            vps_tracking = np.asarray(pose_to_matrix(localized.pose), dtype=np.float64)
+            baseline = client.alignment
             if not self._vps_adopted:
-                baseline = client.alignment
                 if baseline is None:
                     self._finish(key, "deferred", "map_anchor_unavailable")
                     return
-                vps_tracking = np.asarray(pose_to_matrix(localized.pose), dtype=np.float64)
                 rebase = vps_tracking @ np.linalg.inv(baseline.T_map_tracking)
                 pose = self._odometry.history.at_server_ts(
                     observation.ts_server, fallback_to_latest=self._allow_latest_robot_pose
@@ -821,6 +962,7 @@ class LocalizationCoordinator:
                     travel=pose.travel_m,
                     heading=quaternion_yaw(pose.orientation),
                     snapshot=snapshot,
+                    preserve_submission=(key, episode.id),
                 ):
                     self._finish(key, "deferred", "map_anchor_unavailable")
                     return
@@ -828,11 +970,15 @@ class LocalizationCoordinator:
                 key,
                 client,
                 episode,
-                np.asarray(pose_to_matrix(localized.pose), dtype=np.float64),
+                vps_tracking,
                 "vps",
                 localized.confidence,
                 observation.ts_server,
             )
+        except QueryDeferredError as exc:
+            if client.episode is episode:
+                self._finish(key, "deferred", exc.reason)
+                client.retry_at = self._clock() + max(0.25, exc.retry_after_s)
         except Exception as exc:
             logger.warning("headset localization failed", error=type(exc).__name__, exc_info=True)
             if client.episode is episode:
@@ -877,8 +1023,6 @@ class LocalizationCoordinator:
             if localized is None:
                 self._finish(key, "deferred", "tag_unavailable")
                 client.retry_at = self._clock() + 2
-                if self._vps is not None and self._vps_adopted and self._admission.delay() == 0:
-                    self._request(key, client, "headset")
                 return
             if localized.frame_id != "odom":
                 raise ValueError("marker reference must be odom")
@@ -916,20 +1060,35 @@ class LocalizationCoordinator:
                             T_map_odom=frozen_matrix(composed),
                             ts=ts,
                             confidence=min(baseline.confidence, localized.confidence),
-                        )
+                        ),
+                        tag_projection=self._apply_robot_anchor(result.robot_pose, composed),
                     )
                     self._tag_constraint = (key, baseline)
-                    self._robot_queries.clear()
-                    self._finish(key, "succeeded", "tag_aligned")
-                    client.manual = False
+                    if client.manual:
+                        # Explicit realignment clears the client's origin. Reissue
+                        # the valid VPS origin after the tag corrects the robot.
+                        self._issue(
+                            key, client, episode, baseline.T_map_tracking, "vps",
+                            baseline.confidence, ts, result.robot_pose,
+                        )
+                        if client.pending_alignment is not None:
+                            self._tag_constraint = (key, self._issued[client.pending_alignment[0]])
+                    else:
+                        self._finish(key, "succeeded", "tag_aligned")
                 else:
                     self._finish(key, "deferred", "reference_changed")
             else:
+                # Preserve the shared robot anchor. The measured tag updates only this
+                # headset's transform, using its current predicted robot pose at shutter.
+                shift = np.eye(4)
+                shift[:3, 3] = (
+                    np.asarray(self.predicted_position(result.robot_pose)) - result.robot_pose.position
+                )
                 self._issue(
                     key,
                     client,
                     episode,
-                    self._frames.T_map_odom @ odom_tracking,
+                    self._frames.T_map_odom @ shift @ odom_tracking,
                     "tag",
                     localized.confidence,
                     ts,

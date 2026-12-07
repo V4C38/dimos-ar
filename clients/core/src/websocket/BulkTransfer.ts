@@ -69,6 +69,7 @@ function item(entry: Entry, value: unknown): void {
 export class BulkTransfer {
   private epoch = "";
   private sharedFrame = "";
+  private frameRevision: number | undefined;
   private ready = false;
   private port: BindableWebSocketTransport | null = null;
   private records: (string | Uint8Array)[] = [];
@@ -112,8 +113,15 @@ export class BulkTransfer {
     this.records = []; this.queueBytes = 0; this.entries.clear(); this.wanted.clear(); this.unavailable.clear(); this.ignored.clear(); this.pins.clear(); this.cacheBytes = 0;
     this.upload = this.download = null; this.deadline = 0;
     this.mapGrid = null;
+    this.frameRevision = undefined;
     this.lastUploadResult = null; this.lastProgressAt = 0;
   }
+  setFrameRevision(revision: number): void {
+    if (revision === this.frameRevision) return;
+    this.frameRevision = revision;
+    if (this.download && !this.download.map) this.download = null;
+  }
+
   setSharedFrame(sharedFrame: string): void {
     if (sharedFrame === this.sharedFrame) return;
     this.sharedFrame = sharedFrame;
@@ -294,7 +302,10 @@ export class BulkTransfer {
         if (!this.wantsNavigationMap?.(map)) { this.download = null; return; }
       } else {
         if (raw.kind !== "lidar" || Number(raw.total_bytes) < 16) throw new Error("Invalid LiDAR bulk header");
-        if (raw.shared_frame_id !== this.sharedFrame) { this.download = null; return; }
+        if (raw.shared_frame_id !== this.sharedFrame ||
+          raw.frame_revision !== undefined && raw.frame_revision !== this.frameRevision) {
+          this.download = null; return;
+        }
         if (raw.source_generation !== undefined && (!Number.isSafeInteger(raw.source_generation) || Number(raw.source_generation) < 0)) {
           throw new Error("Invalid LiDAR source generation");
         }
