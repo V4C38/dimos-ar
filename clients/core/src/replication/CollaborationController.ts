@@ -1,3 +1,4 @@
+import { ROBOT_INDICATOR_SOURCE } from "../websocket/protocol";
 import type { InteractionCredentials, InteractionKind, InteractionPose, InteractionResult, InteractionState, InteractionSettings, InteractionTarget, InteractionSnapshot, InteractionDomain, NavigationMapTarget, ReadonlyFacts } from "../ClientContracts";
 
 import { composePose, lerpVec3, slerpQuat, poseCoordinatesEqual, type ReadonlyPose } from "../localization/ClientTracking";
@@ -10,7 +11,6 @@ export interface CollaborationPort {
   ready(): boolean; clientId(): string | null; now(): number; send(text: string): void;
 }
 interface DeferredFinish {
-  action: "release" | "confirm";
   pose?: ReadonlyPose;
   targetRevision?: number;
   grantRevision?: number;
@@ -22,6 +22,7 @@ interface LocalAuthoritySession {
   grantRevision: number | null;
   lease: string | null;
   kind: InteractionKind;
+  sourceId: string;
   takeover: boolean;
   sequence: number;
   settings: InteractionSettings;
@@ -43,7 +44,7 @@ interface SettlingTarget {
 /** Owns shared facts and local authority; presentation interpolation has a separate owner. */
 export class CollaborationController {
   private state: ReadonlyFacts<InteractionState> | null = null;
-  private routes: ReadonlyFacts<Pick<InteractionState, "preview" | "active_goal">> = { preview: null, active_goal: null };
+  private activeGoal: ReadonlyFacts<InteractionState["active_goal"]> = null;
   private local: LocalAuthoritySession | null = null;
   private serial = 0;
   private readonly presentation = new TargetPresentation();
@@ -62,17 +63,15 @@ export class CollaborationController {
   constructor(private readonly port: CollaborationPort) {}
 
   raw(): ReadonlyFacts<InteractionState> | null { return this.state; }
-  navigation(): ReadonlyFacts<Pick<InteractionState, "preview" | "active_goal">> {
-    return this.routes;
-  }
+  navigationGoal(): ReadonlyFacts<InteractionState["active_goal"]> { return this.activeGoal; }
   clearNavigation(): void {
-    if (this.state) this.state = { ...this.state, preview: null, active_goal: null };
-    this.routes = { preview: null, active_goal: null };
+    if (this.state) this.state = { ...this.state, active_goal: null };
+    this.activeGoal = null;
   }
   completeAssets(state: ReadonlyFacts<InteractionState>): boolean {
     if (!this.state || this.state.epoch !== state.epoch || this.state.revision !== state.revision) return false;
-    this.state = { ...this.state, preview: state.preview, active_goal: state.active_goal };
-    this.routes = { preview: state.preview, active_goal: state.active_goal };
+    this.state = { ...this.state, active_goal: state.active_goal };
+    this.activeGoal = state.active_goal;
     return true;
   }
   get denialRevision(): number { return this.denial; }
@@ -103,14 +102,14 @@ export class CollaborationController {
         !this.state.motion_busy && !authority && (!local || local.takeover),
       takeoverPending: !!local?.takeover && (local.awaitingGrant || !ownsAuthority),
       pending: predicting && !!local && (local.awaitingGrant || local.lease !== null && !ownsAuthority),
-      ownsAuthority, authority, planning: authority?.kind === "navigation_planning",
+      ownsAuthority, authority,
       mode: this.state?.mode ?? "manual", settings, settling: !!settling,
       target, rawTarget, phase: rawTarget?.phase ?? null,
       stale: !!authority?.held && now - this.lastStateAt > ACTIVE_TARGET_STALE_S,
-      preview: this.routes.preview, activeGoal: this.routes.active_goal,
+      activeGoal: this.activeGoal,
     };
   }
-  apply(state: ReadonlyFacts<InteractionState>, pendingRoutes: Readonly<{ preview?: boolean; active_goal?: boolean }> = {}): boolean {
+  apply(state: ReadonlyFacts<InteractionState>, pendingActiveRoute = false): boolean {
     const previous = this.state;
     if (previous?.epoch === state.epoch) {
       if (state.revision <= previous.revision) return false;
@@ -123,13 +122,9 @@ export class CollaborationController {
     // Control facts take effect immediately. A route and its endpoint are one
     // presentation frame: retain the previous complete frame until the newest
     // envelope's bulk asset is ready, without retaining old authority facts.
-    const sameEpoch = previous?.epoch === state.epoch;
-    const sameLease = sameEpoch && !!state.authority &&
-      previous?.authority?.lease_id === state.authority.lease_id;
-    this.routes = {
-      preview: pendingRoutes.preview ? (sameLease ? this.routes.preview : null) : state.preview,
-      active_goal: pendingRoutes.active_goal && sameEpoch ? this.routes.active_goal : state.active_goal,
-    };
+    if (!pendingActiveRoute || previous?.epoch !== state.epoch) {
+      this.activeGoal = state.active_goal;
+    }
     this.state = state;
     this.lastStateAt = this.port.now();
     this.presentation.apply(state.targets, this.port.now());
@@ -237,7 +232,7 @@ export class CollaborationController {
     }
     const epoch = this.state.epoch;
     return new Promise<void>((resolve, reject) => {
-      if (!this.begin("navigation_planning", "navigation-map")) {
+      if (!this.acquire("navigation_planning", "navigation-map")) {
         reject(new Error("Navigation authority is unavailable"));
         return;
       }
@@ -261,15 +256,20 @@ export class CollaborationController {
     return !!this.local && this.local.acquisitionId === this.mapGoal?.acquisitionId;
   }
   begin(kind: InteractionKind, sourceId: string, pose?: ReadonlyPose, settings: InteractionSettings = {}, takeover = false): boolean {
+    if (kind === "navigation_planning") return false;
+    return this.acquire(kind, sourceId, pose, settings, takeover);
+  }
+  private acquire(kind: InteractionKind, sourceId: string, pose?: ReadonlyPose, settings: InteractionSettings = {}, takeover = false): boolean {
     const snapshot = this.snapshot(interactionDomain(kind), settings.group_id);
     if (!this.port.ready() || !this.state || (snapshot.blocked && !(takeover && snapshot.canTakeover))) return false;
-    if (takeover && (kind !== "live" || !snapshot.canTakeover)) return false;
-    if (this.local) return this.local.kind === kind && this.local.settings.group_id === settings.group_id;
+    const sphere = kind === "joystick" && sourceId === ROBOT_INDICATOR_SOURCE;
+    if (takeover && (!(kind === "live" || sphere) || !snapshot.canTakeover)) return false;
+    if (this.local) return this.local.kind === kind && (kind !== "joystick" || this.local.sourceId === sourceId) && this.local.settings.group_id === settings.group_id;
     const request = this.id();
     this.settling = null;
     this.local = {
       acquisitionId: request, awaitingGrant: true, grantRevision: null, lease: null,
-      kind, takeover, sequence: 0, settings: { ...settings }, queued: null, deferred: null,
+      kind, sourceId, takeover, sequence: 0, settings: { ...settings }, queued: null, deferred: null,
       lastSent: -Infinity, lastRenewed: -Infinity,
     };
     if (pose) this.presentation.prediction = clone(pose);
@@ -280,7 +280,7 @@ export class CollaborationController {
   }
   update(pose: ReadonlyPose, settings?: InteractionSettings): void {
     const local = this.local;
-    if (!local || this.ownsMapAcquisition()) return;
+    if (!local || local.kind === "joystick" || this.ownsMapAcquisition()) return;
     const merged = settings ? { ...local.settings, ...settings } : local.settings;
     const settingsChanged = !sameSettings(local.settings, merged);
     local.settings = merged;
@@ -295,10 +295,7 @@ export class CollaborationController {
     return { epoch: this.state.epoch, lease_id: local.lease, sequence: ++local.sequence };
   }
   release(pose?: ReadonlyPose, kinds?: readonly InteractionKind[]): number | null {
-    return this.matchesKinds(kinds) ? this.finish("release", pose) : null;
-  }
-  confirm(pose?: ReadonlyPose, kinds?: readonly InteractionKind[]): void {
-    if (this.matchesKinds(kinds)) this.finish("confirm", pose);
+    return this.matchesKinds(kinds) ? this.finishRelease(pose) : null;
   }
   cancel(kinds?: readonly InteractionKind[]): void {
     if (this.ownsMapAcquisition()) {
@@ -341,15 +338,15 @@ export class CollaborationController {
     if (this.local?.deferred?.pose) this.local.deferred.pose = composePose(transform, this.local.deferred.pose);
     if (this.settling) this.settling.pose = composePose(transform, this.settling.pose);
     this.presentation.rebase(transform);
-    if (this.state) this.state = { ...this.state, targets: this.state.targets.map(target => ({ ...target, ...composePose(transform, target) })), preview: null, active_goal: null };
-    this.routes = { preview: null, active_goal: null };
+    if (this.state) this.state = { ...this.state, targets: this.state.targets.map(target => ({ ...target, ...composePose(transform, target) })), active_goal: null };
+    this.activeGoal = null;
   }
   reset(): void {
     this.cancelPendingNavigationMapGoal(true);
     this.settling = null;
     this.clearLocal();
     this.state = null;
-    this.routes = { preview: null, active_goal: null };
+    this.activeGoal = null;
     this.presentation.reset();
     this.lastStateAt = -Infinity;
     this.cancelled.clear();
@@ -377,32 +374,30 @@ export class CollaborationController {
       }
     }
     local.deferred = null;
-    this.finish(pending.action, pending.pose);
+    this.finishRelease(pending.pose);
   }
-  private finish(action: "release" | "confirm", pose?: ReadonlyPose): number | null {
+  private finishRelease(pose?: ReadonlyPose): number | null {
     const local = this.local;
-    const finalPose = pose ?? this.presentation.prediction ?? undefined;
+    const finalPose = local?.kind === "joystick" ? undefined : pose ?? this.presentation.prediction ?? undefined;
     if (finalPose) this.presentation.prediction = clone(finalPose);
     if (local?.awaitingGrant) {
-      const planning = local.kind === "navigation_planning" || local.kind === "manipulation_planning";
-      if (action === "release" && !planning) this.cancel();
-      else local.deferred = { action, pose: finalPose,
-        ...(local.kind === "manipulation_planning"
-          ? { targetRevision: this.targetFor("manipulation", local.settings.group_id)?.revision } : {}) };
+      if (local.kind === "manipulation_planning") {
+        local.deferred = { pose: finalPose,
+          targetRevision: this.targetFor("manipulation", local.settings.group_id)?.revision };
+      } else this.cancel();
       return null;
     }
     if (!local?.lease || !this.state) return null;
     local.queued = null;
     const finalSequence = ++local.sequence;
     const requestId = this.id();
-    const terminal = action === "confirm" || local.kind !== "navigation_planning";
-    if (terminal && finalPose) {
+    if (finalPose) {
       this.settling = { settings: { ...local.settings }, pose: clone(finalPose), sequence: finalSequence,
         key: targetKey(this.domain(), local.settings.group_id), requestId, epoch: this.state.epoch };
     }
-    this.send({ request_id: requestId, action, epoch: this.state.epoch, lease_id: local.lease,
+    this.send({ request_id: requestId, action: "release", epoch: this.state.epoch, lease_id: local.lease,
       sequence: finalSequence, ...local.settings, ...(finalPose ? clone(finalPose) : {}) });
-    if (terminal) this.clearLocal();
+    this.clearLocal();
     return finalSequence;
   }
   private flush(force = false): void {

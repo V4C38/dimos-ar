@@ -23,9 +23,25 @@ def test_saved_map_setting_reaches_native_module_without_replacing_native_option
         actual = json.loads(target.read_text())
         assert actual["pgovoxelmapper"] == {
             "map_file": map_file, "emit_every": 7,
+            **({"reloc_min_points": 15_000} if map_file else {}),
         }
         assert actual["armodule"]["localization"]["native_map_file"] == map_file
         assert json.loads(source.read_text()) == original
+    finally:
+        target.unlink()
+
+
+def test_native_match_settings_take_precedence():
+    source = dimos_config_path()
+    source.parent.mkdir(parents=True)
+    mapper = {
+        "map_file": "office", "reloc_min_points": 18_000,
+        "reloc_recheck_s": 25.0, "reloc_fitness_threshold": 0.55,
+    }
+    source.write_text(json.dumps({"pgovoxelmapper": mapper}))
+    target = write_runtime_config({}, use_go2_localization=True)
+    try:
+        assert json.loads(target.read_text())["pgovoxelmapper"] == mapper
     finally:
         target.unlink()
 
@@ -131,3 +147,29 @@ async def test_spawn_failure_cleans_owned_config(runtime, monkeypatch):
     await manager.start_armodule(blueprint="unitree_go2_ar")
     assert manager.status.phase is Phase.STARTING
     assert manager.runtime.backend.process is not None
+
+
+def test_map_recording_uses_its_own_output_path(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    source = dimos_config_path()
+    source.parent.mkdir(parents=True)
+    source.write_text(json.dumps({"pgovoxelmapper": {"emit_every": 7}}))
+    profile = {"localization": {"native_map_file": "office"}}
+
+    target = write_runtime_config(profile, map_save_path=str(tmp_path / "Apartment map"))
+    try:
+        assert json.loads(target.read_text()) == {
+            "pgovoxelmapper": {
+                "emit_every": 7,
+                "map_file": str(tmp_path / "Apartment map.map.db"),
+                "save_map": True,
+            }
+        }
+        assert profile["localization"]["native_map_file"] == "office"
+    finally:
+        target.unlink()
+
+
+def test_map_recording_requires_an_output_path():
+    with pytest.raises(ValueError, match="Choose where to save"):
+        write_runtime_config({}, map_save_path="")

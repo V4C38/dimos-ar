@@ -1,5 +1,23 @@
 export type MicrophonePermission = "needed" | "requesting" | "granted" | "unsupported";
 
+export function microphoneAccessError(error: unknown): string {
+  const name = typeof error === "object" && error !== null && "name" in error ? error.name : undefined;
+  switch (name) {
+    case "NotAllowedError":
+    case "PermissionDeniedError":
+    case "SecurityError":
+      return "Allow microphone access in browser and headset settings, then try again.";
+    case "NotFoundError":
+    case "DevicesNotFoundError":
+      return "Connect or enable a microphone, then try again.";
+    case "NotReadableError":
+    case "TrackStartError":
+      return "Check that the microphone is connected and close other apps using it, then try again.";
+    default:
+      return "Could not open the microphone. Check your microphone settings and try again.";
+  }
+}
+
 /** Checks microphone access without keeping a stream or starting dictation. */
 export class BrowserMicrophonePermission {
   state: MicrophonePermission;
@@ -31,20 +49,22 @@ export class BrowserMicrophonePermission {
     this.error = null;
     this.onChange();
     // Call inside the user's input event, before any permission or XR await.
-    void navigator.mediaDevices.getUserMedia({ audio: true, video: false }).then(stream => {
+    void this.openMicrophone(generation);
+  }
+
+  private async openMicrophone(generation: number): Promise<void> {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
       for (const track of stream.getTracks()) track.stop();
-      if (generation !== this.generation) return;
-      this.state = "granted";
-      this.onChange();
-    }, error => {
+    } catch (error) {
       if (generation !== this.generation) return;
       this.state = "needed";
-      this.error = error instanceof Error && (error.name === "NotAllowedError" || error.name === "SecurityError")
-        ? "Allow microphone access in browser and headset settings, then try again."
-        : error instanceof Error && error.name === "NotFoundError"
-          ? "No microphone found."
-          : "Could not open the microphone. Try again.";
+      this.error = microphoneAccessError(error);
       this.onChange();
-    });
+      return;
+    }
+    if (generation !== this.generation) return;
+    this.state = "granted";
+    this.onChange();
   }
 }

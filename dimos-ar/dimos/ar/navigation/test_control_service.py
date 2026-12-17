@@ -84,7 +84,8 @@ async def test_recovery_cannot_overtake_an_actual_timed_out_native_goal():
 
     runtime.ar_navigation_goal.side_effect = goal
     runtime.ar_navigation_recover.return_value = True
-    service = NavigationControlService(runtime, lambda: ("epoch", 3), Mock())
+    failed = Mock()
+    service = NavigationControlService(runtime, lambda: ("epoch", 3), failed)
     call = service._rpc.call
 
     async def short_call(method, *args, **kwargs):
@@ -96,14 +97,21 @@ async def test_recovery_cannot_overtake_an_actual_timed_out_native_goal():
     try:
         service.submit(PoseStamped(ts=1), "epoch", 1)
         assert await asyncio.to_thread(entered.wait, 1)
+        assert service.submit(PoseStamped(ts=2), "epoch", 2)
         await service._worker
-        service.cancel()
+        failed.assert_called_once_with(2.0)
+        assert service.stop_pending
+        assert not service.submit(PoseStamped(ts=3), "epoch", 3)
         await asyncio.sleep(0.05)
         assert service.faulted
         runtime.ar_navigation_recover.assert_not_called()
         release.set()
         await service._recovery
         assert not service.faulted
+        runtime.ar_navigation_goal.assert_called_once()
+        assert service.submit(PoseStamped(ts=4), "epoch", 4)
+        await service._worker
+        assert runtime.ar_navigation_goal.call_count == 2
     finally:
         release.set()
         await service.close()

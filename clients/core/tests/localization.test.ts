@@ -1048,7 +1048,8 @@ it("keeps a healthy camera across failed server episodes and stops on leaving se
   deliverRequest(f.session, request); f.controller.tick(); await settleCapture();
   f.session.onTransportText(JSON.stringify({ type: "localization_status", shared_frame_id: "fixture-map", ...context, scope: "headset",
     episode_id: "first", status: "failed", reason: "headset_localization_failed" }) + "\n");
-  expect(f.controller.view().phase).toBe("idle");
+  expect(f.controller.view()).toMatchObject({ phase: "waiting_for_retry", elapsedS: 0 });
+  expect(f.controller.view().serverRetryInS).toBeUndefined();
   expect(f.capture.stopCount).toBe(0);
   f.clock.nowS += 2;
   deliverRequest(f.session, { ...request, capture_id: "second", episode_id: "second" });
@@ -1057,6 +1058,62 @@ it("keeps a healthy camera across failed server episodes and stops on leaving se
   expect(f.capture.calls).toBe(2);
   f.controller.pause();
   expect(f.capture.stopCount).toBe(1);
+});
+
+it("shows only a matched server retry window and retires it when a new episode arrives", async () => {
+  const f = makeController();
+  const request = { result_timeout_s: 15, type: "localization_observations_request", purpose: "headset",
+    capture_id: "first", episode_id: "first", capture_policy: "any_angle", observation_count: 1 } as const;
+  const status = { type: "localization_status", shared_frame_id: "fixture-map", odom_reference_id: "fixture-odom",
+    scope: "headset", episode_id: "first", status: "deferred", reason: "rate_limited", retry_after_s: 1 };
+  const receive = (message: typeof status) => {
+    f.session.onTransportText(JSON.stringify(message) + "\n");
+    f.session.tick();
+  };
+  deliverRequest(f.session, request); f.controller.tick(); await settleCapture();
+  receive({ ...status, episode_id: "obsolete" });
+  receive({ ...status, scope: "robot" });
+  f.controller.tick();
+  expect(f.controller.view().phase).toBe("awaiting_result");
+  receive(status);
+  f.clock.nowS += 0.5;
+  expect(f.controller.view()).toMatchObject({ phase: "waiting_for_retry", elapsedS: 0.5, serverRetryInS: 0.5 });
+  deliverRequest(f.session, { ...request, capture_id: "second", episode_id: "second" });
+  receive(status);
+  expect(f.controller.view().phase).toBe("capturing");
+  expect(f.controller.view().serverRetryInS).toBeUndefined();
+  f.controller.tick(); await settleCapture();
+  receive({ ...status, episode_id: "second" });
+  f.clock.nowS += 1.25; f.controller.tick();
+  expect(f.controller.view()).toMatchObject({ phase: "waiting_for_retry", elapsedS: 1.25 });
+  expect(f.controller.view().serverRetryInS).toBeUndefined();
+  expect(f.capture.calls).toBe(2);
+
+  deliverRequest(f.session, { ...request, capture_id: "third", episode_id: "third" });
+  f.controller.tick(); await settleCapture();
+  receive({ ...status, episode_id: "third", status: "succeeded" });
+  expect(f.controller.view().phase).toBe("idle");
+  expect(f.controller.view().serverRetryInS).toBeUndefined();
+});
+
+it("resumes tracking with the restored origin and retires setup capture without requesting another scan", async () => {
+  const f = makeController();
+  seedOrigin(f.session);
+  const alignment = f.originStore.alignmentId;
+  const request = { result_timeout_s: 15, type: "localization_observations_request",
+    capture_id: "fixture-capture", capture_policy: "any_angle", observation_count: 1 } as const;
+  deliverRequest(f.session, request); f.controller.tick(); await settleCapture();
+  expect(f.session.localizationResultDeadline()).not.toBeNull();
+  f.controller.resumeTracking();
+  expect(f.controller.view().phase).toBe("idle");
+  expect(f.session.localizationResultDeadline()).toBeNull();
+  expect(f.capture.stopCount).toBe(1);
+  const messages = f.transport.texts.map(text => JSON.parse(text));
+  expect(messages.filter(message => message.type === "localization_tracking").at(-1))
+    .toMatchObject({ active: true, alignment_id: alignment });
+  expect(messages.some(message => message.type === "localization_start_request")).toBe(false);
+  deliverResult(f.session, [3, 2, 1]);
+  expect(f.originStore.T_map_tracking?.position).toEqual([0, 0, 0]);
 });
 
 it("suspends camera hardware while preserving an already submitted localization result", async () => {

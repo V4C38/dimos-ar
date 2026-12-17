@@ -32,36 +32,73 @@ python_pip_install() {
   fi
 }
 
-# Prints missing | stale | installed. Exit 0 only when dimOS can discover
-# dimos-ar blueprints via the dimos.blueprints entry points (import alone
-# is not enough — a stale editable install can import dimos.ar with empty
-# metadata).
+# Prints missing | stale | installed. The development launcher requires an
+# editable install of this project with its current version and entry points.
 python_dimos_ar_status() {
-  local py="${1:-}"
+  local py="${1:-}" project="$2"
   [[ -n "${py}" && -x "${py}" ]] || {
     printf '%s\n' "missing"
     return 1
   }
-  "${py}" - <<'PY'
+  "${py}" -P - "${project}" <<'PY'
+import json
+import sys
+import tomllib
+from importlib.metadata import PackageNotFoundError, distribution
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+root = Path(sys.argv[1]).resolve()
+with (root / "pyproject.toml").open("rb") as stream:
+    project = tomllib.load(stream)["project"]
+
 try:
-    import dimos.ar  # noqa: F401
-except ImportError:
+    installed = distribution(project["name"])
+except PackageNotFoundError:
     print("missing")
     raise SystemExit(1)
-from importlib.metadata import entry_points
 
-names = {ep.name for ep in entry_points(group="dimos.blueprints")}
-if {"unitree-go2-ar", "unitree-go2-ar-agentic", "openyam-ar-planner",
-    "unitree-go2-ar-replay", "openyam-ar-replay"} <= names:
-    print("installed")
-    raise SystemExit(0)
+try:
+    origin = json.loads(installed.read_text("direct_url.json") or "{}")
+    url = urlsplit(origin.get("url", ""))
+    from_current_checkout = (
+        origin.get("dir_info", {}).get("editable") is True
+        and url.scheme == "file"
+        and url.netloc in ("", "localhost")
+        and Path(unquote(url.path)).resolve() == root
+    )
+except (AttributeError, TypeError, ValueError):
+    from_current_checkout = False
+
+group = "dimos.blueprints"
+blueprints = {ep.name: ep.value for ep in installed.entry_points if ep.group == group}
+if (
+    installed.version == project["version"]
+    and from_current_checkout
+    and blueprints == project["entry-points"][group]
+):
+    try:
+        import dimos.ar
+    except ImportError:
+        pass
+    else:
+        if dimos.ar.__file__ and Path(dimos.ar.__file__).resolve().parent == root / "dimos/ar":
+            print("installed")
+            raise SystemExit(0)
 print("stale")
 raise SystemExit(1)
 PY
 }
 
 python_has_dimos_ar() {
-  python_dimos_ar_status "${1:-}" >/dev/null
+  python_dimos_ar_status "$@" >/dev/null
+}
+
+print_dimos_ar_install_help() {
+  local py="$1" project="$2"
+  echo "Install the current checkout using Install in the launcher or run:" >&2
+  printf '  %q -m pip install -e %q\n' "${py}" "${project}[dev]" >&2
+  printf '  uv pip install --python %q -e %q  # if pip is unavailable\n' "${py}" "${project}[dev]" >&2
 }
 
 # Resolve a path to an absolute form without ".." segments (for UI / logs).

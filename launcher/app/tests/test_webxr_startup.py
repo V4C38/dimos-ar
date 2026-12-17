@@ -85,7 +85,7 @@ async def test_webxr_output_publishes_network_url_when_probe_is_unknown(
     runtime,
 ) -> None:
     mgr, children, _spawn = runtime
-    await mgr.start_armodule(blueprint="openyam_ar_planner")
+    await mgr.start_armodule(blueprint="openyam_ar_teleop")
     mgr.observe_host_ip("unknown")
     await parsed(mgr, children[0], "Manipulation runtime ready")
     await parsed(mgr, children[0], READY)
@@ -220,7 +220,7 @@ async def test_production_build_failure_never_publishes_webxr(
 @pytest.mark.asyncio
 async def test_openyam_waits_for_manipulation_not_just_websocket(runtime):
     mgr, children, spawn = runtime
-    await mgr.start_armodule(blueprint="openyam_ar_planner")
+    await mgr.start_armodule(blueprint="openyam_ar_teleop")
     await parsed(mgr, children[0], READY)
     assert mgr.status.phase == Phase.STARTING
     assert not mgr.runtime.backend.ready.is_set()
@@ -530,3 +530,19 @@ async def test_exited_leader_drains_even_when_inherited_pipe_never_goes_idle(tmp
     mgr = ProcessManager(root=tmp_path)
     proc = Mock(returncode=4, stdout=BusyPipe(), wait=AsyncMock(return_value=4))
     assert await asyncio.wait_for(mgr._drain_output(proc), timeout=1) == 4
+
+
+@pytest.mark.asyncio
+async def test_live_map_recording_starts_without_webxr(runtime, tmp_path) -> None:
+    mgr, children, spawn = runtime
+    await mgr.start_armodule(
+        blueprint="unitree_go2_map",
+        robot_ip="192.0.2.1",
+        map_save_path=str(tmp_path / "apartment.map.db"),
+    )
+    await parsed(mgr, children[0], "Blueprint started deploy_s=1.2")
+    assert mgr.status.phase == Phase.RUNNING
+    assert mgr.runtime.pending_webxr_start is None
+    with pytest.raises(RuntimeError, match="unavailable while recording"):
+        await mgr.start_webxr()
+    assert spawn.await_count == 1

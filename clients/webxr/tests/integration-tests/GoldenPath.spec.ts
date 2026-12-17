@@ -1,6 +1,6 @@
 import { test, expect, type Page } from "@playwright/test";
 import { join } from "node:path";
-import { bootstrap, snapshot, shared, isNavigationCommit } from "./fixtures/Runtime";
+import { bootstrap, snapshot, shared } from "./fixtures/Runtime";
 import { Flow } from "./fixtures/Flow";
 import { aimArm, clickArm, frameArm } from "./fixtures/ArmInput";
 import {
@@ -11,6 +11,7 @@ import {
   frameMenu,
   summonMenu,
   moveInput,
+  tapSelection,
   touchButton,
 } from "./fixtures/Input";
 
@@ -74,7 +75,31 @@ async function aimFloor(page: Page) {
     input.position.set(p[0] + 0.65, app.client.robot.floorWorldY() + 0.5, p[2]);
     input.quaternion.set(-Math.sin(Math.PI / 8), 0, 0, Math.cos(Math.PI / 8));
   });
-  await page.waitForTimeout(180);
+  await expect.poll(() => appValue(page,
+    "!app.interaction.hit(w.xb.core.input.rightController)")).toBe(true);
+}
+async function pointNavigationMarker(page: Page) {
+  await page.evaluate(() => {
+    const w = window as any;
+    const marker = w.xb.core.scene.getObjectByName("Navigation hit surface");
+    const point = marker.getWorldPosition(marker.position.clone());
+    point.x += 0.08;
+    const origin = point.clone().add(point.clone().set(0.5, 0.2, 0));
+    const rotation = marker.quaternion.clone().setFromUnitVectors(
+      point.clone().set(0, 0, -1), point.clone().sub(origin).normalize(),
+    );
+    const hand = w.questDevice.hands.right;
+    hand.position.set(origin.x, origin.y, origin.z);
+    hand.quaternion.set(rotation.x, rotation.y, rotation.z, rotation.w);
+  });
+  await expect.poll(() => appValue(page, `(() => {
+    const marker = app.client.navigation.marker;
+    const target = app.interaction.hit(w.xb.core.input.rightController)?.object;
+    for (let node = target; node && node !== marker.cancelObject; node = node.parent) {
+      if (node === marker.object) return true;
+    }
+    return false;
+  })()`)).toBe(true);
 }
 
 test.use({ video: { mode: "on", size: { width: 1280, height: 900 } } });
@@ -133,25 +158,34 @@ test("comparable hand golden path", async ({ page }, info) => {
       "app.client.robot.object.getObjectByName('MarkerCorrectionTrail').visible && Math.abs(app.client.robot.object.position.x - 0.25) < 0.001"),
     { screenshotOffsetS: 0.05 });
     expect(await appValue(page, "app.client.robot.object.getObjectByName('MarkerCorrectionTrail').visible")).toBe(false);
-    const goals = runtime.commands.filter(isNavigationCommit).length;
-    await flow.step("navigation_preview", async () => {
+    const beforeFloorTap = runtime.commands.length;
+    const navigationInput = () => runtime.commands.slice(beforeFloorTap).filter(c =>
+      c.type === "nav_goal_request" || c.type === "interaction_request");
+    await flow.step("navigation_marker", async () => {
+      expect((await snapshot(page)).robotSelected).toBe(true);
       await aimFloor(page);
-      await setSelection(page, 1);
-      await setSelection(page, 0);
-    }, async () => await appValue(page, "app.client.navigation.isAiming() && app.client.previewRoute.object.visible") &&
-      runtime.commands.filter(isNavigationCommit).length === goals);
+      await tapSelection(page);
+      expect(navigationInput()).toEqual([]);
+    }, async () => await appValue(page, "app.client.navigation.marker.object.visible && app.client.navigation.interaction.snapshot().attachedToRobot") &&
+      navigationInput().length === 0);
     await flow.step("navigation_route", async () => {
+      await pointNavigationMarker(page);
       await setSelection(page, 1);
+      await expect.poll(() => appValue(page, "app.client.session.collaboration.snapshot().ownsAuthority")).toBe(true);
       await moveInput(page, [0.2, 0, 0], 500);
+      await expect.poll(() => appValue(page, "app.client.navigation.interaction.isDragging()")).toBe(true);
       await setSelection(page, 0);
-    }, async () => runtime.commands.filter(isNavigationCommit).length > goals &&
+    }, async () => navigationInput().filter(c => c.action === "release" && c.position).length === 1 &&
       await appValue(page, "app.client.route.object.visible"));
     await flow.step("navigation_success", async () => runtime.state("resolved", "succeeded"),
       async () => await appValue(page, "app.client.navigation.flash() === 'succeeded'"), { screenshotOffsetS: 0.38 });
     await summonMenu(page);
     await frameMenu(page, true);
     await flow.step("map_open", async () => {
-      await expect.poll(() => runtime.commands.some(c => c.type === "navigation_map_request" && c.enabled)).toBe(true);
+      expect(await appValue(page, "app.client.ui.navMapEnabled")).toBe(false);
+      const beforeOpen = runtime.commands.length;
+      await activateRuntimeButton(page, "Navigation map");
+      await expect.poll(() => runtime.commands.slice(beforeOpen).some(c => c.type === "navigation_map_request" && c.enabled)).toBe(true);
       await appValue(page, "app.inputController.panels.detachAnchor()");
       await page.evaluate(() => {
         const w = window as any, face = w.xb.core.scene.getObjectByName("Navigation map face");
@@ -188,7 +222,7 @@ test("comparable hand golden path", async ({ page }, info) => {
       const frame = () => page.evaluate(async () => { const s = (window as any).xb.core.renderer.xr.getSession(); await new Promise<void>(r => s.requestAnimationFrame(() => s.requestAnimationFrame(() => r()))); });
       await expect.poll(() => appValue(page, "app.interaction.hit(w.xb.core.input.controllers.find((c) => c.inputSource?.handedness === 'right'))?.object.name")).toBe("Navigation map face");
       await frame(); await page.evaluate(() => (window as any).questDevice.hands.right.updatePinchValue(1));
-      await expect.poll(() => appValue(page, "!!app.inputController.map.gesture")).toBe(true);
+      await expect.poll(() => appValue(page, "app.inputController.map.capturing")).toBe(true);
       await page.waitForTimeout(250); await moveInput(page, [0.08, 0, 0], 600);
       await expect.poll(() => appValue(page, "app.inputController.map.viewport.followingRobot")).toBe(false);
       await page.evaluate(() => {
@@ -217,21 +251,37 @@ test("comparable hand golden path", async ({ page }, info) => {
         const hand = w.questDevice.hands.right; hand.position.set(origin.x, origin.y, origin.z); hand.quaternion.set(rotation.x, rotation.y, rotation.z, rotation.w);
       });
       await expect.poll(() => appValue(page, "app.interaction.hit(w.xb.core.input.controllers.find((c) => c.inputSource?.handedness === 'right'))?.object.name")).toBe("Navigation map face");
-      await setSelection(page, 1); await setSelection(page, 0);
+      await tapSelection(page);
     }, async () => runtime.commands.some(c => c.action === "confirm" && !!c.map_target));
     await frameMenu(page, true);
+    const agentReplyVisible = () => appValue(page,
+      "w.integrationMenuQueries.response(app.mainMenu, app.client.speech.snapshot().response)?.text.includes('requested location')");
     await flow.step("agent_response", async () => {
+      await activateRuntimeButton(page, "Robot selection button");
+      expect((await snapshot(page)).robotSelected).toBe(false);
       await touchButton(page, "Agent");
+      await expect.poll(() => appValue(page, "app.client.speech.snapshot().status")).toBe("Ready");
       await pointRuntimeButton(page, "Agent dictation field");
       await setSelection(page, 1);
-      await page.evaluate(text => (window as any).integrationTranscript(text, false), shared.fixtures.transcript);
+      await page.evaluate(text => (window as any).integrationTranscript(text, true), shared.fixtures.transcript);
       await expect.poll(() => appValue(page, "app.client.speech.snapshot().status === 'Listening'")).toBe(true);
       await setSelection(page, 0);
-      await expect.poll(() => appValue(page, "app.client.speech.snapshot().prompt.length > 0")).toBe(true);
+      await expect.poll(() => appValue(page, "app.client.speech.snapshot().prompt")).toBe(shared.fixtures.transcript);
       expect(runtime.commands.some(c => c.type === "user_message_request")).toBe(false);
       await activateRuntimeButton(page, "Send to agent");
-    }, async () => runtime.commands.some(c => c.type === "user_message_request" && c.text === shared.fixtures.transcript) &&
-      await appValue(page, "w.integrationMenuQueries.response(app.mainMenu, app.client.speech.snapshot().response)?.text.includes('requested location')"));
+      const sentPrompts = () => runtime.commands.filter(c => c.type === "user_message_request").map(c => c.text);
+      await expect.poll(sentPrompts).toEqual([shared.fixtures.transcript]);
+      await expect.poll(agentReplyVisible).toBe(true);
+      const manualReplyRevision = await appValue(page, "app.client.session.view().agentMessageRevision");
+      await activateRuntimeButton(page, "Robot selection button");
+      expect((await snapshot(page)).robotSelected).toBe(true);
+      await expect.poll(() => appValue(page, "app.client.speech.snapshot().status")).toBe("Listening");
+      const handsFree = "Tell me where the robot is.";
+      await page.evaluate(text => (window as any).integrationTranscript(text, true), handsFree);
+      expect(sentPrompts()).toEqual([shared.fixtures.transcript]);
+      await expect.poll(sentPrompts).toEqual([shared.fixtures.transcript, handsFree]);
+      await expect.poll(() => appValue(page, "app.client.session.view().agentMessageRevision")).toBeGreaterThan(manualReplyRevision);
+    }, agentReplyVisible);
     await flow.step("sensors_full", async () => {
       await activateRuntimeButton(page, "Manual");
       await activateRuntimeButton(page, "Capabilities button");

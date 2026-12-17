@@ -33,12 +33,12 @@ def test_native_crop_preserves_cost_rows_and_connected_route() -> None:
     )
     path = tuple((float(x), 0.0) for x in np.linspace(-9, 9, 512))
     height = np.array([[1, 2, 1]], dtype="<f4")
-    encoded = _encode_crop(grid, (0, 0), (1, 2, 0), height, ((9, 0), path), 4)
+    encoded = _encode_crop(grid, (0, 0), (1, 2, 0), height, ((9, 0, 0.7), path), 4)
     assert encoded is not None
     header, body = encoded
     assert header["origin"] == (-6.0, -6.0)
     assert body[: 240 * 240] == costs[80:320, 30:270].tobytes()
-    assert header["target"] == (9, 0)
+    assert header["target"] == (9, 0, 0.7)
     assert header["height_count"] == 1
     assert len(body) <= 65_536
     segments = np.frombuffer(body[240 * 240 + 12 :], dtype="<f4").reshape(-1, 4)
@@ -144,16 +144,17 @@ def test_unsubscribed_peers_do_not_start_map_encoding() -> None:
         worker.assert_not_called()
 
 
-def test_refused_map_target_preserves_the_world_target() -> None:
+@pytest.mark.parametrize("accepted", [False, True])
+def test_map_confirmation_replaces_the_world_target_only_if_accepted(accepted: bool) -> None:
     owner = InteractionCoordinator()
     client = "client"
     owner.connect(client)
     world_acquire = owner.handle(client, InteractionRequest(
         "acquire-world", "acquire", owner.epoch,
-        kind="navigation_planning", position=(1, 2, 0), orientation=(0, 0, 0, 1),
+        kind="live", position=(1, 2, 0), orientation=(0, 0, 0, 1),
     ))
     owner.handle(client, InteractionRequest(
-        "commit-world", "confirm", owner.epoch, lease_id=world_acquire.lease_id, sequence=0,
+        "commit-world", "release", owner.epoch, lease_id=world_acquire.lease_id, sequence=0,
         position=(1, 2, 0), orientation=(0, 0, 0, 1),
     ), commit=lambda *_: True)
     world = owner.target
@@ -167,18 +168,25 @@ def test_refused_map_target_preserves_the_world_target() -> None:
         "confirm-map", "confirm", owner.epoch, lease_id=map_acquire.lease_id, sequence=0,
         map_target=native,
     )
-    refused = owner.handle(client, request, commit_map=lambda _: None)
-    assert refused.status == "rejected"
-    assert owner.authority is None
-    assert owner.target is world
     called: list[NavigationMapTarget] = []
 
-    def unexpected(target: NavigationMapTarget) -> SharedTarget | None:
+    def commit_map(target: NavigationMapTarget) -> SharedTarget | None:
         called.append(target)
-        return None
+        if not accepted:
+            return None
+        return SharedTarget((3, 4, 0), (0, 0, 0, 1), 0, "committed", 0, 0)
 
-    assert owner.handle(client, request, commit_map=unexpected).status == "rejected"
-    assert called == []
+    result = owner.handle(client, request, commit_map=commit_map)
+    assert result.status == ("accepted" if accepted else "rejected")
+    assert owner.authority is None
+    if accepted:
+        assert owner.target is not None
+        assert owner.target.position == (3, 4, 0)
+        assert owner.target.phase == "committed"
+    else:
+        assert owner.target is world
+    assert owner.handle(client, request, commit_map=commit_map) == result
+    assert called == [native]
 
 
 @pytest.mark.parametrize(("robot", "expected"), [

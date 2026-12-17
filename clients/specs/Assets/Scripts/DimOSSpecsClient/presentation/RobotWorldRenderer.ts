@@ -1,10 +1,11 @@
+import type { AgentLabel } from "DimOSARClient.lspkg/Scripts/DimOSARClient/agent/AgentDraftSession";
 import type { ReadonlyFacts } from "DimOSARClient.lspkg/Scripts/DimOSARClient/ClientContracts";
 import { Interactable } from "SpectaclesInteractionKit.lspkg/Components/Interaction/Interactable/Interactable";
 import { robotOutlineFrame, FLOOR_MARKER_STYLE, ROBOT_LINE_STYLE, ROBOT_LABEL_STYLE } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/WorldPresentation";
 import type { StatusTone } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/ControlPanelPresentation";
 import type { RobotDescription } from "DimOSARClient.lspkg/Scripts/DimOSARClient/ClientContracts";
 import { AdaptiveStrokeRenderer, WorldMeshRenderer, circleMesh, sphereMesh } from "./WorldMeshRenderer";
-import { createRobotLabelText, COLOR_WHITE } from "./UIKit";
+import { createRobotLabelText, createRobotAgentLabel, COLOR_WHITE } from "./UIKit";
 import type { ClientTrackingOrigin as MutableClientTrackingOrigin } from "DimOSARClient.lspkg/Scripts/DimOSARClient/localization/ClientTracking";
 import { MarkerCorrectionRenderer } from "./MarkerCorrectionRenderer";
 
@@ -28,8 +29,10 @@ export class RobotWorldRenderer {
   private readonly title: Text;
   private readonly dot: WorldMeshRenderer;
   private readonly status: Text;
-  private readonly coordinates: Text;
+  private readonly setAgentLabel: (label: AgentLabel | null) => void;
+  private readonly detail: Text;
   private labelKey = "";
+  private sphereControl = false;
   private selected = false;
   private hovered = false;
   private progress = 0;
@@ -53,7 +56,9 @@ export class RobotWorldRenderer {
     const markerCollider = this.markerRoot.createComponent("Physics.ColliderComponent") as ColliderComponent;
     markerCollider.shape = Shape.createSphereShape(); (markerCollider.shape as SphereShape).radius = 3;
     const markerHit = this.markerRoot.createComponent(Interactable.getTypeName()) as Interactable;
-    markerHit.onTriggerStart.add(event => toggle(String(event.interactor.inputType)));
+    markerHit.onTriggerStart.add(event => {
+      if (!this.sphereControl) toggle(String(event.interactor.inputType));
+    });
 
     this.outline = new AdaptiveStrokeRenderer(this.root, "RobotSelectionOutline");
     this.connector = new AdaptiveStrokeRenderer(this.root, "RobotFloorConnector");
@@ -62,7 +67,8 @@ export class RobotWorldRenderer {
     const style = ROBOT_LABEL_STYLE;
     this.title = createRobotLabelText(this.label, "RobotTitle", style.title.emM, style.title.xM, style.title.yM, style.title.widthM, true, COLOR_WHITE, 21);
     this.status = createRobotLabelText(this.label, "RobotActivity", style.activity.emM, 0, style.activity.yM, style.activity.widthM, false, COLOR_WHITE, 22);
-    this.coordinates = createRobotLabelText(this.label, "RobotCoordinates", style.detail.emM, 0, style.detail.yM, style.detail.widthM, false, new vec4(0.68, 0.68, 0.7, 1), 22);
+    this.detail = createRobotLabelText(this.label, "RobotFeedback", style.detail.emM, 0, style.detail.yM, style.detail.widthM, false, new vec4(0.68, 0.68, 0.7, 1), 22);
+    this.setAgentLabel = createRobotAgentLabel(this.label, this.detail);
     this.dot = new WorldMeshRenderer(this.label, "RobotConnectionDot");
     this.dot.visual.setRenderOrder(20);
 
@@ -79,17 +85,24 @@ export class RobotWorldRenderer {
   setPickingEnabled(enabled: boolean): void { this.colliderRoot.enabled = this.markerRoot.enabled = enabled && this.robot !== null; }
   setSelected(selected: boolean): void { this.selected = selected; }
   setHovered(hovered: boolean): void { this.hovered = hovered; }
+  setSphereControl(enabled: boolean, scale: number): void {
+    this.sphereControl = enabled;
+    this.indicator.object.getTransform().setLocalScale(new vec3(scale, scale, scale));
+  }
+  ownsSphere(object: SceneObject): boolean { return this.sphereControl && object === this.markerRoot; }
   ownsTarget(object: SceneObject): boolean {
     for (let node: SceneObject | null = object; node; node = node.getParent()) if (node === this.colliderRoot || node === this.markerRoot) return true;
     return false;
   }
   setFloorVisible(visible: boolean, opacity: number): void { this.floorShown = visible; this.opacity = opacity; }
-  labels(title: string, status: string, coordinates: string, tone: StatusTone = "neutral"): void {
-    const key = [title, status, coordinates, tone].join("\n");
+  labels(title: string, status: string, detail: string, tone: StatusTone = "neutral", agentLabel: AgentLabel | null = null): void {
+    if (this.status.text !== status) this.status.text = status;
+    this.setAgentLabel(agentLabel);
+    const key = [title, status, detail, tone].join("\n");
     if (key === this.labelKey) return;
     this.labelKey = key;
-    this.title.text = title; this.status.text = status; this.coordinates.text = coordinates;
-    this.coordinates.getSceneObject().enabled = coordinates.length > 0;
+    this.title.text = title; this.detail.text = detail;
+    this.detail.getSceneObject().enabled = detail.length > 0;
     const width = this.title.getBoundingBox().getSize().x;
     this.dot.object.getTransform().setLocalPosition(new vec3(-(width + ROBOT_LABEL_STYLE.dot.gapM * 100) / 2 + ROBOT_LABEL_STYLE.dot.radiusM * 100,
       ROBOT_LABEL_STYLE.dot.yM * 100, 0.1));
@@ -131,7 +144,7 @@ export class RobotWorldRenderer {
       this.connector.object.getTransform().setWorldRotation(quat.quatIdentity());
       this.connector.setViewportHeight(viewportHeight);
       const bottom = Math.max(3, position.y - floor.position.y - 2);
-      if (bottom > 3) this.connector.segments([[0, -3, 0], [0, -bottom, 0]], 0.275, 0.8);
+      if (bottom > 3) this.connector.segments([[0, -3, 0], [0, -bottom, 0]], 0.275, ROBOT_LINE_STYLE.selectedOpacity);
       else this.connector.hide();
     }
     this.label.getTransform().setWorldPosition(position.add(new vec3(0, ROBOT_LABEL_STYLE.offsetYM * 100, 0)));
@@ -144,12 +157,13 @@ export class RobotWorldRenderer {
   updateCorrection(origin: ClientTrackingOrigin | null, floorY: number | null, viewportHeight: number): void {
     this.correction.update(origin, getTime(), floorY ?? undefined, viewportHeight);
     const position = this.indicator.object.getTransform().getWorldPosition();
+    this.markerRoot.getTransform().setWorldPosition(position);
     this.connector.object.getTransform().setWorldPosition(position);
     if (floorY !== null) {
       const bottom = Math.max(3, position.y - floorY - 2);
-      if (bottom > 3) this.connector.segments([[0, -3, 0], [0, -bottom, 0]], 0.275, 0.8);
+      if (bottom > 3) this.connector.segments([[0, -3, 0], [0, -bottom, 0]], 0.275, ROBOT_LINE_STYLE.selectedOpacity);
       else this.connector.hide();
     }
   }
-  reset(): void { this.correction.reset(); this.progress = this.selectionProgress = 0; this.selected = this.hovered = false; this.outline.hide(); this.circle.hide(); }
+  reset(): void { this.correction.reset(); this.progress = this.selectionProgress = 0; this.selected = this.hovered = false; this.outline.hide(); this.circle.hide(); this.setAgentLabel(null); }
 }

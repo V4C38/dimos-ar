@@ -139,8 +139,8 @@
       ]
     },
     {
-      "id": "navigation_preview",
-      "label": "Preview without committing",
+      "id": "navigation_marker",
+      "label": "Show the attached navigation marker without sending a goal",
       "platforms": [
         "webxr",
         "specs"
@@ -149,12 +149,12 @@
       "video": true,
       "holdS": 3,
       "assertions": [
-        "navigation_preview"
+        "navigation_marker"
       ]
     },
     {
       "id": "navigation_route",
-      "label": "Confirm exactly one goal and render its route",
+      "label": "Drag the navigation marker and render the committed route",
       "platforms": [
         "webxr",
         "specs"
@@ -224,7 +224,7 @@
     },
     {
       "id": "agent_response",
-      "label": "Explicit send and response",
+      "label": "Manual dictation and hands-free agent response",
       "platforms": [
         "webxr",
         "specs"
@@ -590,7 +590,7 @@
         "durationS": 4
       },
       {
-        "id": "navigation_preview",
+        "id": "navigation_marker",
         "durationS": 5
       },
       {
@@ -668,7 +668,7 @@
         "durationS": 4
       },
       {
-        "id": "navigation_preview",
+        "id": "navigation_marker",
         "durationS": 3
       },
       {

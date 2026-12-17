@@ -1,10 +1,9 @@
 import { isManualControlEnabled } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/ControlPanelPresentation";
-import { alignmentDistance, type AlignmentWarning } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/NotificationCenter";
 import type { ReadonlyFacts } from "DimOSARClient.lspkg/Scripts/DimOSARClient/ClientContracts";
 import type { ClientTrackingOrigin as MutableClientTrackingOrigin, ClientTrackingOriginStore } from "DimOSARClient.lspkg/Scripts/DimOSARClient/localization/ClientTracking";
 import type { ARModuleSession } from "DimOSARClient.lspkg/Scripts/DimOSARClient/websocket/ARModuleSession";
 import type { LocalizationCaptureEpisode } from "DimOSARClient.lspkg/Scripts/DimOSARClient/localization/LocalizationCaptureEpisode";
-import type { RobotSelection } from "DimOSARClient.lspkg/Scripts/DimOSARClient/robot/RobotPresentation";
+import { deriveRobotMarkerApplyInput, type RobotSelection } from "DimOSARClient.lspkg/Scripts/DimOSARClient/robot/RobotPresentation";
 import type { SpecsCameraSource } from "./localization/SpecsCameraSource";
 import type { NavigationRouteRenderer } from "./navigation/SpecsNavigationRenderer";
 import type { SpecsNavigationController, SpecsNavigationInput } from "./navigation/SpecsNavigationController";
@@ -44,10 +43,9 @@ export class SpecsRuntimeCoordinator {
     lidarPresenter: PointCloudRenderer;
     manipulation: SpecsManipulationController;
     navigationInput: SpecsNavigationInput;
-    previewRoute: NavigationRouteRenderer;
+
     annotations: ARMarkerPresenter;
     notifications: ViewerNotificationPresenter;
-    alignmentWarning: AlignmentWarning;
   }) {}
 
   invalidateRoom(): void { this.roomPresentationDirty = true; }
@@ -70,7 +68,7 @@ export class SpecsRuntimeCoordinator {
     this.presentRoom(view, origin, setup);
     this.updateControls(view, origin, setup, dt);
     this.presentWorld(view, origin, setup, viewportHeight, dt);
-    this.presentNotifications(view, origin, dt);
+    this.deps.notifications.tick(dt);
   }
 
   private updateControls(view: ReturnType<ARModuleSession["view"]>, origin: ClientTrackingOrigin | null, setup: boolean, dt: number): void {
@@ -83,12 +81,15 @@ export class SpecsRuntimeCoordinator {
       view.state?.safety?.stopped !== true;
     const navigationEnabled = markerControls && navigationAvailable;
     this.deps.manipulation.renderer.debugEnabled = this.deps.uiPresenter.getDebugMode();
-    this.deps.manipulation.tick(controls && !!origin);
+    this.deps.manipulation.tick(controls && !!origin,
+      setup && !this.deps.uiPresenter.isAlignmentReviewPending() && this.deps.uiPresenter.getOperatingMode() === "agent",
+      this.deps.uiPresenter.getAgentLabel());
     this.deps.navigationController.setInputEnabled(navigationEnabled);
     if (!setup || !navigationAvailable) this.deps.navigationController.hide();
     else this.deps.navigationController.applyView(view, origin);
-    this.deps.navigationController.setSelected(this.deps.selection.isSelected());
-    this.deps.navigationInput.tick(navigationEnabled, navigationAvailable && setup && view.connection === "ready");
+
+    this.deps.navigationInput.tick(navigationEnabled, navigationAvailable && setup && view.connection === "ready",
+      deriveRobotMarkerApplyInput({ setupCompleted: setup, view, origin }), dt);
     this.deps.navigationController.surveyFloor();
     this.deps.navigationController.tick(dt);
     const nav = this.deps.navigationController.interaction.snapshot();
@@ -109,14 +110,11 @@ export class SpecsRuntimeCoordinator {
         pathVisible: this.deps.navigationController.isArmed() && !nav.flash,
         floorY: this.deps.robotPresenter.floorWorldY(), goalY: this.deps.navigationController.currentPose()?.position.y,
         executing: nav.followingPath, endCircle: this.deps.navigationController.circleBounds(), ...circles });
-      this.deps.previewRoute.apply({ path: this.deps.navigationController.previewPath(), origin,
-        pathVisible: this.deps.navigationController.isAiming(), preview: true,
-        floorY: this.deps.robotPresenter.floorWorldY(), goalY: this.deps.navigationController.currentPose()?.position.y,
-        endCircle: this.deps.navigationController.draftCircleBounds(), ...circles });
+
     } else {
       this.deps.lidarPresenter.hide();
       this.deps.activeRouteRenderer.hide();
-      this.deps.previewRoute.hide();
+
     }
     this.deps.annotations.update(this.deps.cameraObject.getTransform().getWorldPosition(), dt);
   }
@@ -151,14 +149,5 @@ export class SpecsRuntimeCoordinator {
       if (origin && origin !== this.lastOrigin) this.deps.annotations.recompose(origin);
       this.lastOrigin = origin;
     }
-  }
-
-  private presentNotifications(view: ReturnType<ARModuleSession["view"]>, origin: ClientTrackingOrigin | null, dt: number): void {
-    let viewer: import("DimOSARClient.lspkg/Scripts/DimOSARClient/ClientContracts").Vec3 | null = null;
-    try { viewer = this.deps.cameraSource.trackingPosition(); }
-    catch { /* Tracking sampling may be unavailable between visible frames. */ }
-    this.deps.alignmentWarning.update(alignmentDistance(view, origin, viewer),
-      view.hello?.localization?.providers.includes("vps") === true, this.deps.episode.view().phase, this.deps.notifications);
-    this.deps.notifications.tick(dt);
   }
 }

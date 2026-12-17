@@ -1,6 +1,7 @@
 import { Frame } from "SpectaclesUIKit.lspkg/Scripts/Components/Frame/Frame";
 import { ARM_PANEL_STYLE, CONTROL_PANEL_SCALE, PANEL_PIN_SEGMENTS, PANEL_SCAN_SEGMENTS } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/ControlPanelPresentation";
 import { configureControlPanelFrame, configurePanelText, isFrameInitialized, COLOR_WHITE, createIconButton, createText, panelButtonLayer, SnapOS2Styles, uiMaterialLayer, uprightFacingRotation, type IconButtonResult } from "../presentation/UIKit";
+import { configureSpeedSlider } from "../presentation/SpecsPanelPresentation";
 import { Slider } from "SpectaclesUIKit.lspkg/Scripts/Components/Slider/Slider";
 import type { ManipulationController } from "DimOSARClient.lspkg/Scripts/DimOSARClient/manipulation/ManipulationController";
 
@@ -115,7 +116,7 @@ export class ManipulationControlsView {
     add("estop", "E-stop", () => { if (core.interaction.snapshot().stopped) core.action("resume"); else core.action("estop"); }, SnapOS2Styles.Special);
     const speedRoot = this.node(this.panel, "ManipulationSpeed");
     this.speed = speedRoot.createComponent(Slider.getTypeName()) as Slider;
-    this.speed.size = new vec3(14, 2.25, 0.5); this.speed.knobSize = new vec2(2.4, 2.4);
+    configureSpeedSlider(this.speed, 14);
     this.speedTitle = createText({ parent: speedRoot, name: "MovementSpeedTitle", text: "Movement speed",
       fontSize: 0.011 * 100 * 32 / 0.69492703, color: COLOR_WHITE, position: new vec3(-7, 2.2, 1.4),
       horizontalAlignment: HorizontalAlignment.Left, worldSpaceRect: Rect.create(0, 11, -1, 1) });

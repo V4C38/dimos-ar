@@ -10,6 +10,20 @@ export interface ClientTrackingOrigin extends SharedFrameContext {
   ts: number;
 }
 
+/** Apply the same frame change to a live origin or one retained during setup. */
+export function projectTrackingOrigin(
+  origin: ReadonlyFacts<ClientTrackingOrigin>, context: ReadonlyFacts<LocalizationContext>,
+): ReadonlyFacts<ClientTrackingOrigin> | null {
+  if (context.reset || origin.odom_reference_id !== context.odom_reference_id) return null;
+  const { rebase } = context;
+  if (origin.shared_frame_id !== context.shared_frame_id) {
+    if (!rebase || origin.shared_frame_id !== rebase.previous_shared_frame_id) return null;
+    origin = { ...origin, ...composePose(rebase, origin), shared_frame_id: context.shared_frame_id };
+  }
+  const projection = context.alignment_projections?.find(value => value.alignment_id === origin.alignment_id);
+  return projection ? { ...origin, ...projection } : origin;
+}
+
 /** One accepted map alignment; native odometry composition stays on the server. */
 export class ClientTrackingOriginStore {
   private current: ReadonlyFacts<ClientTrackingOrigin> | null = null;
@@ -43,16 +57,7 @@ export class ClientTrackingOriginStore {
   }
   setSharedFrameContext(context: ReadonlyFacts<LocalizationContext>): boolean {
     if (this.context && this.acceptsContext(context) && context.revision <= this.context.revision && !context.reset) return false;
-    const previous = this.context;
-    const rebase = context.rebase;
-    const canRebase = !context.reset && this.current && previous && rebase &&
-      previous.odom_reference_id === context.odom_reference_id && previous.shared_frame_id === rebase.previous_shared_frame_id;
-    if (canRebase && this.current) {
-      const pose = composePose(rebase, this.current);
-      this.current = { ...this.current, ...pose, shared_frame_id: context.shared_frame_id };
-    } else if (context.reset || previous && !this.acceptsContext(context)) this.current = null;
-    const projection = context.alignment_projections?.find(value => value.alignment_id === this.current?.alignment_id);
-    if (projection && this.current) this.current = { ...this.current, ...projection };
+    if (this.current) this.current = projectTrackingOrigin(this.current, context);
     this.context = { ...context };
     return true;
   }

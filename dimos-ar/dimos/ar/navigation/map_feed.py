@@ -21,7 +21,7 @@ from dimos.msgs.sensor_msgs.PointCloud2 import PointCloud2
 from dimos.utils.logging_config import setup_logger
 
 XY = tuple[float, float]
-NavigationGeometry = tuple[XY | None, tuple[XY, ...]]
+NavigationGeometry = tuple[tuple[float, float, float] | None, tuple[XY, ...]]
 logger = setup_logger()
 
 

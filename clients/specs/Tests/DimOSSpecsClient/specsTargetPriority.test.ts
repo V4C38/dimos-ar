@@ -2,7 +2,7 @@ import { expect, it, vi } from "vitest";
 import { SpecsTargetPriority } from "../../Assets/Scripts/DimOSSpecsClient/presentation/SpecsTargetPriority";
 
 const robot = {} as SceneObject, marker = {} as SceneObject, cancel = {} as SceneObject;
-const ui = {} as SceneObject, other = {} as SceneObject;
+const ui = {} as SceneObject, other = {} as SceneObject, sphere = {} as SceneObject;
 function hit(object: SceneObject, distance: number) {
   return { interactable: { getSceneObject: () => object }, hit: { distance } };
 }
@@ -10,7 +10,7 @@ function fixture() {
   const original = vi.fn((hits: ReturnType<typeof hit>[]) => [...hits].sort((a, b) => a.hit.distance - b.hit.distance)[0] ?? null);
   const selector = { getNearestDeeplyNestedInteractable: original as (hits: ReturnType<typeof hit>[]) => ReturnType<typeof hit> | null };
   const priority = new SpecsTargetPriority(selector);
-  priority.addPolicy(object => object === robot, object => object === marker || object === cancel);
+  priority.addPolicy(object => object === robot, object => object === marker || object === cancel || object === sphere);
   return { selector, original, priority };
 }
 
@@ -65,4 +65,12 @@ it.each([false, true])("removes both domain policies in either order and restore
   expect(selector.getNearestDeeplyNestedInteractable([mesh, handle])).toBe(mesh);
   owner.dispose(); owner.dispose();
   expect(selector.getNearestDeeplyNestedInteractable).toBe(original);
+});
+
+it("selects the nearest sphere or floor marker through the box while retaining other occlusion", () => {
+  const { selector } = fixture();
+  const body = hit(robot, 10), indicator = hit(sphere, 15), floor = hit(marker, 30);
+  expect(selector.getNearestDeeplyNestedInteractable([floor, body, indicator])).toBe(indicator);
+  expect(selector.getNearestDeeplyNestedInteractable([body, hit(marker, 12), indicator])?.hit.distance).toBe(12);
+  expect(selector.getNearestDeeplyNestedInteractable([body, hit(other, 11), indicator])).toBe(body);
 });

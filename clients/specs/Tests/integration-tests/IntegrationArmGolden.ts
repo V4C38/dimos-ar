@@ -8,6 +8,7 @@ export class IntegrationArmGolden {
   private state: any;
   private target: any;
   private plan: any = null;
+  private previewedPlanId: string | null = null;
   private executedPlanId: string | null = null;
   private serial = 0;
   private followSequence = 0;
@@ -33,6 +34,11 @@ export class IntegrationArmGolden {
     };
   }
   tick(): void {
+    // Observe the one-second preview during playback, even on a slow editor frame.
+    const arm = this.root.manipulation.core;
+    if (arm.presentation.previewRequested && arm.interaction.plan && this.state.execution === "idle") {
+      this.previewedPlanId = arm.interaction.plan.plan_id;
+    }
     this.state.ts = getTime(); this.state.observations.arm.measured_at = getTime(); this.peer.send(this.state);
   }
   command(command: any): boolean {
@@ -89,6 +95,21 @@ export class IntegrationArmGolden {
     this.input.ray(this.root.cameraObject.getTransform().getWorldPosition(), button.interactable.getSceneObject().getTransform().getWorldPosition(), button.interactable);
     this.input.press(button, () => this.root.manipulation.input.tick(true));
   }
+  // A slow Preview frame can make feedback stale between hover and render.
+  private pressPreviewControl(action: "plan" | "execute", remaining = 8): void {
+    const arm = this.root.manipulation, controls = arm.renderer.controls;
+    const button = controls.buttons.get(action).button;
+    const intent = arm.core.interaction.snapshot();
+    if (intent.fresh && !button.inactive && controls.previewMenu.isEnabledInHierarchy) {
+      this.press(button);
+      return;
+    }
+    if (remaining > 0) {
+      this.after(.1, () => this.pressPreviewControl(action, remaining - 1));
+      return;
+    }
+    throw new Error(`Golden ${action} unavailable after hover: ${JSON.stringify(intent)}`);
+  }
   private handle(): any {
     const handle = this.root.manipulation.renderer.handle, interactable = handle.getComponent("ScriptComponent");
     this.input.active = true;
@@ -137,27 +158,22 @@ export class IntegrationArmGolden {
         });
       });
     } else if (id === "manipulation_preview") {
-      this.handle(); this.input.start(); arm.input.tick(true); this.dragStart = this.input.from;
-      move(progress => { if (progress < .45) { this.input.ray(this.dragStart.add(new vec3(progress * 15, 0, 0)), this.input.point, this.input.target); this.input.update(); } });
-      this.after(2, () => { this.input.end(); arm.input.tick(true); this.handle(); });
-      this.after(2.6, () => this.press(renderer.controls.buttons.get("plan").button));
-      this.after(3.2, () => this.check(!!arm.core.interaction.plan && arm.core.presentation.previewRequested && this.state.execution === "idle"));
+      const begin = (remaining: number) => {
+        if (!arm.core.interaction.snapshot().canManipulate && remaining > 0) {
+          this.after(.1, () => begin(remaining - 1));
+          return;
+        }
+        this.handle(); this.input.start(); arm.input.tick(true); this.dragStart = this.input.from;
+        move(progress => { if (progress < .45) { this.input.ray(this.dragStart.add(new vec3(progress * 15, 0, 0)), this.input.point, this.input.target); this.input.update(); } });
+        this.after(2, () => { this.input.end(); arm.input.tick(true); this.handle(); });
+        this.after(2.6, () => this.pressPreviewControl("plan"));
+        this.after(4.2, () => this.check(!!this.previewedPlanId && this.previewedPlanId === arm.core.interaction.plan?.plan_id && this.state.execution === "idle"));
+      };
+      begin(8);
     } else if (id === "manipulation_execute") {
       const reviewedPlanId = arm.core.interaction.plan?.plan_id;
       this.handle();
-      // Native near-EE controls are enabled by the next renderer frame after hover.
-      this.after(.4, () => {
-        const button = renderer.controls.buttons.get("execute").button;
-        if (button.inactive || !renderer.controls.previewMenu.isEnabledInHierarchy) {
-          print(`SPECS_REVIEW ${JSON.stringify({ type: "diagnostic", caseId: id,
-            name: "execute-control-not-ready", inactive: button.inactive,
-            visible: renderer.controls.previewMenu.isEnabledInHierarchy,
-            intent: arm.core.interaction.snapshot(), status: arm.core.interaction.status,
-            reviewedPlanId, currentPlanId: arm.core.interaction.plan?.plan_id, unixMs: Date.now() })}`);
-          throw new Error("Golden Execute control did not become ready after native hover");
-        }
-        this.press(button);
-      });
+      this.after(.4, () => this.pressPreviewControl("execute"));
       this.after(2.8, () => this.check(!!reviewedPlanId && this.executedPlanId === reviewedPlanId &&
         this.actions.has("execute") && this.state.execution === "completed" && !this.state.operation_id));
     } else if (id === "manipulation_following") {

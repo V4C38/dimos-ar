@@ -15,7 +15,10 @@ def dimos_config_path() -> Path:
     return base / "dimos" / "config"
 
 
-def write_runtime_config(armodule: dict[str, Any], *, use_go2_localization: bool = False) -> Path:
+def write_runtime_config(
+    armodule: dict[str, Any], *, use_go2_localization: bool = False,
+    map_save_path: str | None = None,
+) -> Path:
     """Preserve native configuration while replacing AR settings for this run."""
     source = dimos_config_path()
     data = json.loads(source.read_text()) if source.is_file() else {}
@@ -24,12 +27,23 @@ def write_runtime_config(armodule: dict[str, Any], *, use_go2_localization: bool
     data["armodule"] = armodule
     localization = armodule.get("localization") or {}
     old_relocalizer = data.pop("go2relocalization", None) or {}
-    if use_go2_localization:
+    if map_save_path is not None:
+        if not map_save_path.strip():
+            raise ValueError("Choose where to save the LiDAR map")
+        path = Path(map_save_path.strip()).expanduser()
+        if not path.name.endswith(".map.db"):
+            path = path.with_name(path.name + ".map.db")
+        if not path.is_absolute() or not path.parent.is_dir() or path.is_dir():
+            raise ValueError("Choose a map file in an existing folder")
+        data.pop("armodule")
+        data["pgovoxelmapper"] = {
+            **(data.get("pgovoxelmapper") or {}), "map_file": str(path), "save_map": True,
+        }
+    elif use_go2_localization:
         mapper = data.get("pgovoxelmapper") or {}
         if "native_map_file" in localization:
             mapper["map_file"] = localization["native_map_file"] or None
-            if not mapper["map_file"]:
-                mapper.pop("save_map", None)
+            mapper.pop("save_map", None)
         elif old_relocalizer.get("map_file") and not mapper.get("map_file"):
             raise ValueError(
                 "The saved Go2 relocalizer map uses an older format. "
@@ -41,6 +55,9 @@ def write_runtime_config(armodule: dict[str, Any], *, use_go2_localization: bool
                 "The selected .pc2.lcm map contains a flat point cloud. "
                 "Select a .map.db keyframe map or clear dimOS saved map."
             )
+        if map_file:
+            # Start matching earlier and retain native motion checks and recheck cadence.
+            mapper.setdefault("reloc_min_points", 15_000)
         if mapper:
             data["pgovoxelmapper"] = mapper
         if map_file and "native_map_file" not in localization:

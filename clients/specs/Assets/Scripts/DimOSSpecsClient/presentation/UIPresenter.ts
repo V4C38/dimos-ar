@@ -1,7 +1,8 @@
+import type { AgentLabel } from "DimOSARClient.lspkg/Scripts/DimOSARClient/agent/AgentDraftSession";
 import type { LocalizationContext, ReadonlyFacts } from "DimOSARClient.lspkg/Scripts/DimOSARClient/ClientContracts";
 import type { ClientTrackingOriginStore } from "DimOSARClient.lspkg/Scripts/DimOSARClient/localization/ClientTracking";
 import type { LocalizationCaptureEpisode } from "DimOSARClient.lspkg/Scripts/DimOSARClient/localization/LocalizationCaptureEpisode";
-import { OperatingModeController, isManualControlEnabled, localizationCaptureStatus, deriveSessionLinkPhase, robotConnectionLabel, Go2RecoveryReview, sessionLinkTransitionLog, type SessionLinkPhase } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/ControlPanelPresentation";
+import { isAgentEnabled, OperatingModeController, isManualControlEnabled, localizationCaptureStatus, deriveSessionLinkPhase, robotConnectionLabel, sessionLinkTransitionLog, type SessionLinkPhase } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/ControlPanelPresentation";
 import { inversePose, multiplyRotation, rotateVecByQuat } from "DimOSARClient.lspkg/Scripts/DimOSARClient/localization/ClientTracking";
 import { SetupFlow } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/SetupFlow";
 import { deriveRobotMarkerApplyInput, getRobotActivityState, type RobotSelection } from "DimOSARClient.lspkg/Scripts/DimOSARClient/robot/RobotPresentation";
@@ -30,10 +31,10 @@ import { SpecsNavigationMapInput } from "../navigation/SpecsNavigationMapInput";
 import { SPECS_LIDAR_MAX_POINTS } from "../sensors/PointCloudRenderer";
 
 const EDITOR_MENU_SCALE = RUNTIME_PANEL_SCALE;
-const SPECTACLES_MENU_SCALE = RUNTIME_PANEL_SCALE;
+const SPECS_MENU_SCALE = RUNTIME_PANEL_SCALE;
 const EDITOR_MENU_ANIM_DURATION = 0.35;
-const SPECTACLES_MENU_SCALE_IN_DURATION = 0.25;
-const SPECTACLES_MENU_SCALE_OUT_DURATION = 0.2;
+const SPECS_MENU_SCALE_IN_DURATION = 0.25;
+const SPECS_MENU_SCALE_OUT_DURATION = 0.2;
 const DEFAULT_LIDAR_PREFS = { pointLimit: SPECS_LIDAR_MAX_POINTS, obstacleRangeM: 0.6, fullRangeM: 5 };
 
 type SetUIStateOptions = {
@@ -81,29 +82,53 @@ export class UIPresenter extends BaseScriptComponent {
   private deps: UIPresenterDeps | null = null;
   private lidarDisplay: LidarDisplayController | null = null;
   private debugEnabled = false;
+  private skippedSetup = false;
+  private previewingAgent = false;
   private setupWizardController: SetupWizardController | null = null;
   presencePanel() { return this.isSetupCompleted() ? this.mainMenuView?.presencePanel() ?? null : null; }
   private mainMenuView: MainMenuView | null = null;
   private navigationMap: SpecsMapSession | null = null;
   private navigationMapView: SpecsNavigationMapView | null = null;
   private navigationMapInput: SpecsNavigationMapInput | null = null;
-  private navMapEnabled = true;
+  private navMapEnabled = false;
   private navMapClickToWalk = true;
   private initialMapHeading: number | null = null;
   private uiLogger = new HudMessageController();
   private wristMenuController: WristMenuController | null = null;
   private uiState = -1;
   private isEditorMode = false;
-  private readonly go2RecoveryReview = new Go2RecoveryReview();
   private linkPhase: SessionLinkPhase = "disconnected";
   private setupFlow: SetupFlow | null = null;
   private get setupCompleted(): boolean { return this.setupFlow?.completed ?? false; }
   private stopPressedUntil = 0;
-  private setupRestartPending = false;
+  private setupRestartPending: "restart" | "realign" | null = null;
 
   public getOperatingMode(): OperatingMode {
     const view = this.requireDeps().session.view();
+    if (this.previewingAgent && this.canPreviewAgent(view)) return "agent";
     return this.modeController.effective(view);
+  }
+
+  private displayedMode(view: ARModuleSessionState): OperatingMode {
+    return this.previewingAgent && this.canPreviewAgent(view) ? "agent" : this.modeController.displayed(view);
+  }
+
+  private canPreviewAgent(view: ARModuleSessionState): boolean {
+    return this.setupCompleted && (this.skippedSetup || this.debugEnabled) &&
+      view.capabilities?.agent.available !== true;
+  }
+
+  private selectMode(mode: OperatingMode): void {
+    const deps = this.requireDeps(), view = deps.session.view();
+    if (this.canPreviewAgent(view)) {
+      this.previewingAgent = mode === "agent";
+    } else {
+      if (mode === "agent" && view.capabilities?.agent.available !== true) return;
+      this.previewingAgent = false;
+      this.modeController.set(view, mode, next => deps.session.collaboration.setMode(next));
+    }
+    deps.speechController?.syncEnabled();
+    deps.onModeChanged();
   }
 
   public getDebugMode(): boolean {
@@ -180,10 +205,9 @@ export class UIPresenter extends BaseScriptComponent {
 
   public tick(dt: number): void {
     if (this.disposed) return;
-    if (this.setupRestartPending) {
-      this.setupRestartPending = false;
-      this.performSetupRestart();
-    }
+    const pending = this.setupRestartPending;
+    this.setupRestartPending = null;
+    if (pending) this.performSetupRestart(pending);
     this.setupWizardController?.tick(dt);
     this.uiLogger.tick();
     this.deps?.speechController?.tick();
@@ -202,13 +226,13 @@ export class UIPresenter extends BaseScriptComponent {
 
   public onSessionView(view: ARModuleSessionState, prevView: ARModuleSessionState | null): void {
     if (this.disposed) return;
+    this.modeController.observe(view);
     const prevPhase = prevView ? deriveSessionLinkPhase(prevView) : this.linkPhase;
     const nextPhase = deriveSessionLinkPhase(view);
     this.linkPhase = nextPhase;
+    if (view.capabilities?.agent.available) this.previewingAgent = false;
     this.setupWizardController?.onSessionViewChanged();
 
-    const recovered = this.go2RecoveryReview.observe(view);
-    if (recovered && this.setupCompleted) this.requestAlignmentReview("tracking-loss");
     const transition = sessionLinkTransitionLog(prevPhase, nextPhase);
     if (transition && this.setupCompleted) {
       this.uiLogger.show(
@@ -265,10 +289,14 @@ export class UIPresenter extends BaseScriptComponent {
       robotName: view.hello?.robot.display_name ?? "Robot",
       robotSelected: selection.selected,
       robotSelectable: selection.eligible,
-      operatingMode: this.getOperatingMode(), agentAvailable: view.capabilities?.agent.available === true,
+      operatingMode: this.displayedMode(view),
+      agentAvailable: view.capabilities?.agent.available === true,
+      agentInputEnabled: isAgentEnabled(view, this.setupCompleted, this.getOperatingMode()),
+      agentPreviewAvailable: this.canPreviewAgent(view),
+      microphoneLevel: deps.speechController?.microphoneLevel ?? null,
       speech: deps.speechController?.snapshot() ?? null,
       lidarAvailable: view.capabilities?.lidar.available === true, lidarMode: this.getLidarMode(),
-      navMapAvailable: view.capabilities?.navigation.nav_map.available === true,
+      navMapAvailable: view.connection === "ready" && view.capabilities?.navigation.nav_map.available === true,
       navMapEnabled: this.navMapEnabled, navMapClickToWalk: this.navMapClickToWalk,
       navMapCanWalk: view.capabilities?.navigation.nav_goal.available === true,
       lidarPreferences: { ...this.getLidarPreferences() }, lidarReceived: view.lidar?.points.length ?? 0,
@@ -290,7 +318,7 @@ export class UIPresenter extends BaseScriptComponent {
     deps.emergencyStop();
     this.stopPressedUntil = getTime() + 0.35;
   }
-  closeMenu(): void { this.deps?.speechController?.endRecording(true); this.wristMenuController?.closeImmediate(); this.setUIState(0); }
+  closeMenu(): void { if (!this.deps?.selection.snapshot().selected) this.deps?.speechController?.endRecording(true); this.wristMenuController?.closeImmediate(); this.setUIState(0); }
   requestAlignmentReview(reason: string): void {
     this.setupFlow?.requestAlignmentReview(reason);
     placePanelInFront(this.mainUIFrame, this.requireDeps().cameraObject);
@@ -309,24 +337,12 @@ export class UIPresenter extends BaseScriptComponent {
   rebaseLocalizationBaseline(context: ReadonlyFacts<LocalizationContext>): void { this.setupWizardController?.rebaseBaseline(context); }
 
   realign(): void {
-    const deps = this.requireDeps();
-    if (this.setupCompleted && !this.isAlignmentReviewPending() &&
-        deps.session.view().connection === "ready" && deps.session.view().hasTrackingOrigin) {
-      deps.episode.requestCorrection();
-      this.closeMenu();
-      return;
-    }
-    deps.speechController?.reset();
-    deps.onModeChanged();
-    deps.episode.reset();
-    deps.robotPresenter.reset();
-    this.lidarDisplay?.resetSetup();
-    this.closeMenu();
-    this.setupWizardController?.realign();
+    // Leave the native button dispatch before hiding its hierarchy.
+    if (this.setupCompleted) this.setupRestartPending = "realign";
   }
 
   private mainUiFallbackScale(): number {
-    return this.isEditorMode ? EDITOR_MENU_SCALE : SPECTACLES_MENU_SCALE;
+    return this.isEditorMode ? EDITOR_MENU_SCALE : SPECS_MENU_SCALE;
   }
 
   private prepareMainUiPlacementAnchor(): void {
@@ -349,6 +365,7 @@ export class UIPresenter extends BaseScriptComponent {
     this.mainMenuView?.showPage("main");
     this.lidarDisplay?.resetPostSetup();
     const view = this.requireDeps().session.view();
+    this.skippedSetup = view.connection !== "ready" || !view.hasTrackingOrigin;
     if (!view.hasTrackingOrigin && this.isEditorMode) {
       this.setUIState(1, { immediate: true });
     }
@@ -381,13 +398,7 @@ export class UIPresenter extends BaseScriptComponent {
     this.mainMenuView = new MainMenuView(panel, {
       onRestart: () => this.restartSetup(),
       onSpeed: value => deps.setManipulationSpeed?.(value),
-      onModeButtonPressed: (mode) => {
-        const accessible = this.requireDeps().session.view().capabilities?.agent.available === true;
-        const next = mode === "agent" && !accessible ? "manual" : mode;
-        this.modeController.set(deps.session.view(), next, mode => deps.session.collaboration.setMode(mode));
-        this.deps?.speechController?.syncEnabled();
-        this.deps?.onModeChanged();
-      },
+      onModeButtonPressed: mode => this.selectMode(mode),
       onEmergencyStop: () => this.requestEmergencyStop(),
       onRobot: () => deps.selection.toggle(),
       onClose: () => this.closeMenu(),
@@ -398,16 +409,32 @@ export class UIPresenter extends BaseScriptComponent {
         if (direction < 0 || this.getLidarPreferences().pointLimit < SPECS_LIDAR_MAX_POINTS)
           this.lidarDisplay?.adjustPoints(direction);
       },
-      onMapToggle: () => { this.navMapEnabled = !this.navMapEnabled; },
-      onMapClickToggle: () => { this.navMapClickToWalk = !this.navMapClickToWalk; },
+      onMapToggle: () => {
+        this.navMapEnabled = !this.navMapEnabled;
+        if (!this.navMapEnabled) {
+          this.navigationMap?.update(false, null, false, this.navMapClickToWalk, getTime());
+          this.navigationMapInput?.setEnabled(false);
+        }
+      },
+      onMapClickToggle: () => {
+        this.navMapClickToWalk = !this.navMapClickToWalk;
+        this.navigationMap?.setClickToWalk(this.navMapClickToWalk);
+      },
       onRealign: () => this.realign(),
       onDismissAlignment: () => this.dismissAlignmentReview(),
-      onRecord: () => { this.deps?.speechController?.beginRecording(); },
+      onSound: enabled => deps.speechController?.draft.setAudioEnabled(enabled),
+      onRecord: () => this.deps?.speechController?.beginRecording() ?? false,
+      onRetryMicrophone: () => this.deps?.speechController?.draft.retry(),
       onRecordEnd: cancel => this.deps?.speechController?.endRecording(cancel),
       onSend: () => { this.deps?.speechController?.submit(); },
       onClear: () => this.deps?.speechController?.setDraft(""),
       onDebugModeChanged: (enabled) => {
         this.debugEnabled = enabled;
+        if (!enabled && !this.skippedSetup && this.previewingAgent) {
+          this.previewingAgent = false;
+          deps.speechController?.syncEnabled();
+          deps.onModeChanged();
+        }
         this.refreshHud();
       },
     });
@@ -421,10 +448,10 @@ export class UIPresenter extends BaseScriptComponent {
 
   private restartSetup(): void {
     // Leave the native button's trigger dispatch before disabling its hierarchy.
-    this.setupRestartPending = true;
+    this.setupRestartPending = "restart";
   }
 
-  private performSetupRestart(): void {
+  private performSetupRestart(action: "restart" | "realign"): void {
     const controller = this.setupWizardController;
     if (!controller) {
       throw new Error("UIPresenter: setup wizard controller missing");
@@ -434,12 +461,16 @@ export class UIPresenter extends BaseScriptComponent {
     this.wristMenuController?.closeImmediate();
     this.setUIState(0, { immediate: true });
     const deps = this.requireDeps();
-    this.modeController.reset(deps.session.view());
+    if (action === "restart") {
+      this.skippedSetup = this.previewingAgent = false;
+      this.modeController.reset(deps.session.view());
+    }
     deps.speechController?.reset();
     deps.onModeChanged();
     this.refreshHud();
     deps.robotPresenter.reset();
-    controller.start(true);
+    if (action === "realign") controller.realign();
+    else controller.start(true);
   }
 
   private syncLidarSelection(): void { this.lidarDisplay?.syncSetup(false); }
@@ -457,24 +488,24 @@ export class UIPresenter extends BaseScriptComponent {
     const map = this.navigationMap;
     if (!map) return;
     const deps = this.requireDeps(), view = deps.session.view();
-    if (view.connection !== "ready") { this.suspendNavigationMap(); return; }
+    const available = view.connection === "ready" && view.capabilities?.navigation.nav_map.available === true;
     const dock = this.mainMenuView?.navigationMapDock();
-    const open = this.setupCompleted && this.uiState !== 0 && deps.selection.snapshot().selected && this.navMapEnabled &&
-      view.connection === "ready" && view.capabilities?.navigation.nav_map.available === true && !!dock;
+    const open = this.setupCompleted && this.uiState !== 0 && this.navMapEnabled && !!dock;
     if (open && !this.navigationMapView) {
       const visual = new SpecsNavigationMapView(this.mainUIFrame.getParent());
       visual.setVisible(false);
       this.navigationMapView = visual;
-      this.navigationMapInput = new SpecsNavigationMapInput(visual.root, visual.dataRoot, map.gesture);
+      this.navigationMapInput = new SpecsNavigationMapInput(visual.root, visual.dataRoot, map.gesture, visual,
+        undefined, () => this.wristMenuController?.sourceHand() ?? null);
       this.navigationMapInput.setEnabled(false);
     }
     const visual = this.navigationMapView;
     if (!visual) return;
     const controls = isManualControlEnabled(view, this.setupCompleted, false, false, this.getOperatingMode());
-    const canSend = controls && view.capabilities?.navigation.nav_goal.available === true &&
+    const canSend = available && controls && view.capabilities?.navigation.nav_goal.available === true &&
       view.state?.safety?.stopped !== true && !deps.session.collaboration.snapshot().blocked;
     const now = getTime(), dt = Math.min(0.1, Math.max(0, getDeltaTime()));
-    const snapshot = map.update(open, view.navigationMap, canSend, this.navMapClickToWalk, now);
+    const snapshot = map.update(open && available, available ? view.navigationMap : null, canSend, this.navMapClickToWalk, now);
     const interactive = visual.animate(open, dt);
     this.navigationMapInput?.setEnabled(interactive);
     if (!open || !dock) return;
@@ -489,11 +520,8 @@ export class UIPresenter extends BaseScriptComponent {
       const [east, north] = rotateVecByQuat(multiplyRotation(inverse.orientation, [...snapshot.map_odom_rotation]), [1, 0, 0]);
       if (Math.hypot(east, north) >= 1e-6) angle = Math.atan2(north, east);
     }
-    const rotation = map.gesture.compassEnabled ? Math.PI / 2 + angle - dock.yaw : map.gesture.manualRotation;
+    const rotation = map.gesture.rotation(Math.PI / 2 + angle - dock.yaw);
     visual.setRotation(rotation);
-    if (snapshot) visual.draw(snapshot, map.gesture.viewport, map.gesture.diameterM, map.gesture.ghost, map.gesture.compassEnabled,
-      this.debugEnabled, view.hello?.robot ?? null);
-    else visual.loading(map.gesture.diameterM);
     this.navigationMapInput?.layout(snapshot);
     const diameterBeforeInput = map.gesture.diameterM;
     this.navigationMapInput?.tick(now, dt, rotation);
@@ -504,9 +532,13 @@ export class UIPresenter extends BaseScriptComponent {
       transform.setWorldPosition(transform.getWorldPosition().add(shift));
       this.wristMenuController?.shiftPlacement(shift);
       visual.place(dock.position.add(shift), dock.yaw, map.gesture.diameterM);
+      this.navigationMapInput?.layout(snapshot);
     }
+    visual.setControls(map.gesture.compassEnabled, map.gesture.viewport.followingRobot);
+    if (snapshot) visual.draw(snapshot, map.gesture.viewport, map.gesture.diameterM, map.gesture.ghost,
+      this.debugEnabled, view.hello?.robot ?? null);
+    else visual.loading(map.gesture.diameterM, available);
   }
-
 
   private refreshHud(): void {
     this.requireDeps();
@@ -514,13 +546,14 @@ export class UIPresenter extends BaseScriptComponent {
     this.syncLidarSelection();
   }
 
+  getAgentLabel(): AgentLabel | null {
+    const mode = this.displayedMode(this.requireDeps().session.view());
+    return this.deps?.speechController?.draft.agentLabel(mode) ?? (mode === "agent" ? "Agent idle" : null);
+  }
+
   private refreshRobotLabels(): void {
     const deps = this.requireDeps();
-    deps.robotPresenter.refreshLabels(this.debugEnabled, deps.session.view(), {
-      asrRunning: deps.speechController?.asrRunning ?? false,
-      ttsPlaying: deps.tts?.isPlaying ?? false,
-      status: deps.speechController?.snapshot().status,
-    });
+    deps.robotPresenter.refreshLabels(this.debugEnabled, deps.session.view(), this.getAgentLabel());
   }
 
   private configureMenuMotion(panel: SceneObject): void {
@@ -538,7 +571,7 @@ export class UIPresenter extends BaseScriptComponent {
         );
         return;
       }
-      this.mainMenuView?.applySpectaclesFrameMotion();
+      this.mainMenuView?.applySpecsFrameMotion();
       this.ensureWristMenuController(panel);
     });
   }
@@ -551,13 +584,15 @@ export class UIPresenter extends BaseScriptComponent {
       panel,
       anchorRoot: this.wristMenuRoot,
       cameraObject: this.requireDeps().cameraObject,
-      centerOffsetCm: () => (76 - (getFrameComponent(panel)?.totalSize.y ?? 76)) * SPECTACLES_MENU_SCALE / 2,
+      centerOffsetCm: () => (76 - (getFrameComponent(panel)?.totalSize.y ?? 76)) * SPECS_MENU_SCALE / 2,
       onBeforeShow: () => {
-        this.mainMenuView?.applySpectaclesFrameMotion();
+        this.mainMenuView?.applySpecsFrameMotion();
         this.requestStateIfReady();
       },
       onMenuShow: () => { this.mainMenuView?.placed(); this.setUIState(1); },
       keepOpen: () => this.navigationMapInput?.isCapturingOrPressed() === true,
+      canRecall: () => !this.mainMenuView?.isDragging() && !this.isAlignmentReviewPending(),
+      onRecall: () => this.mainMenuView?.placed(),
       onMenuHide: (immediate) => { this.mainMenuView?.setFrameFollowEnabled(false); this.setUIState(0, { immediate }); },
       onPin: () => this.mainMenuView?.setFrameFollowEnabled(false),
     });
@@ -576,7 +611,7 @@ export class UIPresenter extends BaseScriptComponent {
     const panel = this.mainUIFrame;
     this.mainMenuView?.setVisible(state !== 0);
     if (immediate) nextAnimationVersion(panel, DEFAULT_SCALE_ANIMATION_VERSION_KEY);
-    const menuScale = this.isEditorMode ? EDITOR_MENU_SCALE : SPECTACLES_MENU_SCALE;
+    const menuScale = this.isEditorMode ? EDITOR_MENU_SCALE : SPECS_MENU_SCALE;
     const visibleScale = new vec3(menuScale, menuScale, menuScale);
     if (state === 0) {
       if (immediate) {
@@ -586,7 +621,7 @@ export class UIPresenter extends BaseScriptComponent {
       }
       scaleOut(
         panel,
-        this.isEditorMode ? EDITOR_MENU_ANIM_DURATION : SPECTACLES_MENU_SCALE_OUT_DURATION,
+        this.isEditorMode ? EDITOR_MENU_ANIM_DURATION : SPECS_MENU_SCALE_OUT_DURATION,
       );
       return;
     }
@@ -596,7 +631,7 @@ export class UIPresenter extends BaseScriptComponent {
     } else {
       scaleIn(
         panel,
-        this.isEditorMode ? EDITOR_MENU_ANIM_DURATION : SPECTACLES_MENU_SCALE_IN_DURATION,
+        this.isEditorMode ? EDITOR_MENU_ANIM_DURATION : SPECS_MENU_SCALE_IN_DURATION,
         visibleScale,
       );
     }
@@ -605,7 +640,7 @@ export class UIPresenter extends BaseScriptComponent {
 
   public dispose(): void {
     if (this.disposed) return;
-    this.disposed = true; this.setupRestartPending = false;
+    this.disposed = true; this.setupRestartPending = null;
     if (this.menuMotionEvent) { this.menuMotionEvent.enabled = false; this.removeEvent(this.menuMotionEvent); this.menuMotionEvent = null; }
     nextAnimationVersion(this.setupWizardPanel, DEFAULT_SCALE_ANIMATION_VERSION_KEY);
     nextAnimationVersion(this.mainUIFrame, DEFAULT_SCALE_ANIMATION_VERSION_KEY);

@@ -34,7 +34,7 @@ describe("immersive session lifecycle", () => {
     expect(f.controller.sample(5020, f.frame)?.deltaS).toBeCloseTo(0.01);
   });
 
-  it("compensates known resets and reviews an unknown reset once after tracking returns", () => {
+  it("compensates known resets and recovers unknown resets without a prompt after brief loss", () => {
     const f = fixture(); f.controller.start(f.session as unknown as XRSession); f.controller.sample(0, f.frame);
     const inverse = {};
     f.original.dispatchEvent(Object.assign(new Event("reset"), { transform: { inverse } }));
@@ -49,11 +49,10 @@ describe("immersive session lifecycle", () => {
     expect(f.effects.reset).toHaveBeenCalledOnce();
     expect(f.controller.tracking).toBe(false);
     f.controller.sample(20, f.frame);
-    expect(f.effects.reviewAlignment).toHaveBeenCalledWith("reference-reset");
-    expect(f.effects.reviewAlignment).toHaveBeenCalledOnce();
+    expect(f.effects.reviewAlignment).not.toHaveBeenCalled();
   });
 
-  it("resumes quietly after extended pose loss and ignores stale session events after replacement or teardown", () => {
+  it("resumes quietly after brief pose loss and ignores stale session events after replacement or teardown", () => {
     const f = fixture(); f.controller.start(f.session as unknown as XRSession); f.controller.sample(0, f.frame);
     f.setViewer(null); f.controller.sample(100, f.frame);
     expect(f.controller.tracking).toBe(false);
@@ -73,6 +72,38 @@ describe("immersive session lifecycle", () => {
     expect(f.controller.session).toBeNull();
     expect(f.controller.tracking).toBe(false);
     expect(f.effects.end).toHaveBeenCalledOnce();
+  });
+
+  it("reviews sustained loss once when a tracked pose returns after alignment", () => {
+    const f = fixture();
+    f.controller.start(f.session as unknown as XRSession);
+    f.controller.sample(0, f.frame);
+    f.setViewer({ emulatedPosition: true } as XRViewerPose);
+    expect(f.controller.sample(100, f.frame)).toBeNull();
+    f.original.dispatchEvent(new Event("reset"));
+    f.setLocalized(false);
+    f.setViewer(null);
+    expect(f.controller.sample(5100, f.frame)).toBeNull();
+    expect(f.effects.reviewAlignment).not.toHaveBeenCalled();
+    expect(f.effects.recoverUnknownReset).toHaveBeenCalledOnce();
+    f.setViewer({ emulatedPosition: false } as XRViewerPose);
+    expect(f.controller.sample(5110, f.frame)?.deltaS).toBe(0);
+    f.controller.sample(5120, f.frame);
+    expect(f.effects.reviewAlignment).toHaveBeenCalledWith("tracking-loss");
+    expect(f.effects.reviewAlignment).toHaveBeenCalledOnce();
+  });
+
+  it("does not review a pose outage that started before alignment", () => {
+    const f = fixture();
+    f.setLocalized(false);
+    f.controller.start(f.session as unknown as XRSession);
+    f.setViewer(null);
+    f.controller.sample(0, f.frame);
+    f.setLocalized(true);
+    f.controller.sample(6000, f.frame);
+    f.setViewer({ emulatedPosition: false } as XRViewerPose);
+    f.controller.sample(6010, f.frame);
+    expect(f.effects.reviewAlignment).not.toHaveBeenCalled();
   });
 });
 

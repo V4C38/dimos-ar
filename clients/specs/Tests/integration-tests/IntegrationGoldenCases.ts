@@ -1,7 +1,6 @@
 import { integrationTestsEnabled } from "../Scripts/Integration Test Harness";
 // Hardware inputs are deterministic fixtures. Production state owners, SIK/SUK controls and renderers run unchanged.
 import { availableCapabilityLabels } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/ControlPanelPresentation";
-import { FLOOR_MARKER_STYLE } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/WorldPresentation";
 import { RUNTIME_LAYOUTS,RUNTIME_PANEL_SCALE,SETUP_LAYOUTS } from "../Scripts/DimOSSpecsClient/presentation/SpecsPanelPresentation";
 import { getFrameComponent } from "../Scripts/DimOSSpecsClient/presentation/UIKit";
 import { WristMenuController } from "../Scripts/DimOSSpecsClient/presentation/WristMenuController";
@@ -21,7 +20,7 @@ export function runGoldenCase(scenario: ReviewScenario, id: string): void {
       root.session.stop();
       const yes = { available: true, reason: null }, no = { available: false, reason: "Stationary arm" };
       scenario.caps = { ...scenario.caps, manipulation: yes, agent: no, lidar: no,
-        navigation: { ...no, nav_goal: { ...no, preview: false }, nav_joystick: no, nav_map: { available: false, reason: "Map unavailable" } } };
+        navigation: { ...no, nav_goal: { ...no }, nav_joystick: no, nav_map: { available: false, reason: "Map unavailable" } } };
       scenario.ready(scenario.caps); scenario.runtime(); scenario.worldOnly();
       scenario.worldCamera = false; // Arm framing is owned by the golden helper until completion.
       scenario.armGolden = new IntegrationArmGolden(root, scenario.peer, scenario.input!,
@@ -32,11 +31,14 @@ export function runGoldenCase(scenario: ReviewScenario, id: string): void {
     return;
   }
   switch (id) {
-    case "map_open":
+    case "map_open": {
       scenario.showMenu();
       scenario.setWorldCamera(true);
-      scenario.later(1, () => !!scenario.mapRequest && !!root.session.view().navigationMap && ui.navigationMapView?.root.enabled);
+      const hidden = !ui.navMapEnabled && !scenario.mapRequest;
+      scenario.after(.2, () => scenario.press(scenario.button("Navigation map")));
+      scenario.later(1.3, () => hidden && !!scenario.mapRequest && !!root.session.view().navigationMap && ui.navigationMapView?.root.enabled);
       break;
+    }
     case "map_pan_zoom": {
       const view = ui.navigationMapView, input = ui.navigationMapInput;
       const target = input.targets[0].object.getComponent(Interactable.getTypeName()) as Interactable;
@@ -133,11 +135,11 @@ export function runGoldenCase(scenario: ReviewScenario, id: string): void {
       const hand = { isTracked: () => true, getPalmPitchAngle: () => facing ? 45 : -80,
         isFacingCamera: () => facing, wrist: { position: wrist } };
       let initialized = false;
-      menu.applySpectaclesFrameMotion();
+      menu.applySpecsFrameMotion();
       scenario.wristFixture = new WristMenuController({ panel: ui.mainUIFrame, anchorRoot: ui.mainUIFrame,
         cameraObject: viewer, hands: { left: hand, right: { ...hand, isTracked: () => false } } as any,
         centerOffsetCm: () => (76 - frame.totalSize.y) * RUNTIME_PANEL_SCALE / 2,
-        onBeforeShow: () => menu.applySpectaclesFrameMotion(),
+        onBeforeShow: () => menu.applySpecsFrameMotion(),
         onMenuShow: () => { menu.placed(); ui.setUIState(1, { immediate: true }); },
         onMenuHide: () => { if (initialized) { closed = true; ui.setUIState(0, { immediate: true }); } },
         onPin: () => menu.setFrameFollowEnabled(false),
@@ -216,41 +218,34 @@ export function runGoldenCase(scenario: ReviewScenario, id: string): void {
         root.clientTrackingOriginStore.T_map_tracking.position[1] === scenario.origin[1]);
       break;
     }
-    case "navigation_preview": {
-      const before = scenario.count("interaction_request", row => row.action === "confirm");
+    case "navigation_marker": {
+      const firstCommand = scenario.sent.length;
       scenario.aim();
-      scenario.after(0.2, () => scenario.input!.start(null));
-      scenario.later(0.8, () => root.navigationController.isAiming() && root.navigationController.previewPath()?.length >= 2 &&
-        scenario.count("interaction_request", row => row.action === "confirm") === before &&
-        Math.abs(root.navigationController.draftCircleBounds().radius - FLOOR_MARKER_STYLE.radiusM * 100 * 1.15) < .01 &&
-        Math.abs(scenario.measuredCircleRadius(root.navigationController.draftMarker.worldVisuals) - FLOOR_MARKER_STYLE.radiusM * 100 * 1.15) < .02 &&
-        root.navigationController.draftMarker.worldVisuals.draftCircle.object.enabled &&
-        root.navigationController.draftMarker.worldVisuals.arrow.object.enabled &&
-        !root.navigationController.draftMarker.worldVisuals.circle.object.enabled);
-      break;
-    }
-    case "navigation_drag": {
-      const before = scenario.count("interaction_request", row => row.action === "confirm");
-      const start = [...scenario.goal];
-      scenario.aim(start);
-      scenario.move = t => { scenario.goal = [start[0] + Math.min(0.3, t * 0.5), start[1], start[2]]; scenario.aim(); };
-      scenario.after(2.4, () => {
-        scenario.input!.end();
-        scenario.check(id, root.navigationController.ownsDraft(String(scenario.input!.actor.inputType)) &&
-          Math.abs(root.navigationController.interaction.snapshot().draft.position[0] - (start[0] - scenario.origin[0])) > 0.05 &&
-          scenario.count("interaction_request", row => row.action === "confirm") === before, id);
-      });
+      scenario.input!.start(null);
+      scenario.after(0.25, () => scenario.input!.end());
+      scenario.later(0.8, () => root.selection.isSelected() &&
+        root.navigationController.isMarkerAttachedToRobot() &&
+        root.navigationController.marker.worldVisuals.circle.object.enabled &&
+        !scenario.sent.slice(firstCommand).some(row =>
+          row.type === "nav_goal_request" || row.type === "interaction_request"));
       break;
     }
     case "navigation_route": {
-      const before = scenario.count("interaction_request", row => row.action === "confirm");
-      scenario.input!.end();
-      scenario.after(.25, () => scenario.input!.start(root.robotPresenter.worldVisuals.interactable));
-      scenario.after(0.55, () => scenario.input!.end());
-      scenario.after(1, () => {
-        scenario.input!.active = false;
-        scenario.check(id, scenario.count("interaction_request", row => row.action === "confirm") === before + 1 &&
-          root.selection.isSelected() && root.navigationController.activePath()?.length >= 2 && root.activeRouteRenderer.ribbon.object.enabled, id);
+      const firstCommand = scenario.sent.length;
+      let dragged = false;
+      scenario.aimMarker();
+      scenario.after(0.2, () => scenario.input!.start());
+      // Leave visible route geometry between the two clipped marker rings.
+      scenario.after(0.55, () => scenario.aimMarker(-65));
+      scenario.after(1.05, () => {
+        dragged = root.navigationController.interaction.snapshot().dragging;
+        scenario.input!.end();
+      });
+      scenario.later(1.5, () => {
+        const commands = scenario.sent.slice(firstCommand);
+        return dragged && commands.some(row => row.type === "nav_goal_request") &&
+          commands.filter(row => row.type === "interaction_request" && row.action === "release" && row.position).length === 1 &&
+          root.navigationController.activePath()?.length >= 2 && root.activeRouteRenderer.ribbon.object.enabled;
       });
       break;
     }
@@ -273,44 +268,55 @@ export function runGoldenCase(scenario: ReviewScenario, id: string): void {
         scenario.press(root.navigationController.marker.cancelButton);
         scenario.later(0.1, () => scenario.count("interaction_request", row => row.action === "cancel_navigation") === before + 1 &&
           scenario.count("estop_request") === stops && root.navigationController.flash() === "cancelled" &&
-          root.session.collaboration.navigation().active_goal === null && root.session.view().state?.safety?.stopped !== true, id);
+          root.session.collaboration.navigationGoal() === null && root.session.view().state?.safety?.stopped !== true, id);
         scenario.input!.active = false;
       });
       break;
     }
-    case "agent_recording": {
+    case "agent_response": {
       scenario.input!.active = false;
       scenario.showMenu();
-      const before = scenario.count("user_message_request");
+      const firstCommand = scenario.sent.length;
+      const prompts = () => scenario.sent.slice(firstCommand)
+        .filter(row => row.type === "user_message_request").map(row => row.text);
+      const replyVisible = () => root.speechController.snapshot().response === CATALOG.fixtures.response &&
+        menu.reply.text.text === CATALOG.fixtures.response;
+      const handsFree = "Tell me where the robot is.";
+      let manualDraft = false, manualReply = false, listening = false, speechAt = Infinity, manualRevision = 0;
+      if (root.selection.isSelected()) scenario.press(menu.robot.button);
       scenario.after(0.2, () => scenario.press(menu.modeButtons[1]));
       scenario.after(0.9, () => {
         scenario.input!.active = true;
-        scenario.input!.target = menu.draft.window.interactable;
-        scenario.input!.hover(scenario.input!.target!);
+        scenario.input!.hover(menu.draft.window.interactable);
         scenario.input!.start();
-        scenario.recognitionText?.(CATALOG.fixtures.transcript, false);
+        scenario.recognitionText?.(CATALOG.fixtures.transcript, true);
       });
-      scenario.later(1.3, () => root.speechController.asrRunning && scenario.count("user_message_request") === before);
-      break;
-    }
-    case "agent_draft": {
-      const before = scenario.count("user_message_request");
-      scenario.input!.end();
-      scenario.input!.unhover();
-      scenario.later(0.4, () => !root.speechController.asrRunning && root.speechController.snapshot().prompt === CATALOG.fixtures.transcript &&
-        scenario.count("user_message_request") === before);
-      break;
-    }
-    case "agent_response": {
-      const before = scenario.count("user_message_request");
-      runGoldenCase(scenario, "agent_recording");
-      scenario.after(1.5, () => { scenario.input!.end(); scenario.input!.unhover(); });
-      scenario.after(1.9, () => scenario.press(menu.send));
-      scenario.after(2.1, () => scenario.wire({ type: "agent_message", text: CATALOG.fixtures.response }));
-      scenario.later(2.6, () => scenario.count("user_message_request") === before + 1 && root.speechController.snapshot().response === CATALOG.fixtures.response && menu.reply.text.text === CATALOG.fixtures.response);
+      scenario.after(1.4, () => { scenario.input!.end(); scenario.input!.unhover(); });
+      scenario.after(1.75, () => {
+        manualDraft = !root.selection.isSelected() && !root.speechController.asrRunning &&
+          root.speechController.snapshot().prompt === CATALOG.fixtures.transcript && prompts().length === 0;
+        scenario.press(menu.send);
+      });
+      scenario.after(2.2, () => {
+        manualReply = replyVisible() && prompts().length === 1 && prompts()[0] === CATALOG.fixtures.transcript;
+        manualRevision = root.session.view().agentMessageRevision;
+        scenario.press(menu.robot.button);
+      });
+      scenario.after(2.85, () => {
+        listening = root.selection.isSelected() && root.speechController.asrRunning;
+        // The scenario clock caps frame deltas. Use the same clock as the speech session.
+        root.speechController.syncEnabled();
+        speechAt = getTime();
+        scenario.recognitionText?.(handsFree, true);
+      });
+      scenario.later(4.5, () => manualDraft && manualReply && listening && root.speechController.asrRunning &&
+        scenario.lastPromptAt - speechAt >= 1 && replyVisible() &&
+        prompts().length === 2 && prompts()[1] === handsFree &&
+        root.session.view().agentMessageRevision > manualRevision);
       break;
     }
     case "sensors_full":
+      scenario.press(menu.modeButtons[0]);
       scenario.press(scenario.button("Capabilities button"));
       scenario.after(0.2, () => scenario.press(menu.lidarButtons[2]));
       scenario.lidar();
@@ -354,14 +360,21 @@ export function runGoldenCase(scenario: ReviewScenario, id: string): void {
         rendered() === original && rendered()?.text === "Doorway");
       break;
     }
-    case "relocalize":
+    case "relocalize": {
+      const requestsBefore = scenario.count("localization_start_request");
       scenario.showMenu();
       scenario.autoLocalize = true;
       scenario.after(0.2, () => scenario.press(scenario.button("Capabilities button")));
       scenario.after(0.4, () => scenario.press(menu.realign.button));
-      scenario.later(0.7, () => ui.isSetupCompleted() && root.clientTrackingOriginStore.hasTrackingOrigin &&
-        scenario.count("localization_start_request") > 0);
+      let wizardOpened = false;
+      scenario.after(0.7, () => {
+        wizardOpened = controller.isVisible() && controller.flow.step === "localization" &&
+          controller.view.previewRoot.enabled && !ui.isSetupCompleted();
+      });
+      scenario.later(3.6, () => wizardOpened && ui.isSetupCompleted() && root.clientTrackingOriginStore.hasTrackingOrigin &&
+        scenario.count("localization_start_request") > requestsBefore);
       break;
+    }
     case "setup_restart": {
       const baseline = root.clientTrackingOriginStore.T_map_tracking;
       scenario.showMenu();

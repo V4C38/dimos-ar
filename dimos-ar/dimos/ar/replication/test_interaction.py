@@ -58,21 +58,14 @@ def test_first_acquisition_is_robot_wide(fixture, first, second):
     assert not owner.authorized(second, owner.epoch, owner.authority.lease_id)
 
 
-def test_selected_planning_retains_authority_between_gestures(fixture):
-    owner, now = fixture
-    acquire(owner, kind="navigation_planning")
-    request(owner, "update")
-    request(owner, "release", sequence=1)
-    assert owner.authority is not None and not owner.authority.held
-    assert owner.target.phase == "draft"
-    assert acquire(owner, "b").status == "busy"
-    now[0] += 0.4
-    request(owner, "renew", identity="renew")
-    now[0] += 0.4
-    assert not owner.poll()
-    request(owner, "confirm", sequence=2)
-    assert owner.authority is None and owner.target.phase == "committed"
-    assert acquire(owner, "b", identity="second-grab").status == "accepted"
+def test_floor_draft_cannot_acquire_authority_or_confirm_a_live_goal(fixture):
+    owner, _ = fixture
+    result = acquire(owner, kind="navigation_planning", identity="retired-floor-draft")
+    assert result.status == "rejected"
+    assert owner.authority is None and owner.target is None
+    assert acquire(owner).status == "accepted"
+    assert request(owner, "confirm").status == "rejected"
+    assert owner.authority is not None and owner.target is None
 
 
 def test_atomic_final_pose_and_duplicate_release(fixture):
@@ -164,25 +157,19 @@ def test_stale_sequence_and_epoch_preserve_state(fixture):
     assert owner.snapshot() == before
 
 
-def test_equal_samples_preserve_preview_and_late_preview_is_rejected(fixture):
+def test_equal_samples_preserve_target_revision(fixture):
     owner, _ = fixture
-    acquire(owner, kind="navigation_planning")
+    acquire(owner)
     request(owner, "update")
-    lease, revision = owner.authority.lease_id, owner.target.revision
+    revision = owner.target.revision
     request(owner, "update", sequence=1)
     assert owner.target.revision == revision
-    assert owner.set_preview(
-        {"path_poses": [[1, 2, 0, 0]]}, epoch=owner.epoch, lease_id=lease, target_revision=revision
-    )
-    request(owner, "cancel", sequence=2)
-    acquire(owner, "b", kind="navigation_planning")
-    assert not owner.set_preview({}, epoch=owner.epoch, lease_id=lease, target_revision=revision)
 
 
 def test_draft_does_not_replace_execution_and_snapshots_are_detached(fixture):
     owner, _ = fixture
     owner.set_active_goal({"pose": [5, 5, 0, 0]})
-    acquire(owner, kind="navigation_planning")
+    acquire(owner, kind="manipulation_planning", group_id="arm")
     request(owner, "update")
     request(owner, "release", sequence=1)
     snapshot = owner.snapshot()
@@ -258,120 +245,6 @@ def test_arm_and_navigation_targets_are_distinct(fixture):
         "manipulation",
     }
     assert owner.target.group_id == "left" and owner.target.phase == "draft"
-
-
-def test_submillimetre_jitter_retains_preview_and_accepts_inflight_result(fixture):
-    owner, _ = fixture
-    acquire(owner, kind="navigation_planning")
-    request(owner, "update")
-    lease, revision = owner.authority.lease_id, owner.target.revision
-    frame = {"pose": [1, 2, 0, 0], "path_poses": [[1, 2, 0, 0]]}
-    assert owner.set_preview(frame, epoch=owner.epoch, lease_id=lease, target_revision=revision)
-    for sequence in range(1, 20):
-        owner.handle(
-            "a",
-            InteractionRequest(
-                f"jitter-{sequence}",
-                "update",
-                owner.epoch,
-                lease_id=lease,
-                sequence=sequence,
-                position=(1 + sequence * 0.00001, 2, 0),
-                orientation=(0, 0, 0, 1),
-            ),
-        )
-        assert owner.preview == frame
-    assert owner.target.revision > revision
-    assert owner.set_preview(frame, epoch=owner.epoch, lease_id=lease, target_revision=revision)
-
-
-def test_accumulated_aim_change_invalidates_route_and_rejects_old_result(fixture):
-    owner, _ = fixture
-    acquire(owner, kind="navigation_planning")
-    request(owner, "update")
-    lease, revision = owner.authority.lease_id, owner.target.revision
-    frame = {"pose": [1, 2, 0, 0], "path_poses": [[1, 2, 0, 0]]}
-    assert owner.set_preview(frame, epoch=owner.epoch, lease_id=lease, target_revision=revision)
-    for sequence in range(1, 5):
-        owner.handle(
-            "a",
-            InteractionRequest(
-                f"drift-{sequence}",
-                "update",
-                owner.epoch,
-                lease_id=lease,
-                sequence=sequence,
-                position=(1 + sequence * 0.051, 2, 0),
-                orientation=(0, 0, 0, 1),
-            ),
-        )
-    assert owner.preview is None
-    assert not owner.set_preview(frame, epoch=owner.epoch, lease_id=lease, target_revision=revision)
-
-
-def test_advisory_yaw_tolerance_is_bounded_and_wraps(fixture):
-    import math
-
-    owner, _ = fixture
-    acquire(owner, kind="navigation_planning")
-    request(owner, "update")
-    lease, revision = owner.authority.lease_id, owner.target.revision
-    frame = {"pose": [1, 2, 0, math.radians(179)], "path_poses": []}
-    owner.handle(
-        "a",
-        InteractionRequest(
-            "wrap",
-            "update",
-            owner.epoch,
-            lease_id=lease,
-            sequence=1,
-            position=(1, 2, 0),
-            orientation=(0, 0, math.sin(math.radians(-179) / 2), math.cos(math.radians(-179) / 2)),
-        ),
-    )
-    assert owner.set_preview(frame, epoch=owner.epoch, lease_id=lease, target_revision=revision)
-    owner.handle(
-        "a",
-        InteractionRequest(
-            "turn",
-            "update",
-            owner.epoch,
-            lease_id=lease,
-            sequence=2,
-            position=(1, 2, 0),
-            orientation=(0, 0, math.sin(math.radians(160) / 2), math.cos(math.radians(160) / 2)),
-        ),
-    )
-    assert owner.preview is None
-    assert not owner.set_preview(frame, epoch=owner.epoch, lease_id=lease, target_revision=revision)
-
-
-def test_preview_tolerance_uses_requested_aim_not_adjusted_safe_endpoint(fixture):
-    owner, _ = fixture
-    acquire(owner, kind="navigation_planning")
-    request(owner, "update")
-    lease, revision = owner.authority.lease_id, owner.target.revision
-    frame = {"pose": [3, 2, 0, 0], "path_poses": [[3, 2, 0, 0]]}
-    source = {"source_position": (1, 2, 0), "source_orientation": (0, 0, 0, 1)}
-    assert owner.set_preview(
-        frame, epoch=owner.epoch, lease_id=lease, target_revision=revision, **source
-    )
-    owner.handle(
-        "a",
-        InteractionRequest(
-            "jitter-safe-endpoint",
-            "update",
-            owner.epoch,
-            lease_id=lease,
-            sequence=1,
-            position=(1.0001, 2, 0),
-            orientation=(0, 0, 0, 1),
-        ),
-    )
-    assert owner.preview == frame
-    assert owner.set_preview(
-        frame, epoch=owner.epoch, lease_id=lease, target_revision=revision, **source
-    )
 
 
 def test_finishing_tail_parks_validated_endpoint_without_reverting_after_completion(fixture):
@@ -502,7 +375,7 @@ def test_accepted_execution_stays_busy_across_another_result_until_native_termin
 
 def test_navigation_cancellation_is_goal_fenced_and_does_not_require_ownership(fixture):
     owner, _ = fixture
-    acquire(owner, "a", kind="navigation_planning")
+    acquire(owner, "a")
     owner.set_active_goal({"ts": 42.0, "pose": [1, 2, 0, 0]})
     stale = InteractionRequest("old-goal", "cancel_navigation", owner.epoch, goal_ts=41)
     assert owner.handle("b", stale).code == "goal_changed"
@@ -540,11 +413,10 @@ def test_shared_frame_rebase_preserves_lease_and_native_goal_identity(fixture):
     import numpy as np
 
     owner, _ = fixture
-    acquire(owner, kind="navigation_planning")
+    acquire(owner)
     request(owner, "update")
     authority, epoch, target_revision = owner.authority, owner.epoch, owner.target.revision
     owner.set_active_goal({"pose": [1, 0, 0, 0], "path_poses": [[1, 0, 0, 0]], "ts": 42})
-    owner.preview = {"pose": [1, 2, 0, 0]}
     matrix = np.array([[0., -1., 0., 10.], [1., 0., 0., 20.],
                        [0., 0., 1., 0.], [0., 0., 0., 1.]])
     owner.rebase_shared_frame(matrix, shared_frame_id="vps:office")
@@ -552,6 +424,5 @@ def test_shared_frame_rebase_preserves_lease_and_native_goal_identity(fixture):
     assert owner.target.revision == target_revision
     assert owner.target.position == pytest.approx((8, 21, 0))
     assert owner.target.orientation == pytest.approx((0, 0, 2 ** -0.5, 2 ** -0.5))
-    assert owner.preview is None
     assert owner.active_goal["ts"] == 42
     assert owner.active_goal["pose"][:3] == pytest.approx([10, 21, 0])

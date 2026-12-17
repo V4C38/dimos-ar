@@ -1,8 +1,8 @@
 # Native Specs integration tests
 
 The runner uses the shared [integration catalog](../../../tools/integration-tests/README.md)
-and runs the Lens in Lens Studio 5.15. Prefer the already-open production project with
-`--production-project`; the runner removes its temporary test fixtures afterward. Native
+and runs the Lens in Lens Studio 5.15. All suites and probes use the production
+`clients/specs/specs-dimos-ar.esproj` project. The runner removes its temporary fixtures afterward. Native
 SIK/SUK controls, ClientCore state and production renderers remain active;
 transport, camera capture, recognition and tracked input poses are deterministic
 fixtures. These suites verify editor behavior; physical tracking, recognition,
@@ -11,7 +11,7 @@ audio playback and device performance belong to hardware validation.
 Install the official Python MCP SDK into your chosen tools environment and activate it. Set `DIMOS_CLAD_ROOT` to your CLAD installation root (default `~/.local/share/ls515-clad`), containing the app and `ls515-clad/state/mcp.json`, or pass `--app` and `--mcp-config` explicitly. Start the 5.15 CLAD app and its MCP server, then reserve the MCP session:
 
 ```sh
-python3 clients/specs/tools/review.py --production-project
+python3 clients/specs/tools/review.py
 ```
 
 Close heavy dimOS/viewer workloads before cold Lens imports on memory-constrained hosts. The editor launcher applies the verified Rosetta AOT bypass on each launch.
@@ -39,7 +39,7 @@ Results default to `Review Data/specs/<runId>/`:
 
 After a complete successful `all` or `golden` run and the production source handoff
 audit, the latest video is atomically published as **`Review Data/specs_golden-path.mp4`**.
-Failed, incomplete, focused-probe and `--keep-open` runs preserve the prior video.
+Failed, incomplete and focused-probe runs preserve the prior video.
 This stable publication path also applies when `--output-root` changes run storage.
 
 Publication requires matching production and tested-workspace input manifests,
@@ -72,12 +72,8 @@ inspection of checkpoint frames remains necessary. No slideshow is substituted.
 
 The runner dismisses blocking Home/Welcome windows, attaches the harness with the
 editor API, waits for native compilation, and restores the production project after
-success or failure. It never
-hand edits scene files. `--keep-open` is an explicit diagnostic opt-out: that
-project contains fake hardware ports and scripted UI transitions.
-
-Disposable projects default to `Review Data/specs-work/<runId>/`.
-Use `--app`, `--mcp-config`, `--work-root` and `--output-root` to override defaults.
+success or failure. Scene changes go through MCP. Use `--app`, `--mcp-config` and
+`--output-root` to override the editor, connection and evidence directory.
 Quote paths containing spaces, for example `--output-root "/path/to/review evidence"`.
 The private MCP JSON contains `url` and `token`; credentials are never copied to
 projects or results. Requirements are the official Python `mcp` package, Node.js,
@@ -94,10 +90,6 @@ runtime PreviewInteract bridge: the fixture drives public Interactable events
 with the real registered editor interactor. Native Frame manipulation and
 following use injected pose ports; callbacks are not replaced with fake motion.
 
-`--prepare-only` makes a copy without connecting. `--prepared-project` retries a
-runner-created disposable project and refreshes the test harness; it does not
-refresh production scripts, assets or packages. This diagnostic reuse preserves
-the original tested-input identity. Use a fresh default run to validate changed source.
 Do not hot reload during recording; duplicate chapter names fail the run.
 When retrying after an ordinary test failure, pass `--focus-budget` with the prior
 run's `focus-budget` path so restoration attempts remain cumulative. An aborted
@@ -106,7 +98,7 @@ budget after a focus-limit abort.
 
 Canonical full golden video and all functional/failure evidence remain enabled by
 default. Pass `--extra-media` for edited probe and supplemental review clips. A
-focused probe without `--keep-open` must also pass the restored-source audit.
+focused probe must also pass the restored-source audit.
 
 Run tooling checks without Lens Studio:
 
@@ -208,7 +200,7 @@ budget tests cannot establish headset thermal, memory or stereo behavior.
 
 ## Native execution policy
 
-[AGENTS.md](../../../clients/specs/AGENTS.md#lens-studio-integration-test-focus-limit) owns the focus-restoration budget, abort/resume rules, editor-only harness requirements and production handoff checks. Follow that policy for every run. The runner persists one focus budget across recorder processes and suites through `FocusPolicy.swift`. It disables the harness on exit and gates success on restored production source with Auto Run false, matching compiler bytes and matching source/workspace manifests. Never deploy a disposable test copy.
+[AGENTS.md](../../../clients/specs/AGENTS.md#lens-studio-integration-test-focus-limit) owns the focus-restoration budget, abort/resume rules, editor-only harness requirements and production handoff checks. Follow that policy for every run. The runner persists one focus budget across recorder processes and suites through `FocusPolicy.swift`. It disables the harness on exit and gates success on restored production source with Auto Run false, matching compiler bytes and matching source/workspace manifests.
 
 ## Specs arm rendering
 
@@ -238,12 +230,11 @@ media is requested. Golden footage, screenshots, logs and failure recordings rem
 
 ### Production-project review
 
-Use `review.py --production-project --suite all` for routine native review in the
+Use `review.py --suite all` for routine native review in the
 existing production project. The runner preserves the authored harness gate,
 attaches temporary scenarios through MCP, and disables/removes those scenarios on
 exit. It removes `Assets/Review` fixtures and audits the production compiler cache
-before accepting the result. The runner's bare command still selects a disposable project;
-pass `--production-project` explicitly to avoid the extra import.
+before accepting the result.
 The same focus budget applies across all suites and retries. Never deploy while a
 production-project review is running.
 
@@ -273,8 +264,18 @@ if metadata.is_file():
 PY
 ```
 
-Reopen `clients/specs/spectacles-dimensional-os.esproj` in Lens Studio 5.15.4 and
+Reopen `clients/specs/specs-dimos-ar.esproj` in Lens Studio 5.15.4 and
 wait for successful compilation. Avoid browsing the generated TypeScript folder
 in Finder while it rebuilds. Preserve the native logs if the error persists;
 these steps address the `.DS_Store` signature, not every possible filesystem error.
 Do not commit generated caches or rebuild the Core archive to recover this error.
+
+## Update Core in the open project
+
+For changes to existing TypeScript files, keep the production project open and run
+`python3 clients/specs/tools/core_package.py sync` from the
+repository root. This builds a candidate from Core source with the existing native
+descriptor and asset metadata, using the release version from Core. It checks archive parity, waits for Lens Studio to
+compile the new sources, audits production and restores the previous archive if
+verification fails. Changes to package membership or asset IDs require
+the native authoring workflow described in [Specs instructions](../AGENTS.md).

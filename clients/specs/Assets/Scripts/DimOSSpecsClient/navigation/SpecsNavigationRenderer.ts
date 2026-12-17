@@ -1,7 +1,7 @@
 import type { ReadonlyFacts } from "DimOSARClient.lspkg/Scripts/DimOSARClient/ClientContracts";
 import { ARM_VISUAL_STYLE } from "DimOSARClient.lspkg/Scripts/DimOSARClient/manipulation/ManipulationPresentation";
 import { NAV_FEEDBACK_ANIMATION_S, NAV_FEEDBACK_TIMING, type NavFlash } from "DimOSARClient.lspkg/Scripts/DimOSARClient/navigation/NavigationInteraction";
-import { FLOOR_MARKER_STYLE, NAVIGATION_COLORS, NAVIGATION_OUTCOME_STYLE, NAVIGATION_PREVIEW_ARROW_STYLE, WORLD_DASH_STYLE, circleStrokeSegments, navigationCancelReveal, ROUTE_STYLE } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/WorldPresentation";
+import { FLOOR_MARKER_STYLE, NAVIGATION_CANCEL_STYLE, NAVIGATION_COLORS, NAVIGATION_OUTCOME_STYLE, navigationCancelReveal, ROUTE_STYLE } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/WorldPresentation";
 import { AdaptiveStrokeRenderer, WorldMeshRenderer, circleMesh, strokeMesh2D, type WorldColor } from "../presentation/WorldMeshRenderer";
 import { type ClientTrackingOrigin as MutableClientTrackingOrigin, mapToClientTrackingYawPose } from "DimOSARClient.lspkg/Scripts/DimOSARClient/localization/ClientTracking";
 
@@ -13,15 +13,14 @@ import { clientTrackingToSpecsYawPose } from "../utilities/SpecsCoordinates";
 type ClientTrackingOrigin = ReadonlyFacts<MutableClientTrackingOrigin>;
 
 export interface NavigationMarkerStyle {
-  selected: boolean; blocked?: boolean; hovered?: boolean; dragging: boolean; following: boolean;
-  aiming: boolean; cancelVisible?: boolean; cancelProgress?: number; flash: NavFlash | null; feedbackProgress: number; opacity?: number;
+  blocked?: boolean; hovered?: boolean; dragging: boolean; following: boolean;
+  cancelVisible?: boolean; cancelProgress?: number; flash: NavFlash | null; feedbackProgress: number;
 }
 
 /** Native world geometry driven entirely by shared navigation facts. */
 export class NavigationMarkerRenderer {
   readonly root: SceneObject;
   private readonly circle: WorldMeshRenderer;
-  private readonly draftCircle: AdaptiveStrokeRenderer;
   private readonly arrow: WorldMeshRenderer;
   private readonly outcomeRing: WorldMeshRenderer;
   private readonly glyph: WorldMeshRenderer;
@@ -33,18 +32,15 @@ export class NavigationMarkerRenderer {
   private radiusCm: number;
   private renderedRadius = 0;
 
-  constructor(parent: SceneObject, radiusCm = FLOOR_MARKER_STYLE.radiusM * 100,
-    private readonly probe = false) {
+  constructor(parent: SceneObject, radiusCm = FLOOR_MARKER_STYLE.radiusM * 100) {
     this.radiusCm = radiusCm;
     this.root = global.scene.createSceneObject("NavigationWorldVisuals"); this.root.setParent(parent);
     this.circle = new WorldMeshRenderer(this.root, "NavigationCircle");
-    this.draftCircle = new AdaptiveStrokeRenderer(this.root, "NavigationDraftCircle");
     this.arrow = new WorldMeshRenderer(this.root, "NavigationHeading");
     this.outcomeRing = new WorldMeshRenderer(this.root, "NavigationOutcomeRing");
     this.glyph = new WorldMeshRenderer(this.root, "NavigationOutcomeGlyph");
     this.stem = new AdaptiveStrokeRenderer(this.root, "NavigationStem");
     this.circle.object.getTransform().setLocalPosition(new vec3(0, 1.5, 0));
-    this.draftCircle.object.getTransform().setLocalPosition(new vec3(0, 1.5, 0));
     this.arrow.object.getTransform().setLocalPosition(new vec3(0, 2.3, 0));
     this.glyph.object.getTransform().setLocalPosition(new vec3(0, 2.4, 0));
   }
@@ -66,33 +62,23 @@ export class NavigationMarkerRenderer {
   apply(style: NavigationMarkerStyle, dt: number, viewportHeight: number): void {
     const alpha = 1 - Math.exp(-32 * Math.max(0, dt));
     this.time = (this.time + Math.max(0, dt)) % 1.2;
-    this.motion += ((style.following && !style.dragging && !style.aiming && !style.flash ? 1 : 0) - this.motion) * alpha;
+    this.motion += ((style.following && !style.dragging && !style.flash ? 1 : 0) - this.motion) * alpha;
     const pulse = (1 - Math.cos(this.time / 1.2 * Math.PI * 2)) / 2;
     const targetOpacity = style.flash ? 1 : style.dragging ? FLOOR_MARKER_STYLE.dragOpacity :
-      style.following ? 1 : style.selected || style.hovered ? FLOOR_MARKER_STYLE.selectedOpacity : FLOOR_MARKER_STYLE.idleOpacity;
-    this.opacity = style.opacity ?? this.opacity + (targetOpacity - this.opacity) * alpha;
-    const targetScale = this.radiusCm < 20 ? 1 : (style.selected ? 1.15 : 1) * (style.hovered ? 1.04 : 1);
+      style.following ? 1 : style.hovered ? FLOOR_MARKER_STYLE.selectedOpacity : FLOOR_MARKER_STYLE.idleOpacity;
+    this.opacity += (targetOpacity - this.opacity) * alpha;
+    const targetScale = this.radiusCm >= 20 && style.hovered ? 1.04 : 1;
     this.scale += (targetScale - this.scale) * alpha;
     const radius = this.radiusCm * this.scale * (1 + 0.04 * pulse * this.motion);
     this.renderedRadius = radius;
     const color: WorldColor = style.flash ? [...NAVIGATION_COLORS[style.flash], 1] : style.blocked ? ownershipColor(this.opacity) : [1, 1, 1, this.opacity];
     this.circle.object.getTransform().setLocalPosition(new vec3(0, this.circleHeightCm(), 0));
-    this.draftCircle.object.getTransform().setLocalPosition(new vec3(0, this.circleHeightCm(), 0));
     this.arrow.object.getTransform().setLocalPosition(new vec3(0, 2.3 * this.scale, 0));
     this.glyph.object.getTransform().setLocalPosition(new vec3(0, 2.4 * this.scale, 0));
     const elapsed = style.feedbackProgress * NAV_FEEDBACK_ANIMATION_S;
-    if (style.aiming && !style.flash) {
-      this.circle.hide();
-      this.draftCircle.setViewportHeight(viewportHeight);
-      this.draftCircle.segments(circleStrokeSegments(radius - WORLD_DASH_STYLE.widthM * 50),
-        WORLD_DASH_STYLE.widthM * 100, this.opacity, WORLD_DASH_STYLE.dashM * 100,
-        WORLD_DASH_STYLE.gapM * 100, true, [color[0], color[1], color[2]]);
-    } else {
-      this.draftCircle.hide();
-      const ring = circleMesh(radius, FLOOR_MARKER_STYLE.strokeM * 100);
-      // Retain the full white floor circle beneath the colored tracing ring.
-      this.circle.triangles(ring.positions, ring.indices, style.blocked ? color : [1, 1, 1, this.opacity]);
-    }
+    const ring = circleMesh(radius, FLOOR_MARKER_STYLE.strokeM * 100);
+    // Retain the full white floor circle beneath the colored tracing ring.
+    this.circle.triangles(ring.positions, ring.indices, style.blocked ? color : [1, 1, 1, this.opacity]);
     if (style.flash) {
       this.arrow.hide(); this.stem.hide();
       this.outcomeRing.object.getTransform().setLocalPosition(new vec3(0, 1.6 * this.scale, 0));
@@ -109,21 +95,16 @@ export class NavigationMarkerRenderer {
     }
     this.outcomeRing.hide();
     this.glyph.hide();
-    if (this.probe) this.arrow.hide();
-    else {
-      const points = [[0, 10], [-5, 2], [-1.4, 2], [-1.4, -8.5], [1.4, -8.5], [1.4, 2], [5, 2]];
-      const factor = 1.3 * this.radiusCm / (FLOOR_MARKER_STYLE.radiusM * 100) * this.scale;
-      // The authored Specs marker's heading is local +X.
-      const width = style.aiming ? NAVIGATION_PREVIEW_ARROW_STYLE.widthScale : 1;
-      const opacity = color[3] * (style.aiming ? NAVIGATION_PREVIEW_ARROW_STYLE.opacityScale : 1);
-      this.arrow.triangles(points.flatMap(([x, y]) => [y * factor + 1.2 * pulse * this.motion * this.scale, 0, x * factor * width]),
-        [0, 1, 2, 0, 2, 5, 0, 5, 6, 2, 3, 4, 2, 4, 5], [color[0], color[1], color[2], opacity]);
-    }
+    const points = [[0, 10], [-5, 2], [-1.4, 2], [-1.4, -8.5], [1.4, -8.5], [1.4, 2], [5, 2]];
+    const factor = 1.3 * this.radiusCm / (FLOOR_MARKER_STYLE.radiusM * 100) * this.scale;
+    // The authored Specs marker heading is local +X.
+    this.arrow.triangles(points.flatMap(([x, y]) => [y * factor + 1.2 * pulse * this.motion * this.scale, 0, x * factor]),
+      [0, 1, 2, 0, 2, 5, 0, 5, 6, 2, 3, 4, 2, 4, 5], color);
     this.stem.setViewportHeight(viewportHeight);
-    if (this.probe) this.stem.segments([[0, 0, 0], [0, 16.5, 0]], 0.275, this.opacity);
-    else if (style.cancelVisible && (style.cancelProgress ?? 1) > 0) {
+    if (style.cancelVisible && (style.cancelProgress ?? 1) > 0) {
       const reveal = navigationCancelReveal(style.cancelProgress ?? 1, this.circleHeightCm() / 100);
-      this.stem.segments([[0, this.circleHeightCm(), 0], [0, reveal.connectorTopM * 100, 0]], 0.275, 0.6);
+      this.stem.segments([[0, this.circleHeightCm(), 0], [0, reveal.connectorTopM * 100, 0]],
+        NAVIGATION_CANCEL_STYLE.connectorWidthM * 100, NAVIGATION_CANCEL_STYLE.connectorOpacity);
     }
     else this.stem.hide();
   }
@@ -165,7 +146,6 @@ export class NavigationRouteRenderer {
     pathVisible?: boolean;
     floorY?: number | null;
     goalY?: number | null;
-    preview?: boolean;
     executing?: boolean;
     startCircle?: RouteCircle;
     endCircle?: RouteCircle;
@@ -173,8 +153,8 @@ export class NavigationRouteRenderer {
   }): void {
     const path = input.path ?? input.nav_goal?.path_poses;
     if (input.pathVisible === false || !input.origin || !path || path.length < 2) { this.hide(); return; }
-    const solid = input.executing === true && !input.preview;
-    const parameters = [Number(solid), Number(input.preview), input.floorY ?? NaN, input.goalY ?? NaN,
+    const solid = input.executing === true;
+    const parameters = [Number(solid), input.floorY ?? NaN, input.goalY ?? NaN,
       ...(input.startCircle?.center ?? []), input.startCircle?.radius ?? NaN,
       ...(input.endCircle?.center ?? []), input.endCircle?.radius ?? NaN];
     this.dots.setViewportHeight(input.viewportHeight ?? 1024);
@@ -196,7 +176,7 @@ export class NavigationRouteRenderer {
       floorY: input.floorY == null ? null : input.floorY / 100,
       goalY: input.goalY == null ? null : input.goalY / 100,
       solid,
-      widthM: ROUTE_STYLE.ribbonWidthM,
+      widthM: solid ? ROUTE_STYLE.ribbonWidthM : ROUTE_STYLE.strokeM,
     });
     if (points.length < 2) { this.lastPath = null; this.hide(); return; }
     if (solid) {
@@ -208,7 +188,7 @@ export class NavigationRouteRenderer {
       const cm = points.map(p => p.map(v => v * 100) as [number, number, number]);
       this.dots.setViewportHeight(input.viewportHeight ?? 1024);
       this.dots.segments(cm.slice(0, -1).flatMap((p, i) => [p, cm[i + 1]]), ROUTE_STYLE.strokeM * 100,
-        input.preview ? ROUTE_STYLE.previewOpacity : ROUTE_STYLE.confirmedOpacity,
+        ROUTE_STYLE.confirmedOpacity,
         ROUTE_STYLE.dashM * 100, ROUTE_STYLE.gapM * 100, true);
     }
   }

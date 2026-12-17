@@ -1,14 +1,14 @@
+import { SPEAKER_SEGMENTS, SPEAKER_WAVE_SEGMENTS } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/WorldPresentation";
 import type { PresencePanel } from "DimOSARClient.lspkg/Scripts/DimOSARClient/ClientContracts";
 import { specsToClientTrackingPose } from "../utilities/SpecsCoordinates";
 import type { CapsuleButton } from "SpectaclesUIKit.lspkg/Scripts/Components/Button/CapsuleButton";
 import type { StateName } from "SpectaclesUIKit.lspkg/Scripts/Components/Element";
 import { Slider } from "SpectaclesUIKit.lspkg/Scripts/Components/Slider/Slider";
-import { CONTROL_PANEL_LAYOUT,CONTROL_PANEL_SECTION,CONTROL_PANEL_COPY as COPY,controlPanelTab,robotBadgeText,sensorStatusText } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/ControlPanelPresentation";
+import { PANEL_MAP_SEGMENTS, HEADER_ICON_STEP, CONTROL_PANEL_MESSAGE,CONTROL_PANEL_LAYOUT,CONTROL_PANEL_SECTION,CONTROL_PANEL_COPY as COPY,controlPanelTab,robotBadgeText,sensorStatusText } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/ControlPanelPresentation";
 import type { LidarDisplayMode } from "DimOSARClient.lspkg/Scripts/DimOSARClient/sensors/LidarDisplay";
 import type { OperatingMode, SpecsUISnapshot } from "./UIPresentationState";
 import { ScrollableTextView } from "./ScrollableTextView";
-import { PanelHeightController, RUNTIME_LAYOUTS, RUNTIME_PANEL_SCALE, panelFooterY, capabilityPanelProfile, type PanelProfile } from "./SpecsPanelPresentation";
-
+import { configureSpeedSlider, AGENT_CONTROLS, PanelHeightController, RUNTIME_LAYOUTS, RUNTIME_PANEL_SCALE, panelFooterY, capabilityPanelProfile, type PanelProfile } from "./SpecsPanelPresentation";
 
 import {
 COLOR_WHITE,SnapOS2Styles,
@@ -40,7 +40,9 @@ interface MainMenuCallbacks {
   onMapClickToggle?: () => void;
   onRealign: () => void;
   onDismissAlignment: () => void;
-  onRecord: () => void;
+  onSound: (enabled: boolean) => void;
+  onRecord: () => boolean;
+  onRetryMicrophone: () => void;
   onRecordEnd: (cancel: boolean) => void;
   onSend: () => void;
   onClear: () => void;
@@ -62,7 +64,7 @@ export class MainMenuView {
   private localizationRoot: SceneObject;
   private lidarRoot: SceneObject;
   private navMapRoot: SceneObject;
-  private mapToggle: IconButtonResult;
+  private readonly mapToggle: IconButtonResult;
   private mapClickToggle: IconButtonResult;
   private capabilityProfile: PanelProfile = RUNTIME_LAYOUTS.sensors;
   private capabilityKey = "";
@@ -72,6 +74,8 @@ export class MainMenuView {
   private syncingSpeed = false;
   private disposed = false;
   private visible = false;
+  private robotSelected = false;
+  private dictationHeld = false;
   private readonly subscriptions: (() => void)[] = [];
   private retain(subscription: unknown): void {
     if (typeof subscription === "function") this.subscriptions.push(subscription as () => void);
@@ -109,6 +113,8 @@ export class MainMenuView {
   private page: Page = "main";
   private debugEnabled = false;
   private soundEnabled = true;
+  private readonly soundToggles: { button: CapsuleButton; on: WorldMeshRenderer; off: WorldMeshRenderer }[] = [];
+  private readonly agentSound: SceneObject;
   private readonly buttons: CapsuleButton[] = [];
 
   constructor(private readonly panel: SceneObject, private readonly callbacks: MainMenuCallbacks) {
@@ -118,7 +124,8 @@ export class MainMenuView {
     frame?.initialize();
     if (frame && isFrameInitialized(frame)) {
       configureControlPanelFrame(frame, undefined, true);
-      frame.allowTranslation = true; frame.onlyInteractOnBorder = true; frame.autoShowHide = false;
+      // Text and decorative surfaces share the Frame hit target. Child controls own their pinches.
+      frame.onlyInteractOnBorder = false;
       frame.showCloseButton = false; frame.showFollowButton = false;
       frame.setUseFollow(false); frame.setFollowing(false);
       this.root.setParent(frame.content); this.retain(frame.onTranslationStart.add(callbacks.onPin));
@@ -132,8 +139,9 @@ export class MainMenuView {
     }
     const main = this.pages.get("main")!;
     this.text(main, COPY.appName, -18, CONTROL_PANEL_LAYOUT.titleY * UNIT, 44, 4, 28, HorizontalAlignment.Left, COLOR_WHITE);
-    this.icon(main, "Capabilities button", "robot", CLOSE_X - 2 * (0.072 + 0.02) * UNIT, () => this.showPage("sensors"));
-    this.icon(main, "Global settings", "gear", CLOSE_X - (0.072 + 0.02) * UNIT, () => this.showPage("settings"));
+    this.mapToggle = this.icon(main, "Navigation map", "map", CLOSE_X - 3 * HEADER_ICON_STEP * UNIT, () => callbacks.onMapToggle?.());
+    this.icon(main, "Capabilities button", "robot", CLOSE_X - 2 * HEADER_ICON_STEP * UNIT, () => this.showPage("sensors"));
+    this.icon(main, "Global settings", "gear", CLOSE_X - HEADER_ICON_STEP * UNIT, () => this.showPage("settings"));
     this.icon(main, "Close", "close", CLOSE_X, callbacks.onClose);
     this.modeButtons = this.tabs(main, [COPY.manual, COPY.agent], 0.198 * UNIT,
       [() => callbacks.onModeButtonPressed("manual"), () => callbacks.onModeButtonPressed("agent")]);
@@ -141,14 +149,18 @@ export class MainMenuView {
     this.surface(this.manual, 0, 0, CONTENT, 0.18 * UNIT);
     this.text(this.manual, COPY.manualGuidance, 0, 0, CONTENT - 5.6, 0.13 * UNIT, 23);
     this.chat = global.scene.createSceneObject("AgentConversation"); this.chat.setParent(this.bodies.get("main")!);
-    this.reply = this.messageField(this.chat, COPY.agent, 0.052 * UNIT, true);
+    this.reply = this.messageField(this.chat, "Agent · AI-generated voice", 0.052 * UNIT, true);
     this.draft = this.messageField(this.chat, COPY.yourMessage, -0.088 * UNIT, false);
     this.draft.window.scrollingPaused = true;
-    this.retain(this.draft.window.interactable.onTriggerStart.add(callbacks.onRecord));
-    this.retain(this.draft.window.interactable.onTriggerEnd.add(() => callbacks.onRecordEnd(false)));
-    this.retain(this.draft.window.interactable.onTriggerCanceled.add(() => callbacks.onRecordEnd(true)));
-    this.send = this.button(this.chat, COPY.send, COPY.send, (HALF + 2) / 2, -0.196 * UNIT, HALF, ACTION, callbacks.onSend, SnapOS2Styles.Primary).button;
-    this.clear = this.button(this.chat, COPY.clear, COPY.clear, -(HALF + 2) / 2, -0.196 * UNIT, HALF, ACTION, callbacks.onClear).button;
+    this.retain(this.draft.window.interactable.onTriggerStart.add(() => this.pressDictation()));
+    this.retain(this.draft.window.interactable.onTriggerEnd.add(() => this.releaseDictation(false)));
+    this.retain(this.draft.window.interactable.onTriggerCanceled.add(() => this.releaseDictation(true)));
+    const { sendExtraWidth, actionHeight, soundWidth, soundHeight } = AGENT_CONTROLS;
+    const clearWidth = HALF / 2, sendWidth = clearWidth + sendExtraWidth;
+    this.send = this.agentActionButton(COPY.send, CONTENT / 2 - sendWidth / 2, sendWidth, actionHeight, callbacks.onSend, "send");
+    this.clear = this.agentActionButton(COPY.clear, CONTENT / 2 - sendWidth - 2 - clearWidth / 2,
+      clearWidth, actionHeight, callbacks.onClear, "clear");
+    this.agentSound = this.soundToggle(this.chat, CONTENT / 2 - soundWidth / 2, 0, soundWidth, soundHeight);
     this.status = this.text(this.bodies.get("main")!, "", 0, -0.251 * UNIT, CONTENT, 0.018 * UNIT, 13);
     const stop = this.button(this.root, "EmergencyStop", COPY.stop, 0, -0.298 * UNIT, CONTENT, ACTION, () => {}, SnapOS2Styles.Special);
     this.stop = stop.button; this.stopLabel = stop.labelText;
@@ -160,37 +172,27 @@ export class MainMenuView {
     this.lidarRoot = global.scene.createSceneObject("LidarCapability"); this.lidarRoot.setParent(this.bodies.get("sensors")!);
     this.navMapRoot = global.scene.createSceneObject("NavigationCapability"); this.navMapRoot.setParent(this.bodies.get("sensors")!);
     this.sectionHeading(this.navMapRoot, "Navigation", 5.5);
-    this.mapToggle = this.button(this.navMapRoot, "Map", "Map · On", -23, 0, 33, ACTION, () => callbacks.onMapToggle?.());
-    this.mapClickToggle = this.button(this.navMapRoot, "Navigation via map", "Navigation via map · On", 17, 0, 46, ACTION, () => callbacks.onMapClickToggle?.());
+    this.mapClickToggle = this.button(this.navMapRoot, "Navigation via map", "Navigation via map · On", 0, 0, CONTENT, ACTION, () => callbacks.onMapClickToggle?.());
     this.speedRoot = global.scene.createSceneObject("MovementSpeedSetting"); this.speedRoot.setParent(this.bodies.get("sensors")!);
     this.speedText = this.sectionHeading(this.speedRoot, "Movement speed", 3);
     this.speedValue = this.text(this.speedRoot, "50%", CONTENT / 2 - 9, 3, 18, 3, 21, HorizontalAlignment.Right, COLOR_WHITE);
     const sliderRoot = global.scene.createSceneObject("MovementSpeedSlider"); sliderRoot.setParent(this.speedRoot);
     sliderRoot.getTransform().setLocalPosition(new vec3(0, -2, 1));
     this.speedSlider = sliderRoot.createComponent(Slider.getTypeName()) as Slider;
-    this.speedSlider.size = new vec3(CONTENT - 8, 4.5, 0.5);
-    this.speedSlider.knobSize = new vec2(2.4, 4.8);
+    configureSpeedSlider(this.speedSlider, CONTENT - 8);
     this.retain(this.speedSlider.onValueChange.add(value => { if (!this.syncingSpeed) callbacks.onSpeed?.(0.05 + Math.max(0, Math.min(1, value)) * 0.95); }));
 
     this.sectionHeading(this.localizationRoot, "Localization", 5.5);
     this.realign = this.button(this.localizationRoot, COPY.relocalize, COPY.relocalize, 0, 0, CONTENT, ACTION, callbacks.onRealign);
     this.button(settings, COPY.setup, COPY.setup, 0, 0.09 * UNIT, CONTENT, ACTION, callbacks.onRestart);
     this.sectionHeading(settings, COPY.headset, -0.014 * UNIT);
-    const soundWidth = 7.5, settingsGap = 2, settingsButtonWidth = (CONTENT - soundWidth - 2 * settingsGap) / 2;
-    this.debug = this.button(settings, "Debug", "Debug · Off", -CONTENT / 2 + settingsButtonWidth / 2, -0.084 * UNIT, settingsButtonWidth, ACTION,
+    const gap = 2, width = (CONTENT - 2 * gap) / 3, offset = width + gap;
+    const settingsButton = (name: string, label: string, x: number, action: () => void) =>
+      this.button(settings, name, label, x, -0.084 * UNIT, width, ACTION, action);
+    this.debug = settingsButton("Debug", "Debug · Off", -offset,
       () => callbacks.onDebugModeChanged(!this.debugEnabled));
-    this.button(settings, COPY.diagnostics, COPY.diagnostics, -CONTENT / 2 + settingsButtonWidth * 1.5 + settingsGap, -0.084 * UNIT, settingsButtonWidth, ACTION, () => this.showPage("diagnostics"));
-    const sound = this.button(settings, "Sound", "", CONTENT / 2 - soundWidth / 2, -0.084 * UNIT, soundWidth, ACTION, () => {
-      this.soundEnabled = !this.soundEnabled;
-      soundOn.object.enabled = this.soundEnabled; soundOff.object.enabled = !this.soundEnabled;
-      setButtonSelected(sound.button, this.soundEnabled);
-      for (const button of this.buttons) button.playAudio = this.soundEnabled;
-    });
-    sound.labelText.getSceneObject().enabled = false;
-    const soundOn = this.soundIcon(sound.sceneObject, true), soundOff = this.soundIcon(sound.sceneObject, false);
-    soundOn.setColor([0.1, 0.1, 0.1, 1]);
-    soundOff.object.enabled = false;
-    setButtonSelected(sound.button, this.soundEnabled);
+    settingsButton(COPY.diagnostics, COPY.diagnostics, 0, () => this.showPage("diagnostics"));
+    this.soundToggle(settings, offset, -0.084 * UNIT, width, ACTION);
     const sensors = this.lidarRoot; this.pageTitle(this.pages.get("sensors")!, COPY.sensors, "Back from Sensors", "main");
     this.sectionHeading(sensors, "LiDAR", 0.225 * UNIT);
     this.lidarButtons = this.tabs(sensors, ["Off", "Obstacles", "Full"], 0.17 * UNIT,
@@ -220,6 +222,7 @@ export class MainMenuView {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.releaseDictation(true);
     for (const unsubscribe of this.subscriptions.splice(0)) unsubscribe();
     this.reply.dispose(); this.draft.dispose(); this.diagnostics.dispose();
     this.heightController.dispose(); this.root.destroy();
@@ -265,23 +268,39 @@ export class MainMenuView {
     if (snap.alignmentReview) this.showPage("alignment"); else if (this.page === "alignment") this.showPage("main");
     this.robot.labelText.text = robotBadgeText(snap.robotName, snap.robotConnectionText, snap.robotSelected, snap.activity);
     this.robot.button.inactive = !snap.robotSelectable; setButtonSelected(this.robot.button, snap.robotSelected);
-    this.status.text = snap.speech?.error ?? snap.hudText;
-    this.modeButtons[1].inactive = !snap.agentAvailable; this.setOperatingMode(snap.operatingMode);
+    this.robotSelected = snap.robotSelected && snap.agentAvailable;
+    this.status.text = snap.operatingMode === "agent" ? snap.speech?.error ?? snap.hudText : snap.hudText;
+    this.modeButtons[1].inactive = !snap.agentAvailable && !snap.agentPreviewAvailable; this.setOperatingMode(snap.operatingMode);
     this.manual.enabled = snap.operatingMode === "manual"; this.chat.enabled = snap.operatingMode === "agent";
     const speech = snap.speech;
-    this.reply.setText(speech?.response ?? "");
-    this.reply.text.textFill.color = speech?.severity === "error" ? new vec4(1, 0.27, 0.23, 1) : speech?.severity === "warn" ? new vec4(1, 0.62, 0.04, 1) : COLOR_WHITE;
-    this.draft.setText(speech?.prompt || (speech?.recognitionAvailable === false ? COPY.microphoneUnavailable : speech?.status === "Listening" ? "Listening…" : COPY.hold), speech?.status === "Listening");
-    const busy = ["Listening", "Starting microphone…", "Transcribing…"].includes(speech?.status ?? "");
-    this.draft.window.interactable.enabled = snap.agentAvailable && speech?.recognitionAvailable === true && speech.status !== "Transcribing…";
-    this.send.inactive = !snap.robotSelected || !snap.agentAvailable || busy || !speech?.prompt.trim();
-    this.clear.inactive = busy || !speech?.prompt;
+    this.reply.setText(snap.agentAvailable ? speech?.pendingOutput ?? speech?.response ?? "" : "Connect to an agent-enabled robot to use voice.");
+    this.reply.text.textFill.color = speech?.pendingOutput ? COLOR_WHITE : speech?.severity === "error" ? new vec4(1, 0.27, 0.23, 1) : speech?.severity === "warn" ? new vec4(1, 0.62, 0.04, 1) : COLOR_WHITE;
+    const captureStatus = speech?.captureStatus ?? speech?.status;
+    const recording = captureStatus === "Listening" || captureStatus === "Starting microphone…";
+    const transcribing = captureStatus === "Transcribing…";
+    const agentEnabled = snap.agentInputEnabled;
+    const testEnabled = snap.operatingMode === "agent" && snap.agentPreviewAvailable && !snap.resumeOperation;
+    const level = Math.min(10, Math.round(Math.sqrt(snap.microphoneLevel ?? 0) * 10));
+    const inputLabel = testEnabled ? (snap.microphoneLevel == null ? "Hold to test microphone · On device only"
+      : "Mic level  " + "|".repeat(level) + "·".repeat(10 - level))
+      : !snap.agentAvailable ? "Agent not connected"
+      : !speech?.recognitionAvailable ? COPY.microphoneUnavailable
+      : speech.prompt || (recording || transcribing ? captureStatus
+        : snap.robotSelected ? (speech.retryMicrophone ? "Retry microphone" : "Talk to the selected robot") : COPY.hold);
+    this.draft.setText(inputLabel, captureStatus === "Listening");
+    this.draft.window.interactable.enabled = testEnabled || agentEnabled && speech?.recognitionAvailable === true &&
+      !transcribing && (!snap.robotSelected || (!recording && speech.retryMicrophone === true));
+    if (!testEnabled && (!agentEnabled || snap.robotSelected)) this.releaseDictation(true);
+    const hasDraft = !!speech?.prompt.trim();
+    setButtonSelected(this.send, hasDraft);
+    this.send.inactive = !agentEnabled || recording || transcribing || !hasDraft;
+    this.clear.inactive = recording || transcribing || !speech?.prompt;
     this.lidarButtons.forEach((button, i) => { button.inactive = !snap.lidarAvailable; setButtonSelected(button, i === ["off", "obstacles", "full"].indexOf(snap.lidarMode)); });
-    this.mapToggle.labelText.text = `Map · ${snap.navMapEnabled ? "On" : "Off"}`;
     this.mapClickToggle.labelText.text = `Navigation via map · ${snap.navMapClickToWalk ? "On" : "Off"}`;
-    setButtonSelected(this.mapToggle.button, snap.navMapEnabled === true);
+    const mapActive = snap.navMapEnabled === true;
+    setButtonStyle(this.mapToggle.button, mapActive ? SnapOS2Styles.Primary : SnapOS2Styles.Ghost);
     setButtonSelected(this.mapClickToggle.button, snap.navMapClickToWalk === true);
-    this.mapClickToggle.button.inactive = !snap.navMapEnabled || !snap.navMapCanWalk;
+    this.mapClickToggle.button.inactive = !snap.navMapCanWalk;
     this.sensorControls.forEach(button => { button.inactive = !snap.lidarAvailable || snap.lidarMode === "off"; });
     const prefs = snap.lidarPreferences;
     this.rangeLabel.text = snap.lidarMode === "obstacles" ? "Clearance" : "Range";
@@ -305,13 +324,29 @@ export class MainMenuView {
     this.stop.getSceneObject().getTransform().setLocalPosition(new vec3(0, panelFooterY(this.heightController.height), 1.5));
     this.bodies.get(this.page)!.enabled = this.heightController.height + 0.01 >= this.heightController.target;
   }
-  setVisible(visible: boolean): void { this.visible = visible; this.heightController.setVisible(visible); }
+  setVisible(visible: boolean): void {
+    this.visible = visible;
+    if (!visible) this.releaseDictation(true);
+    this.heightController.setVisible(visible);
+  }
+
+  private pressDictation(): void {
+    if (!this.draft.window.interactable.enabled || this.dictationHeld) return;
+    if (this.robotSelected) this.callbacks.onRetryMicrophone();
+    else this.dictationHeld = this.callbacks.onRecord();
+  }
+
+  private releaseDictation(cancel: boolean): void {
+    if (!this.dictationHeld) return;
+    this.dictationHeld = false;
+    this.callbacks.onRecordEnd(cancel);
+  }
   navigationMapDock(): { position: vec3; yaw: number } | null {
     const frame = getFrameComponent(this.panel);
     if (!frame || !isFrameInitialized(frame)) return null;
     const transform = frame.transform, scale = frame.content.getTransform().getLocalScale();
     if (Math.abs(transform.getWorldScale().x) < 0.0001 || Math.abs(scale.x) < 0.0001) return null;
-    const lower = transform.getWorldTransform().multiplyPoint(new vec3(0, -this.heightController.height * scale.y / 2, 0));
+    const lower = transform.getWorldTransform().multiplyPoint(new vec3(0, (this.heightController.height / 2 - RUNTIME_LAYOUTS.agent.height) * scale.y, 0));
     const facing = transform.getWorldRotation().multiplyVec3(new vec3(0, 0, 1));
     return { position: lower, yaw: Math.atan2(facing.x, facing.z) };
   }
@@ -327,8 +362,9 @@ export class MainMenuView {
   }
   isDiagnosticsVisible(): boolean { return this.visible && this.page === "diagnostics"; }
   placed(): void { this.heightController.placed(); }
+  isDragging(): boolean { return this.heightController.isDragging(); }
   showPage(page: Page): void {
-    if (page !== this.page && page !== "main") this.callbacks.onRecordEnd(true);
+    if (page !== this.page && page !== "main") this.releaseDictation(true);
     this.page = page; for (const [name, root] of this.pages) root.enabled = name === page;
     this.updateLayout();
   }
@@ -337,7 +373,7 @@ export class MainMenuView {
   setDebugModeToggle(enabled: boolean): void { this.debugEnabled = enabled; setButtonSelected(this.debug.button, enabled); this.debug.labelText.text = `Debug · ${enabled ? "On" : "Off"}`; }
   setFrameFollowEnabled(enabled: boolean): void { setPanelFollowing(this.panel, enabled, RUNTIME_PANEL_SCALE); }
   setFrameAllowTranslation(enabled: boolean): void { const frame = getFrameComponent(this.panel); if (frame) frame.allowTranslation = enabled; }
-  applySpectaclesFrameMotion(): void { this.setFrameAllowTranslation(true); this.setFrameFollowEnabled(false); }
+  applySpecsFrameMotion(): void { this.setFrameAllowTranslation(true); this.setFrameFollowEnabled(false); }
   applyEditorFrameMotion(): void { this.setFrameAllowTranslation(true); this.setFrameFollowEnabled(true); }
 
   private updateLayout(): void {
@@ -355,6 +391,7 @@ export class MainMenuView {
     if (key === "agent") {
       move(this.messageBlocks.get(this.reply)!, rows.reply); move(this.messageBlocks.get(this.draft)!, rows.draft);
       for (const button of [this.send, this.clear]) move(button.getSceneObject(), rows.actions);
+      move(this.agentSound, rows.sound);
     }
     if (this.page === "main") row("main", -25.1, rows.status);
 
@@ -368,10 +405,10 @@ export class MainMenuView {
 
   private messageField(parent: SceneObject, caption: string, y: number, bodyScrollable: boolean): ScrollableTextView {
     const block = global.scene.createSceneObject(`${caption}Block`); block.setParent(parent); block.getTransform().setLocalPosition(new vec3(0, y, 0));
-    this.surface(block, 0, 0, CONTENT, 0.12 * UNIT);
-    this.text(block, caption, bodyScrollable ? 1.2 : 0, 0.033 * UNIT, CONTENT - 5.6, 2, 15, HorizontalAlignment.Center);
-    if (bodyScrollable) this.robotGlyph(block, "Agent heading icon", -4, 0.033 * UNIT, .5);
-    const field = new ScrollableTextView(block, caption, CONTENT - 5.6, 0.057 * UNIT, -0.016 * UNIT, panelFontSize(20));
+    const message = CONTROL_PANEL_MESSAGE, width = CONTENT - 2 * message.padding * UNIT;
+    this.surface(block, 0, 0, CONTENT, message.height * UNIT);
+    this.text(block, caption, 0, message.captionY * UNIT, width, message.captionHeight * UNIT, 15, HorizontalAlignment.Center);
+    const field = new ScrollableTextView(block, caption, width, message.textHeight * UNIT, message.textY * UNIT, panelFontSize(20));
     this.messageBlocks.set(field, block);
     field.window.scrollingPaused = !bodyScrollable;
     return field;
@@ -430,22 +467,60 @@ export class MainMenuView {
     }
     uiMaterialLayer(mesh.visual,14); mesh.triangles(positions,indices,[1,1,1,1]);
   }
+  private agentActionButton(label: string, x: number, width: number, height: number, action: () => void, kind: "clear" | "send"): CapsuleButton {
+    const send = kind === "send";
+    const result = this.button(this.chat, label, label, x, 0, width, height, action, SnapOS2Styles.Secondary);
+    const text = result.labelText;
+    text.getSceneObject().getTransform().setLocalPosition(new vec3(1.6, 0, 2));
+    const textWidth = width - 3.8;
+    text.worldSpaceRect = Rect.create(-textWidth / 2, textWidth / 2, -height / 2, height / 2);
+    const mesh = new WorldMeshRenderer(result.sceneObject, send ? "MessageIcon" : "ClearIcon");
+    mesh.object.getTransform().setLocalPosition(new vec3(send ? -7.8 : -2.7, 0, 1));
+    const segments = send
+      ? [[-1,.85,1,.85],[1,.85,1,-.35],[1,-.35,-.3,-.35],[-.3,-.35,-.8,-.85],[-.8,-.85,-.8,-.35],[-.8,-.35,-1,-.35],[-1,-.35,-1,.85]]
+      : [[-.7,-.7,.7,.7],[-.7,.7,.7,-.7]];
+    const geometry = strokeMesh2D(segments, segments.map(() => 1), 0.2);
+    uiMaterialLayer(mesh.visual, 14);
+    mesh.triangles(geometry.positions, geometry.indices, [1,1,1,1]);
+    return result.button;
+  }
+  private soundToggle(parent: SceneObject, x: number, y: number, width: number, height: number): SceneObject {
+    const agent = parent === this.chat;
+    const result = this.button(parent, "Sound", agent ? "Agent voice" : "", x, y, width, height, () => this.toggleSound());
+    result.labelText.getSceneObject().enabled = agent;
+    if (agent) result.labelText.getSceneObject().getTransform().setLocalPosition(new vec3(2, 0, 2));
+    const on = this.soundIcon(result.sceneObject, true), off = this.soundIcon(result.sceneObject, false);
+    if (agent) for (const icon of [on, off]) icon.object.getTransform().setLocalPosition(new vec3(-8.5, 0, 1));
+    this.soundToggles.push({ button: result.button, on, off });
+    on.object.enabled = this.soundEnabled;
+    off.object.enabled = !this.soundEnabled;
+    setButtonSelected(result.button, this.soundEnabled);
+    return result.sceneObject;
+  }
+  private toggleSound(): void {
+    this.soundEnabled = !this.soundEnabled;
+    this.callbacks.onSound(this.soundEnabled);
+    for (const { button, on, off } of this.soundToggles) {
+      on.object.enabled = this.soundEnabled;
+      off.object.enabled = !this.soundEnabled;
+      setButtonSelected(button, this.soundEnabled);
+    }
+    for (const button of this.buttons) button.playAudio = this.soundEnabled;
+  }
   private soundIcon(parent: SceneObject, enabled: boolean): WorldMeshRenderer {
     const mesh = new WorldMeshRenderer(parent, enabled ? "SoundOnIcon" : "SoundOffIcon");
-    mesh.object.getTransform().setLocalPosition(new vec3(0, 0, 2));
-    const speaker = [[-1.5,-0.5,-0.9,-0.5],[-0.9,-0.5,0,-1.2],[0,-1.2,0,1.2],
-      [0,1.2,-0.9,0.5],[-0.9,0.5,-1.5,0.5],[-1.5,0.5,-1.5,-0.5]];
-    const marks = enabled ? [[0.5,-0.7,0.9,0],[0.9,0,0.5,0.7],[1,-1.2,1.6,0],[1.6,0,1,1.2]]
-      : [[0.5,-0.8,1.5,0.8],[0.5,0.8,1.5,-0.8]];
-    const geometry = strokeMesh2D([...speaker, ...marks], [...speaker, ...marks].map(() => 1), 0.25);
+    mesh.object.getTransform().setLocalPosition(new vec3(0, 0, 1));
+    const marks = enabled ? SPEAKER_WAVE_SEGMENTS : [[0.5, -0.8, 1.5, 0.8], [0.5, 0.8, 1.5, -0.8]];
+    const segments = [...SPEAKER_SEGMENTS, ...marks];
+    const geometry = strokeMesh2D(segments, segments.map(() => 1), 0.25);
     uiMaterialLayer(mesh.visual, 14); mesh.triangles(geometry.positions, geometry.indices, [1,1,1,1]);
     return mesh;
   }
-  private icon(parent: SceneObject, name: string, kind: "gear" | "camera" | "robot" | "close", x: number, action: () => void): void {
+  private icon(parent: SceneObject, name: string, kind: "gear" | "camera" | "robot" | "close" | "map", x: number, action: () => void): IconButtonResult {
     const button = this.button(parent, name, "", x, HEADER, 7.2, 7.2, action,
-      parent === this.pages.get("main") ? SnapOS2Styles.Ghost : SnapOS2Styles.Secondary);
+      kind !== "close" && parent === this.pages.get("main") ? SnapOS2Styles.Ghost : SnapOS2Styles.Secondary);
     button.labelText.getSceneObject().enabled = false;
-    if (kind === "robot") { this.robotGlyph(button.sceneObject, `${name}Icon`, 0, 0); return; }
+    if (kind === "robot") { this.robotGlyph(button.sceneObject, `${name}Icon`, 0, 0); return button; }
     const mesh = new WorldMeshRenderer(button.sceneObject, `${name}Icon`);
     mesh.object.getTransform().setLocalPosition(new vec3(0, 0, 1));
     const positions: number[] = [], indices: number[] = [];
@@ -458,6 +533,11 @@ export class MainMenuView {
     if (kind === "close") {
       const half = 1.3 / Math.SQRT2;
       line(-half, -half, half, half); line(-half, half, half, -half);
+    } else if (kind === "map") {
+      for (let i = 0; i < PANEL_MAP_SEGMENTS.length; i += 2) {
+        const [x1, y1] = PANEL_MAP_SEGMENTS[i], [x2, y2] = PANEL_MAP_SEGMENTS[i + 1];
+        line(x1 * UNIT, y1 * UNIT, x2 * UNIT, y2 * UNIT);
+      }
     } else if (kind === "gear") {
       ring(1, 0.6);
       for (let i = 0; i < 8; i++) { const a = i * Math.PI / 4;
@@ -470,5 +550,6 @@ export class MainMenuView {
     }
     uiMaterialLayer(mesh.visual, 14);
     mesh.triangles(positions, indices, [1, 1, 1, 1]);
+    return button;
   }
 }

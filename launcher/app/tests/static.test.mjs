@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { settingsWriter, profilesForRobot } from "../static/persistence.mjs";
 import { launcherPresentation } from "../static/presentation.mjs";
-import { sourceRequest } from "../static/source-selection.mjs";
+import { LaunchConfiguration, sourceRequest } from "../static/source-selection.mjs";
 
 const response = data => ({ ok: true, json: async () => data });
 
@@ -241,6 +241,43 @@ test("hardware requests call the injected fetch without an object receiver", asy
   ]);
 });
 
+
+test("mapping requires a physical choice when the saved Go2 source is simulated", async () => {
+  const { LauncherPreferences } = await import("../static/persistence.mjs");
+  const preferences = new LauncherPreferences();
+  preferences.hydrate({ go2_source: "simulated" });
+  const configuration = new LaunchConfiguration();
+  configuration.configure({
+    blueprints: [
+      { id: "unitree_go2_ar", robot: "unitree_go2" },
+      { id: "unitree_go2_map", robot: "unitree_go2", map_recording: true },
+    ],
+    log_levels: [],
+  });
+  const selectedSource = () => configuration.sourceSelection(preferences.values.go2_source);
+
+  assert.equal(selectedSource(), "simulated");
+  configuration.selectBlueprint("unitree_go2_map");
+  assert.equal(selectedSource(), "");
+  configuration.selectSource("auto", preferences.values);
+  assert.equal(selectedSource(), "auto");
+
+  // Discovery can return a source selection error with devices to try.
+  configuration.selectSource("device:go2", preferences.values);
+  assert.equal(selectedSource(), "device:go2");
+  const saved = [];
+  await preferences.save(async body => {
+    saved.push(JSON.parse(body));
+    return { ok: true };
+  }, "");
+  assert.equal(saved[0].go2_source, "simulated");
+
+  configuration.selectBlueprint("unitree_go2_ar");
+  assert.equal(selectedSource(), "simulated");
+  configuration.selectSource("manual", preferences.values);
+  configuration.selectBlueprint("unitree_go2_map");
+  assert.equal(selectedSource(), "manual");
+});
 
 test("saved source and recording selections survive launcher reload", async () => {
   const { LauncherPreferences } = await import("../static/persistence.mjs");

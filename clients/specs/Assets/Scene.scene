@@ -971,7 +971,8 @@
       internetModule: !<reference.InternetModule> 79c60deb-0ecf-4df5-9713-7c5bd5dbef32
       defaultWebsocketIp: 192.168.1.108
       navGoalMarkerPrefab: !<reference.ObjectPrefab> 8ed1cf3c-ff97-43da-9103-8e3b9eb7b328
-      textToSpeechModule: !<reference.TextToSpeechModule> 579cdbaf-4ecd-46a4-93fa-3d788cc635ef
+      microphone: !<reference.AudioTrackAsset> d34fc1f9-38a6-4d89-ba0e-fe06e1301607
+      voiceOutput: !<reference.AudioTrackAsset> 9e50a5cc-e2c6-4c55-bf59-90cf8fc7878f
       textToSpeechAudio: !<reference.AudioComponent> 892e1e90-5f03-4f6d-b678-f5bb6cbfff52
       ARMarkerPrefab: !<reference.ObjectPrefab> bb47d936-adfb-479d-966f-fc30cdacfa21
   ScriptTypes:

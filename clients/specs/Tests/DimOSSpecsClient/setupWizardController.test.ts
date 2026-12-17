@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { setMockTime } from "../setup/lens-globals";
 
 const mocks = vi.hoisted(() => {
-  return { next: () => {}, previous: () => {}, toggle: () => {}, edit: () => {}, footer: vi.fn(), content: vi.fn(), connection: vi.fn(), captureLayout: vi.fn(), initializeInput: vi.fn(), submit: () => {}, input: "" };
+  return { next: () => {}, previous: () => {}, toggle: () => {}, edit: () => {}, footer: vi.fn(), content: vi.fn(), connection: vi.fn(), captureLayout: vi.fn(), preview: vi.fn(), initializeInput: vi.fn(), submit: () => {}, input: "" };
 });
 
 vi.mock("../../Assets/Scripts/DimOSSpecsClient/presentation/SetupWizardView", () => ({
@@ -16,6 +16,7 @@ vi.mock("../../Assets/Scripts/DimOSSpecsClient/presentation/SetupWizardView", ()
     setInputEnabled() {}
     setConnectionToggleVisible() {}
     setStatus() {}
+    setCameraPreview(texture: Texture | null) { mocks.preview(texture); }
     setCaptureLayout(value: boolean) { mocks.captureLayout(value); }
     setConnectionState(state: unknown) { mocks.connection(state); }
     setConnectionToggleLabel() {}
@@ -24,16 +25,19 @@ vi.mock("../../Assets/Scripts/DimOSSpecsClient/presentation/SetupWizardView", ()
   },
 }));
 
+import { ClientTrackingOriginStore } from "DimOSARClient.lspkg/Scripts/DimOSARClient/localization/ClientTracking";
 import { SetupWizardController, type SetupWizardControllerDeps } from "../../Assets/Scripts/DimOSSpecsClient/presentation/SetupWizardController";
 
 function harness(storage = new Map<string, string>(), options: {
   connection?: string; advance?: boolean;
   resolve?: SetupWizardControllerDeps["ipRelayClient"]["resolve"];
+  originStore?: ClientTrackingOriginStore;
+  previewTexture?: () => Texture | null;
 } = {}) {
   const view = { connection: options.connection ?? "ready", hasTrackingOrigin: false, hello: null as unknown, capabilities: null as unknown };
   const finished = vi.fn();
   const dismissed = vi.fn();
-  const episode = { reset: vi.fn(), pause: vi.fn(), requestStart: vi.fn(), view: () => ({ phase: "capturing" }) };
+  const episode = { reset: vi.fn(), pause: vi.fn(), resumeTracking: vi.fn(), requestStart: vi.fn(), view: () => ({ phase: "capturing" }) };
   const resolve = vi.fn(options.resolve ?? (() => new Promise<import("../../Assets/Scripts/DimOSSpecsClient/websocket/IpRelayClient").ResolvedPin | null>(() => {})));
   const session = { view: () => view, start: vi.fn(), stop: vi.fn(), subscribeView: () => vi.fn() };
   const transport = { setUrl: vi.fn() };
@@ -56,7 +60,8 @@ function harness(storage = new Map<string, string>(), options: {
     },
     episode,
     ipRelayClient: { resolve },
-    clientTrackingOriginStore: { clear: vi.fn() },
+    clientTrackingOriginStore: options.originStore ?? { clear: vi.fn() },
+    previewTexture: options.previewTexture,
     onFinished: finished,
     onDismissToRuntime: dismissed,
   } as unknown as SetupWizardControllerDeps);
@@ -417,4 +422,71 @@ it("restores the rebased baseline when Back closes setup after VPS adoption", as
   expect(origins.T_map_tracking?.position[0]).toBeCloseTo(2);
   expect(origins.T_map_tracking?.position[1]).toBeCloseTo(-2);
   expect(origins.T_map_tracking?.position[2]).toBeCloseTo(3.2);
+});
+
+it.each(["Skip", "Back", "success", "reset"])("handles %s in the runtime localization wizard", action => {
+  const origins = new ClientTrackingOriginStore();
+  const context = { type: "localization_context", shared_frame_id: "map", odom_reference_id: "odom", revision: 0 } as const;
+  const alignment = { type: "localization_result", alignment_id: "baseline", shared_frame_id: "map",
+    odom_reference_id: "odom", tracking_reference_id: "tracking", position: [1, 2, 3],
+    orientation: [0, 0, 0, 1], confidence: 1, ts: 1 } as const;
+  const texture = {} as Texture;
+  const { controller, view, episode, finished, dismissed } = harness(new Map(), {
+    originStore: origins, previewTexture: () => texture,
+  });
+  origins.beginTrackingReference("tracking");
+  origins.setSharedFrameContext(context);
+  origins.setFromLocalizationResult(alignment);
+  view.hello = { odom_reference_id: "odom", robot: { display_name: "Robot" } };
+  view.capabilities = { localization: { available: true } };
+  controller.flow.finish();
+  controller.realign();
+  controller.tick();
+
+  expect(controller.isVisible()).toBe(true);
+  expect(controller.flow.step).toBe("localization");
+  expect(mocks.preview).toHaveBeenLastCalledWith(texture);
+  expect(origins.hasTrackingOrigin).toBe(false);
+  expect(episode.requestStart).toHaveBeenCalledOnce();
+
+  if (action === "Skip" || action === "Back") {
+    const update = { ...context, revision: 1, alignment_projections: [
+      { alignment_id: "baseline", position: [5, 6, 7], orientation: alignment.orientation },
+    ] } as const;
+    origins.setSharedFrameContext(update);
+    controller.rebaseBaseline(update);
+  }
+  if (action === "Back") {
+    mocks.previous();
+    expect(controller.flow.step).toBe("connect");
+    setMockTime(2);
+    mocks.previous();
+    expect(dismissed).toHaveBeenCalledOnce();
+  } else if (action === "success") {
+    origins.setFromLocalizationResult({ ...alignment, alignment_id: "new-fix" });
+    view.hasTrackingOrigin = true;
+    controller.onSessionViewChanged();
+    controller.tick();
+    setMockTime(3);
+    controller.tick();
+    expect(finished).toHaveBeenCalledOnce();
+  } else {
+    if (action === "reset") {
+      origins.setSharedFrameContext({ ...context, reset: true, revision: 1 });
+      controller.onSessionViewChanged();
+    }
+    mocks.next();
+    expect(finished).toHaveBeenCalledOnce();
+  }
+
+  expect(controller.flow.completed).toBe(true);
+  expect(controller.isVisible()).toBe(false);
+  if (action === "Skip" || action === "Back") {
+    expect(origins.alignmentId).toBe("baseline");
+    expect(origins.T_map_tracking?.position).toEqual([5, 6, 7]);
+    expect(episode.resumeTracking).toHaveBeenCalledOnce();
+  } else {
+    expect(origins.alignmentId).toBe(action === "success" ? "new-fix" : null);
+    expect(episode.resumeTracking).not.toHaveBeenCalled();
+  }
 });

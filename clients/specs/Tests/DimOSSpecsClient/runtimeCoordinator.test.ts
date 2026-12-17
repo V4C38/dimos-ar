@@ -16,7 +16,7 @@ function fixture() {
     suspended: () => suspended,
     syncSelectionEligibility: action("eligibility"), publishPose: action("publish"),
     streamDiagnostics: () => ({}),
-    cameraSource: { samplePose: action("sample"), diagnostics: () => ({}), trackingPosition: () => { throw new Error("tracking unavailable"); } },
+    cameraSource: { samplePose: action("sample"), diagnostics: () => ({}) },
     session: { tick: action("session"), view: () => view },
     episode: { tick: action("capture"), view: () => ({ phase: "idle" }), captureBudget: () => ({}) },
     clientTrackingOriginStore: originStore,
@@ -28,13 +28,13 @@ function fixture() {
     },
     robotPresenter: { setViewportHeight: vi.fn(), setSelected: vi.fn(), reset: vi.fn(), setNavigationFloor: vi.fn() },
     uiPresenter: { tick: action("ui"), isSetupCompleted: () => false, applyRoomPresentation: room,
-      isAlignmentReviewPending: () => false, getOperatingMode: () => "manual", getDebugMode: () => false },
+      isAlignmentReviewPending: () => false, getAgentLabel: () => null, getOperatingMode: () => "manual", getDebugMode: () => false },
     cameraObject: { getComponent: () => null, getTransform: () => ({ getWorldPosition: () => vec3.zero() }) },
     selection: { isSelected: () => false }, lidarPresenter: { hide: vi.fn() },
     manipulation: { renderer: { debugEnabled: false }, tick: action("arm") },
     navigationInput: { tick: action("input") },
     annotations: { clearAll: vi.fn(), recompose: vi.fn(), update: action("annotations") },
-    notifications: { tick: action("notifications") }, alignmentWarning: { update: vi.fn() },
+    notifications: { tick: action("notifications") },
   };
   const coordinator = new SpecsRuntimeCoordinator(deps as never);
   return { coordinator, deps, events, dt, view, originStore, room, suspend: () => { suspended = true; } };
@@ -68,5 +68,4 @@ it("refreshes room presentation only after invalidation or origin change", () =>
   f.coordinator.tick();
   expect(f.room).toHaveBeenCalledTimes(3);
   expect(f.deps.annotations.recompose).toHaveBeenCalledOnce();
-  expect(f.deps.alignmentWarning.update).toHaveBeenLastCalledWith(null, false, "idle", f.deps.notifications);
 });

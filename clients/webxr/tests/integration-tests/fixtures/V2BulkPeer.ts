@@ -85,7 +85,7 @@ export class V2BulkPeer {
       id, total_bytes: data.length, subscription_id: request.subscription_id, sequence: request.sequence,
       snapshot_sequence: ++this.mapSerial, odom_reference_id: "fixture-odom", source_generation: 0, shared_frame_id: "fixture-shared", map_odom_rotation: [0, 0, 0, 1],
       width, height, resolution, origin: [x - 6, y - 6], robot: [0, 0, 0],
-      height_count: 1, route_count: target ? 1 : 0, target, grid_included: true, grid_id: "a".repeat(64) });
+      height_count: 1, route_count: target ? 1 : 0, target: target ? [...target, 0] : null, grid_included: true, grid_id: "a".repeat(64) });
     for (const packet of fixtureBinaryPackets(data, id)) this.socket!.send(Buffer.from(packet));
   }
 
@@ -96,7 +96,6 @@ export class V2BulkPeer {
     if (result.plan) { result.plan_ref = this.asset("trajectory", result.plan); delete result.plan; }
     if (result.type === "manipulation_result" && result.trajectory) { result.plan_ref = this.asset("trajectory", result); delete result.trajectory; }
     if (result.type === "nav_goal" && result.path_poses) { result.route_ref = this.asset("route", result); delete result.path_poses; }
-    if (result.preview && typeof result.preview === "object") result.preview = this.prepare(result.preview);
     if (result.active_goal && typeof result.active_goal === "object") result.active_goal = this.prepare(result.active_goal);
     return result;
   }

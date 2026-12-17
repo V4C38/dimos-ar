@@ -234,6 +234,16 @@ def test_goal_inverse_and_path_forward_use_the_same_map_transform() -> None:
     assert frame.pose == pytest.approx((8, 1, 2.33, math.pi / 2))
 
 
+def test_map_target_uses_native_goal_heading_then_path_endpoint_heading() -> None:
+    coordinator = NavGoalCoordinator(frames=_frames)
+    half = math.sqrt(0.5)
+    goal = coordinator.submit_goal(_nav_goal_request(x=2, y=3, orientation=(0, 0, half, half)))
+    assert coordinator.native_geometry()[0] == pytest.approx((2, 3, math.pi / 2))
+    coordinator.on_native_status(goal.ts, "accepted")
+    coordinator.on_path(_path(((2, 3, 0), (0, 0, -half, half))))
+    assert coordinator.native_geometry()[0] == pytest.approx((2, 3, -math.pi / 2))
+
+
 def test_map_adoption_keeps_admitted_native_goal_and_feedback_identity() -> None:
     snapshot = _frames()
     coordinator = NavGoalCoordinator(frames=lambda: snapshot)

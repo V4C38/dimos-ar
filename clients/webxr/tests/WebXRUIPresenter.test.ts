@@ -16,7 +16,7 @@ const capabilities: Capabilities = {
   navigation: {
     available: true,
     reason: null,
-    nav_goal: { preview: false, available: true, reason: null },
+    nav_goal: { available: true, reason: null },
     nav_joystick: { available: false, reason: "off" },
     nav_map: { available: false, reason: "Map unavailable" },
   },
@@ -152,6 +152,17 @@ it("closes the UI when dismissing the localization review without clearing align
   f.ui.dismissAlignmentReview();
   expect(f.ui.menuOpen).toBe(false); expect(f.ui.alignmentReview?.pending).toBe(false);
   expect(f.ui.snapshot().hasTrackingOrigin).toBe(true); expect(f.ui.setupCompleted).toBe(true);
+});
+
+it("keeps a local Agent selection through realignment before shared mode is available", () => {
+  const f = setupFixture();
+  f.setView(view({ capabilities: { ...capabilities, agent: { available: true, reason: null } } }));
+  f.ui.flow.finish();
+  f.ui.setOperatingMode("agent");
+  f.ui.requestAlignmentReview("tracking-loss");
+  f.ui.restartSetup(true);
+  f.ui.completeSetup();
+  expect(f.ui.snapshot()).toMatchObject({ operatingMode: "agent", alignmentReview: null });
 });
 
 it("reads selection eligibility from its owner and derives voice activity with wire precedence", () => {

@@ -39,7 +39,7 @@ else:
 _pose_groups = [g for g in _model.planning_groups if g.tip_link]
 _tasks = {g.name: f"ar_follow_{g.name}" for g in _pose_groups}
 
-openyam_ar_planner = autoconnect(
+openyam_ar_teleop = autoconnect(
     ARManipulationModule.blueprint(
         model=_model,
         instance_name="ManipulationModule",
@@ -77,6 +77,6 @@ openyam_ar_planner = autoconnect(
     ),
 ).remappings(arm_remaps(_connection_class, ARManipulationCoordinator)).solidify()
 
-openyam_ar_planner = openyam_ar_planner.global_config(
-    n_workers=len(openyam_ar_planner.active_blueprints),
+openyam_ar_teleop = openyam_ar_teleop.global_config(
+    n_workers=len(openyam_ar_teleop.active_blueprints),
 )

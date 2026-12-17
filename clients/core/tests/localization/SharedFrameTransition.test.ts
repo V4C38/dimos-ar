@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { InteractionState, LocalizationContext, Vec3, WebSocketTransportHandlers } from "../../src/ClientContracts";
 import { ClientTrackingOriginStore } from "../../src/localization/ClientTracking";
 import { CollaborationController } from "../../src/replication/CollaborationController";
-import { NavigationGoalLifecycle, NavigationPreviewCoordinator } from "../../src/navigation/NavigationInteraction";
+import { NavigationGoalLifecycle } from "../../src/navigation/NavigationInteraction";
 import { ARModuleSession } from "../../src/websocket/ARModuleSession";
 import { BulkTransfer } from "../../src/websocket/BulkTransfer";
 import { fixtureBinaryPackets } from "../../../../tools/integration-tests/support/IntegrationBulk";
@@ -183,13 +183,13 @@ describe("shared frame adoption", () => {
     expect(session.view().lastError).toBeNull();
   });
 
-  it("transforms a deferred planning release while preserving the acquisition and lease", () => {
+  it("transforms a deferred arm planning release while preserving the acquisition and lease", () => {
     const messages: Record<string, unknown>[] = [];
     const controller = new CollaborationController({ ready: () => true, clientId: () => "client",
       now: () => 0, send: text => messages.push(JSON.parse(text)) });
     controller.apply(interactionState());
     const pose = { position: [2, 0, 0] as Vec3, orientation: [0, 0, 0, 1] as const };
-    expect(controller.begin("navigation_planning", "hand", pose)).toBe(true);
+    expect(controller.begin("manipulation_planning", "hand", pose, { group_id: "arm" })).toBe(true);
     const request = messages[0]!;
     controller.release(pose);
     controller.rebase(adoption.rebase!);
@@ -203,29 +203,28 @@ describe("shared frame adoption", () => {
     expect(messages.some(message => message.action === "cancel")).toBe(false);
   });
 
-  it("retires cached execution and preview paths when the shared frame changes", () => {
+  it("retires cached execution paths when the shared frame changes", () => {
     const { session, store } = fixture();
     const path: [number, number, number, number][] = [[0, 0, 0, 0], [2, 0, 0, 0]];
     wire(session, { ...interactionState(), shared_frame_id: "session-map",
       authority: { client_id: "other", source_id: "hand", acquisition_id: "acquisition", lease_id: "lease",
         kind: "navigation_planning", held: false, expires_at: 200, sequence: 0 },
-      preview: { type: "nav_goal", pose: [2, 0, 0, 0], path_poses: path, ts: 100 },
       active_goal: { type: "nav_goal", pose: [2, 0, 0, 0], path_poses: path, ts: 100 } });
     const goals = new NavigationGoalLifecycle({ sendGoal: () => {}, cancel: () => {} });
-    const previews = new NavigationPreviewCoordinator(session);
+
     goals.apply(session.view(), store.T_map_tracking, null);
-    previews.apply(store.T_map_tracking);
+
     expect(goals.snapshot().path).toEqual(path);
-    expect(previews.displayPath()).toEqual(path);
+
     wire(session, adoption);
     goals.apply(session.view(), store.T_map_tracking, null);
-    previews.apply(store.T_map_tracking);
+
     expect(goals.snapshot().path).toBeNull();
-    expect(previews.displayPath()).toBeNull();
+
   });
 });
 
 function interactionState(): InteractionState {
   return { type: "interaction_state", epoch: "authority", revision: 1, mode: "manual",
-    authority: null, targets: [], motion_busy: false, following_tail: null, preview: null, active_goal: null };
+    authority: null, targets: [], motion_busy: false, following_tail: null, active_goal: null };
 }

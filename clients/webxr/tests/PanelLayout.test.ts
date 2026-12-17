@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { PANEL_TOP, RUNTIME_FOOTER_GAP, RUNTIME_LAYOUTS, SETUP_LAYOUTS, panelFooterY, capabilityProfile } from "../src/presentation/PanelPresentation";
+import { AGENT_CONTROLS, PANEL_TOP, RUNTIME_FOOTER_GAP, RUNTIME_LAYOUTS, SETUP_LAYOUTS, panelFooterY, capabilityProfile } from "../src/presentation/PanelPresentation";
 
 it("fits all capability sections and the emergency stop together", () => {
   const profile = capabilityProfile([["localizeHeading", .03], ["localize", .064], ["speed", .10],
@@ -9,7 +9,7 @@ it("fits all capability sections and the emergency stop together", () => {
 });
 
 it.each(Object.entries({ ...RUNTIME_LAYOUTS, ...SETUP_LAYOUTS }))("keeps %s rows and footer within the calibrated panel height", (_, profile) => {
-  expect(profile.height).toBeLessThanOrEqual(0.76);
+  expect(profile.height).toBeLessThanOrEqual(profile === RUNTIME_LAYOUTS.agent ? 0.81 : 0.76);
   const bottom = PANEL_TOP - profile.height;
   for (const y of Object.values(profile.rows)) {
     expect(y).toBeLessThan(PANEL_TOP - 0.05);
@@ -23,6 +23,19 @@ it("reserves a taller agent page and camera capture state without growing with t
   expect(SETUP_LAYOUTS.entry.height).toBeLessThan(SETUP_LAYOUTS.connected.height);
   expect(SETUP_LAYOUTS.entry.height).toBeLessThan(SETUP_LAYOUTS.capture.height);
   expect(SETUP_LAYOUTS.success.height).toBeLessThan(SETUP_LAYOUTS.capture.height);
+});
+
+it("fits both enlarged message fields, their controls, and status in order", () => {
+  const { rows } = RUNTIME_LAYOUTS.agent;
+  const orderedRows = [
+    [rows.draft, 0.132], [rows.actions, AGENT_CONTROLS.actionHeight],
+    [rows.reply, 0.132], [rows.sound, AGENT_CONTROLS.soundHeight], [rows.status, 0.018],
+  ];
+  for (let i = 1; i < orderedRows.length; i++) {
+    const [above, aboveHeight] = orderedRows[i - 1];
+    const [below, belowHeight] = orderedRows[i];
+    expect(above - aboveHeight / 2 - (below + belowHeight / 2)).toBeCloseTo(0.005);
+  }
 });
 
 it.each([

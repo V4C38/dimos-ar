@@ -35,7 +35,7 @@ export type Capability =
   | { available: false; reason: string };
 
 export type NavigationCapability = Capability & {
-  nav_goal: Capability & { preview: boolean };
+  nav_goal: Capability;
   nav_joystick: Capability;
   nav_map: Capability;
 };
@@ -57,7 +57,7 @@ export interface NavigationMapSnapshot {
   readonly width: number;
   readonly height: number;
   readonly robot: readonly [number, number, number];
-  readonly target: readonly [number, number] | null;
+  readonly target: readonly [number, number, number] | null;
   readonly cells: NavigationMapCells;
   readonly heights: readonly (readonly [number, number, number])[];
   readonly route: readonly (readonly [number, number, number, number])[];
@@ -142,7 +142,6 @@ export interface State {
   };
   safety?: { stopped: boolean; can_resume: boolean; stop_id?: string };
   playback?: { state: "playing" | "paused" | "stopped" | "seeking" | "ended" | "error"; elapsed_s: number; duration_s: number; source_generation?: number };
-  nav_preview_costmap_ts?: number;
   type: "state";
   server: { connected_clients: number };
   lidar: LidarSettings;
@@ -155,10 +154,12 @@ export interface AgentMessage {
   text: string;
 }
 
+export function containsSpokenStop(text: string): boolean { return /\bstop\b/i.test(text); }
+
 export interface SpeechTranscriptionResult {
   type: "speech_transcription_result";
   request_id: string;
-  status: "preparing" | "transcribing" | "completed" | "rejected";
+  status: "ready" | "partial" | "completed" | "rejected";
   text?: string;
   message?: string;
 }
@@ -245,8 +246,6 @@ export interface Pose {
 }
 
 export interface NavGoal {
-  preview?: boolean;
-  preview_id?: string;
   type: "nav_goal";
   pose: Readonly<YawPose> | null;
   path_poses: readonly Readonly<YawPose>[];
@@ -294,6 +293,7 @@ export type Outbound =
   | LocalizationStatus
   | Pose
   | Lidar
+  | { type: "agent_delivery"; status: "accepted" | "queued" | "rejected" }
   | AgentMessage
   | SpeechTranscriptionResult
   | AgentSkill;
@@ -343,8 +343,6 @@ export interface LocalizationStartRequest {
 
 export interface NavGoalRequest {
   epoch?: string; lease_id?: string; sequence?: number;
-  preview?: boolean;
-  preview_id?: string;
   type: "nav_goal_request";
   position: Vec3;
   orientation: Quat;
@@ -504,7 +502,7 @@ export interface InteractionState {
   targets: InteractionTarget[];
   following_tail: import("./manipulation/ManipulationTypes").FollowingTail | null;
   motion_busy: boolean;
-  preview: NavGoal | null; active_goal: NavGoal | null;
+  active_goal: NavGoal | null;
 }
 export interface InteractionResult {
   type: "interaction_result"; request_id: string; epoch: string; revision: number;
@@ -522,7 +520,6 @@ export interface InteractionSnapshot {
   readonly pending: boolean;
   readonly ownsAuthority: boolean;
   readonly authority: ReadonlyFacts<InteractionAuthority> | null;
-  readonly planning: boolean;
   readonly mode: "manual" | "agent";
   readonly settings: ReadonlyFacts<InteractionSettings>;
   readonly settling: boolean;
@@ -530,7 +527,6 @@ export interface InteractionSnapshot {
   readonly rawTarget: ReadonlyFacts<InteractionTarget> | null;
   readonly phase: InteractionTarget["phase"] | null;
   readonly stale: boolean;
-  readonly preview: ReadonlyFacts<NavGoal> | null;
   readonly activeGoal: ReadonlyFacts<NavGoal> | null;
 }
 
@@ -543,6 +539,5 @@ export interface InteractionAuthorityPort {
   update(pose: ReadonlyFacts<InteractionPose>, settings?: InteractionSettings): void;
   credentials(): InteractionCredentials | null;
   release(pose?: ReadonlyFacts<InteractionPose>, kinds?: readonly InteractionKind[]): number | null;
-  confirm(pose?: ReadonlyFacts<InteractionPose>, kinds?: readonly InteractionKind[]): void;
   cancel(kinds?: readonly InteractionKind[]): void;
 }

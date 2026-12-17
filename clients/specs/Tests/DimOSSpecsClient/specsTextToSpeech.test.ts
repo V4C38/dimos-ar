@@ -1,54 +1,108 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
+import { setMockTime } from "../setup/lens-globals";
 import { SpecsTextToSpeech } from "../../Assets/Scripts/DimOSSpecsClient/agent/SpecsSpeechAdapters";
-afterEach(() => vi.unstubAllGlobals());
-it.each(["enabled", "isEnabledInHierarchy"] as const)("can cancel pending speech with %s disabled", (property) => {
-  vi.stubGlobal("TextToSpeech", { Options: { create: () => ({}) } });
-  let complete = (_track: unknown) => {};
-  const audio = { enabled: true, isEnabledInHierarchy: true, play: vi.fn(), stop: vi.fn(), isPlaying: vi.fn(() => false) };
-  const tts = new SpecsTextToSpeech({ audio, module: { synthesize: (_text: string, _options: unknown, callback: typeof complete) => { complete = callback; } } } as never);
-  const ended = vi.fn();
-  tts.speak("Hello", ended);
-  audio[property] = false;
-  expect(() => tts.stop()).not.toThrow();
-  expect(audio.stop).not.toHaveBeenCalled();
-  expect(tts.isPlaying).toBe(false);
-  complete({});
+
+beforeEach(() => setMockTime(0));
+
+function playbackFixture() {
+  const samples = new Float32Array([0.25, -0.5, 0.75]);
+  const replyAudio = vi.fn(async (): Promise<Float32Array> => samples);
+  const enqueueAudioFrame = vi.fn<(frame: Float32Array, size: vec3) => void>();
+  const output = {
+    control: { sampleRate: 24000, maxFrameSize: 1200, enqueueAudioFrame },
+  } as unknown as AudioTrackAsset;
+  const audio = {
+    enabled: true,
+    isEnabledInHierarchy: true,
+    play: vi.fn(),
+    stop: vi.fn(),
+  };
+  const tts = new SpecsTextToSpeech({ replyAudio }, audio as unknown as AudioComponent, output);
+  return { audio, tts, replyAudio, samples, enqueueAudioFrame };
+}
+
+it("plays returned PCM and reports completion once", async () => {
+  const { audio, tts, replyAudio, samples, enqueueAudioFrame } = playbackFixture();
+  const done = vi.fn();
+  tts.speak("Hello", done);
+  expect(replyAudio).toHaveBeenCalledWith("Hello");
+  await vi.waitFor(() => {
+    tts.tick();
+    expect(audio.play).toHaveBeenCalledOnce();
+  });
+  const frames = enqueueAudioFrame.mock.calls;
+  expect(frames.map(([frame, size]) => [frame.length, size.x])).toEqual([[samples.length, samples.length]]);
+  expect(frames.flatMap(([frame]) => Array.from(frame)))
+    .toEqual(Array.from(samples));
+  setMockTime(1);
   tts.tick();
-  expect(audio.play).not.toHaveBeenCalled();
-  expect(ended).not.toHaveBeenCalled();
-  audio[property] = true;
-  audio.isPlaying.mockReturnValue(true);
+  tts.tick();
+  expect(tts.isPlaying).toBe(false);
+  expect(done).toHaveBeenCalledOnce();
+});
+
+it("ignores PCM arriving after cancellation", async () => {
+  const { audio, tts, replyAudio, samples, enqueueAudioFrame } = playbackFixture();
+  let resolve!: (pcm: Float32Array) => void;
+  const pending = new Promise<Float32Array>(done => { resolve = done; });
+  replyAudio.mockReturnValueOnce(pending);
+  const done = vi.fn();
+  tts.speak("Canceled reply", done);
   tts.stop();
+  resolve(samples);
+  await pending;
+  tts.tick();
+  expect(tts.isPlaying).toBe(false);
+  expect(enqueueAudioFrame).not.toHaveBeenCalled();
+  expect(audio.play).not.toHaveBeenCalled();
+  expect(done).not.toHaveBeenCalled();
+});
+
+it("interrupts active audio without delivering the canceled completion", async () => {
+  const { audio, tts } = playbackFixture();
+  const done = vi.fn();
+  tts.speak("Interrupt this reply", done);
+  await vi.waitFor(() => expect(audio.play).toHaveBeenCalledOnce());
+  expect(tts.isPlaying).toBe(true);
+  tts.stop();
+  setMockTime(1);
+  tts.tick();
+  expect(audio.stop).toHaveBeenCalledOnce();
+  expect(tts.isPlaying).toBe(false);
+  expect(done).not.toHaveBeenCalled();
+});
+
+it("reports a rejected audio request without starting playback", async () => {
+  const { audio, tts, replyAudio, enqueueAudioFrame } = playbackFixture();
+  replyAudio.mockRejectedValueOnce(new Error("reply service unavailable"));
+  const done = vi.fn();
+  tts.speak("Unavailable reply", done);
+  await vi.waitFor(() => expect(done).toHaveBeenCalledWith(expect.any(String)));
+  expect(tts.isPlaying).toBe(false);
+  expect(enqueueAudioFrame).not.toHaveBeenCalled();
+  expect(audio.play).not.toHaveBeenCalled();
+});
+
+it("reports native enqueue failure and stops playback", async () => {
+  const { audio, tts, enqueueAudioFrame } = playbackFixture();
+  enqueueAudioFrame.mockImplementationOnce(() => { throw new Error("audio output unavailable"); });
+  const done = vi.fn();
+  tts.speak("Reply", done);
+  await vi.waitFor(() => expect(done).toHaveBeenCalledWith(expect.any(String)));
+  tts.tick();
+  expect(done).toHaveBeenCalledOnce();
   expect(audio.stop).toHaveBeenCalledWith(false);
+  expect(tts.isPlaying).toBe(false);
 });
 
-it("does not call native stop on an enabled idle component without a player", () => {
-  const audio = { enabled: true, isEnabledInHierarchy: true, isPlaying: () => false, stop: vi.fn(() => { throw new Error("Audio player is not enabled"); }) };
-  const tts = new SpecsTextToSpeech({ audio, module: {} } as never);
-  expect(() => tts.stop()).not.toThrow();
-  expect(audio.stop).not.toHaveBeenCalled();
-});
-
-it("recovers from synchronous synthesis errors and accepts the next request", () => {
-  vi.stubGlobal("TextToSpeech", { Options: { create: () => ({}) } });
-  let fail = true;
-  const play = vi.fn(), ended = vi.fn();
-  const tts = new SpecsTextToSpeech({ audio: { enabled: true, play, isPlaying: () => false },
-    module: { synthesize: (_text: string, _options: unknown, complete: (track: unknown) => void) => {
-      if (fail) throw new Error("native synthesis failed"); complete({});
-    } } } as never);
-  expect(() => tts.speak("first", ended)).toThrow("native synthesis failed");
-  expect(tts.isPlaying).toBe(false); expect(ended).toHaveBeenCalledOnce();
-  fail = false; tts.speak("second", ended); tts.tick();
-  expect(play).toHaveBeenCalledOnce(); expect(ended).toHaveBeenCalledTimes(2);
-});
-
-it("settles callback failures once and ignores their late successful callback", () => {
-  vi.stubGlobal("TextToSpeech", { Options: { create: () => ({}) } });
-  let complete!: (track: unknown) => void, reject!: (code: number, message: string) => void;
-  const play = vi.fn(), ended = vi.fn();
-  const tts = new SpecsTextToSpeech({ audio: { enabled: true, play, isPlaying: () => false },
-    module: { synthesize: (_text: string, _options: unknown, good: typeof complete, bad: typeof reject) => { complete = good; reject = bad; } } } as never);
-  tts.speak("first", ended); reject(1, "unavailable"); reject(1, "duplicate"); complete({}); tts.tick();
-  expect(tts.isPlaying).toBe(false); expect(ended).toHaveBeenCalledOnce(); expect(play).not.toHaveBeenCalled();
+it("clears failed playback without enqueueing audio or completing twice", async () => {
+  const { audio, tts, enqueueAudioFrame } = playbackFixture();
+  audio.play.mockImplementationOnce(() => { throw new Error("Audio disabled"); });
+  const done = vi.fn();
+  tts.speak("Hello", done);
+  await vi.waitFor(() => expect(done).toHaveBeenCalledOnce());
+  tts.tick();
+  expect(tts.isPlaying).toBe(false);
+  expect(enqueueAudioFrame).not.toHaveBeenCalled();
+  expect(done).toHaveBeenCalledOnce();
 });

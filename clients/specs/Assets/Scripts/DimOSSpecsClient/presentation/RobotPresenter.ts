@@ -1,3 +1,4 @@
+import type { AgentLabel } from "DimOSARClient.lspkg/Scripts/DimOSARClient/agent/AgentDraftSession";
 import type { ReadonlyFacts } from "DimOSARClient.lspkg/Scripts/DimOSARClient/ClientContracts";
 import { type ClientTrackingOrigin as MutableClientTrackingOrigin } from "DimOSARClient.lspkg/Scripts/DimOSARClient/localization/ClientTracking";
 import { getRobotActivityState, robotTitleText, projectRobotPose, robotFloorOffset, type RobotMarkerApplyInput } from "DimOSARClient.lspkg/Scripts/DimOSARClient/robot/RobotPresentation";
@@ -13,7 +14,6 @@ import { RobotWorldRenderer } from "./RobotWorldRenderer";
 import { findChildRecursive } from "./UIKit";
 
 type ClientTrackingOrigin = ReadonlyFacts<MutableClientTrackingOrigin>;
-type RobotActivityVoice = { asrRunning: boolean; ttsPlaying: boolean };
 
 export interface RobotMarkerApplyContext {
   debugEnabled: boolean;
@@ -44,6 +44,8 @@ export class RobotPresenter extends BaseScriptComponent {
   }
   setSelected(selected: boolean): void { this.worldVisuals?.setSelected(selected); }
   setHovered(hovered: boolean): void { this.worldVisuals?.setHovered(hovered); }
+  ownsSphere(object: SceneObject): boolean { return this.worldVisuals?.ownsSphere(object) === true; }
+  setSphereControl(enabled: boolean, scale: number): void { this.worldVisuals?.setSphereControl(enabled, scale); }
   ownsTarget(object: SceneObject): boolean { return this.worldVisuals?.ownsTarget(object) === true; }
   setNavigationFloor(visible: boolean, opacity: number): void { this.worldVisuals?.setFloorVisible(visible, opacity); }
   setViewportHeight(height: number): void { this.viewportHeight = height; }
@@ -118,11 +120,14 @@ export class RobotPresenter extends BaseScriptComponent {
   refreshLabels(
     debugEnabled: boolean,
     view: ARModuleSessionState,
-    voice: RobotActivityVoice & { status?: string },
+    agentLabel: AgentLabel | null,
   ): void {
-    const title = this.presented && !this.origin ? this.robot?.display_name ?? "Robot" : robotTitleText(view);
-    const state = this.presented && !this.origin ? "Last seen" : getRobotActivityState(view, voice);
-    this.worldVisuals?.labels(title, state, debugEnabled ? view.pose?.position.map(v => v.toFixed(2)).join(", ") ?? "" : "", sessionLinkStatus(view).color);
+    const lastSeen = this.presented && !this.origin;
+    const title = lastSeen ? this.robot?.display_name ?? "Robot" : robotTitleText(view);
+    const coordinates = debugEnabled ? view.pose?.position.map(v => v.toFixed(2)).join(", ") ?? "" : "";
+    const detail = [lastSeen ? "Last seen" : "", coordinates].filter(Boolean).join("\n");
+    this.worldVisuals?.labels(title, getRobotActivityState(view), detail,
+      sessionLinkStatus(view).color, agentLabel);
     this.applyDebugViewVisibility(debugEnabled);
   }
 

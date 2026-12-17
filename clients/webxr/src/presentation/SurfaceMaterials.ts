@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { cornerRadius } from "./DimOSARDesign";
+import { DIMOS_AR_DESIGN, cornerRadius } from "./DimOSARDesign";
 
 export type GlassOptions = {
   width: number;
@@ -156,6 +156,13 @@ export function surfaceBacking(width: number, height: number, radius: number, th
   const mesh = new THREE.Mesh(roundedSurfaceGeometry(width, height, radius, thickness), new THREE.MeshBasicMaterial({ color: "#252528", transparent: true, opacity: 0.9, side: THREE.DoubleSide }));
   mesh.name = "Surface thickness"; mesh.raycast = () => {};
   return mesh;
+}
+
+export function buttonMaterial(width: number, height: number, radius: number, unitsPerMeter = 1) {
+  const material = glassMaterial({ width, height, radius, tint: DIMOS_AR_DESIGN.colors.control,
+    alpha: 1, rim: 0.08, rimWidth: 0.002 * unitsPerMeter });
+  material.depthWrite = false;
+  return material;
 }
 
 /** Opaque button bodies stay in the UI render queue so page fades keep working. */

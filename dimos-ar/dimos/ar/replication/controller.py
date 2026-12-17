@@ -8,7 +8,7 @@ execution lifecycles. All controller transitions run on the AR asyncio loop.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 import time
 from typing import Any
@@ -18,10 +18,10 @@ import websockets.asyncio.server as ws_server
 from dimos.ar.async_execution import NativeRPC
 from dimos.ar.manipulation.protocol import ManipulationRequest
 from dimos.ar.manipulation.service import ManipulationService, admit_manipulation
-from dimos.ar.navigation.preview import NavigationPreviewService
-from dimos.ar.navigation.types import NavGoalFrame, NavGoalRequest, NavJoystickRequest
+from dimos.ar.navigation.types import NavGoalRequest, NavJoystickRequest
 from dimos.ar.replication.interaction import (
     NAVIGATION_MAP_SOURCE,
+    ROBOT_INDICATOR_SOURCE,
     InteractionCoordinator,
     InteractionKind,
     InteractionRequest,
@@ -30,9 +30,9 @@ from dimos.ar.replication.interaction import (
     SharedTarget,
 )
 from dimos.ar.robot.agent_control import ARAgentControlSpec
-from dimos.ar.robot.capabilities import NAV_GOAL, CapabilityName, CapabilitySet
+from dimos.ar.robot.capabilities import NAV_GOAL, NAV_JOYSTICK, CapabilityName, CapabilitySet
 from dimos.ar.spatial import Matrix
-from dimos.ar.websocket.protocol import encode_text, navigation_payload
+from dimos.ar.websocket.protocol import encode_text
 from dimos.utils.logging_config import setup_logger
 
 logger = setup_logger()
@@ -46,7 +46,8 @@ class InteractionPorts:
     manipulation: Callable[[], ManipulationService | None]
     agent_control: Callable[[], ARAgentControlSpec | None]
     agent_idle: Callable[[], bool]
-    previews: Callable[[], NavigationPreviewService]
+    agent_paused: Callable[[], bool]
+    client_connected: Callable[[], bool]
     commit_target: Callable[[SharedTarget, InteractionKind], bool]
     submit_goal: Callable[[NavGoalRequest], bool]
     cancel_joystick: Callable[[], None]
@@ -54,7 +55,6 @@ class InteractionPorts:
     broadcast_state: Callable[[], None]
     send: Callable[[str, str], None]
     broadcast: Callable[[str], None]
-    prepare_outbound: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
     operation_stopped: Callable[[], bool] = lambda: False
     retire_navigation: Callable[[], object] = lambda: None
     commit_map: Callable[[NavigationMapTarget], SharedTarget | None] | None = None
@@ -69,19 +69,14 @@ class InteractionController:
         self._native_mode_rpc: NativeRPC | None = None
         self._native_mode_uncertain = False
         self._agent_stop_requested = False
+        self._stop_generation = 0
+        self._resume_epoch: str | None = None
         self._poll_task: asyncio.Task[None] | None = None
         self._sent_revision = -1
         self._native_sequences: dict[str, int] = {}
         self._closed = False
-        self._spatial_generation = 0
-
-    def frame_changed(self) -> None:
-        self._spatial_generation += 1
-        self._ports.previews().cancel_all()
-        self._state.invalidate_preview()
 
     def rebase_shared_frame(self, matrix: Matrix, *, shared_frame_id: str) -> None:
-        self.frame_changed()
         self._state.rebase_shared_frame(matrix, shared_frame_id=shared_frame_id)
 
     @property
@@ -94,7 +89,12 @@ class InteractionController:
 
     @property
     def native_mode_uncertain(self) -> bool:
-        return self._native_mode_uncertain
+        return self._native_mode_uncertain or self._resume_epoch is not None
+
+    @property
+    def can_resume_operation(self) -> bool:
+        # A confirmed pause may be waiting for the user to clear the stop latch.
+        return self.mode_task is None and not self._native_mode_uncertain
 
     @property
     def agent_input_available(self) -> bool:
@@ -102,18 +102,21 @@ class InteractionController:
             not self._closed
             and not self._ports.operation_stopped()
             and self.mode_task is None
-            and not self._native_mode_uncertain
+            and not self.native_mode_uncertain
             and self._state.mode == "agent"
             and self._state.authority is None
         )
 
-    def stop_agent(self) -> None:
-        """Retire agent work on Stop without implicitly resuming it later."""
+    def stop_agent(self, *, preserve_mode: bool = False) -> None:
+        """Retire every turn. Only a temporary link loss retains the selected mode."""
         if self._closed or not self._ports.capabilities().supports(CapabilityName.AGENT):
             return
+        self._stop_generation += 1
+        self._resume_epoch = None
         self._agent_stop_requested = True
         self._native_mode_uncertain = True
-        self._state.confirm_native_manual()
+        if not preserve_mode:
+            self._state.confirm_native_manual()
         if self._ports.agent_control() is not None and self._agent_stop_task is None:
             self._agent_stop_task = asyncio.create_task(self._stop_native_agent())
 
@@ -125,6 +128,8 @@ class InteractionController:
             if self._native_mode_rpc is None:
                 self._native_mode_rpc = NativeRPC(control)
             while self._agent_stop_requested and not self._closed:
+                generation = self._stop_generation
+                epoch = self._state.epoch
                 await self._native_mode_rpc.wait_idle("ar_agent_takeover")
                 try:
                     # Dispatch Stop immediately, independently of an obsolete
@@ -143,10 +148,14 @@ class InteractionController:
                     if not reported:
                         logger.exception("Native agent stop could not be confirmed")
                         reported = True
-                if accepted:
+                if accepted and generation == self._stop_generation:
                     self._agent_stop_requested = False
+                    if self._state.mode == "agent" and epoch == self._state.epoch:
+                        self._ports.agent_paused()
+                        self._resume_epoch = epoch
+                    else:
+                        self._state.confirm_native_manual()
                     self._native_mode_uncertain = False
-                    self._state.confirm_native_manual()
                     self.broadcast(force=True)
                     return
                 await asyncio.sleep(0.1)
@@ -155,8 +164,45 @@ class InteractionController:
             self._state.set_agent_busy(not self._ports.agent_idle())
             self._ports.broadcast_state()
 
+    def _recover_agent(self) -> None:
+        epoch = self._resume_epoch
+        if epoch is None or self.mode_task is not None or self._closed:
+            return
+        if epoch != self._state.epoch or self._state.mode != "agent":
+            self._resume_epoch = None
+            self._state.confirm_native_manual()
+        elif not self._ports.operation_stopped() and self._ports.client_connected():
+            self._mode_task = asyncio.create_task(self._restore_agent(epoch, self._stop_generation))
+
+    async def _restore_agent(self, epoch: str, generation: int) -> None:
+        """Reopen input for fresh prompts. The interrupted turn stays retired."""
+        try:
+            assert self._native_mode_rpc is not None
+            if generation != self._stop_generation or self._ports.operation_stopped():
+                return
+            if epoch != self._state.epoch or not self._ports.client_connected():
+                return
+            accepted = await self._native_mode_rpc.call("ar_agent_set_manual", False, timeout=2)
+            if generation != self._stop_generation:
+                return  # A newer Stop owns the compensating pause.
+            if epoch != self._state.epoch:
+                self.stop_agent()
+            elif self._ports.operation_stopped() or not self._ports.client_connected():
+                self.stop_agent(preserve_mode=True)
+            elif accepted:
+                self._resume_epoch = None
+                self.broadcast(force=True)
+        except Exception:
+            logger.exception("Native agent recovery could not be confirmed")
+            if generation == self._stop_generation:
+                self.stop_agent(preserve_mode=True)
+        finally:
+            self._finish_mode_task()
+            self._ports.broadcast_state()
+
     def _finish_mode_task(self) -> None:
         self._mode_task = None
+        self._state.set_agent_busy(not self._ports.agent_idle())
         if (self._agent_stop_requested and not self._closed and self._agent_stop_task is None
                 and self._ports.agent_control() is not None):
             self._agent_stop_task = asyncio.create_task(self._stop_native_agent())
@@ -188,6 +234,7 @@ class InteractionController:
     async def _poll_interaction(self) -> None:
         while True:
             self._state.poll()
+            self._recover_agent()
             self.drain_retirements()
             self.broadcast()
             await asyncio.sleep(0.05)
@@ -202,7 +249,6 @@ class InteractionController:
     def drain_retirements(self) -> None:
         manipulation = self._ports.manipulation()
         for authority, reason in self._state.drain_retirements():
-            self._ports.previews().cancel(authority.client_id)
             self._native_sequences.pop(authority.lease_id, None)
             if authority.kind.startswith("manipulation_") and manipulation is not None:
                 manipulation.revoke(
@@ -229,6 +275,13 @@ class InteractionController:
         manipulation = self._ports.manipulation()
         self._state.poll()
         self.drain_retirements()
+        indicator = request.source_id == ROBOT_INDICATOR_SOURCE
+        if (
+            indicator and request.action in {"acquire", "takeover"}
+            and not self._ports.capabilities().supports_navigation(NAV_JOYSTICK)
+        ):
+            self._interaction_reply(request, client_id, "rejected", "navigation_unavailable")
+            return
         if request.action == "cancel_navigation":
             previous = self._state.preflight(client_id, request)
             if previous is not None:
@@ -251,11 +304,11 @@ class InteractionController:
             capabilities = self._ports.capabilities()
             if (
                 not capabilities.supports(CapabilityName.AGENT)
-                or not capabilities.supports_navigation(NAV_GOAL)
+                or (not indicator and not capabilities.supports_navigation(NAV_GOAL))
             ):
                 self._interaction_reply(request, client_id, "rejected", "navigation_unavailable")
                 return
-            if self.mode_task is not None or self._native_mode_uncertain:
+            if self.mode_task is not None or self.native_mode_uncertain:
                 self._interaction_reply(request, client_id, "busy", "robot_busy")
                 return
             previous = self._state.reserve_takeover(client_id, request)
@@ -290,7 +343,7 @@ class InteractionController:
             self._mode_task = asyncio.create_task(self._change_native_mode(request, client_id))
             return
         if request.action == "acquire" and (
-            self.mode_task is not None or self._native_mode_uncertain
+            self.mode_task is not None or self.native_mode_uncertain
         ):
             self._interaction_reply(request, client_id, "busy", "robot_busy")
             return
@@ -324,9 +377,15 @@ class InteractionController:
             }
         else:
             previous_target = self._state.target
+            previous_authority = self._state.authority
             result = self._state.handle(
                 client_id, request, commit=self._ports.commit_target, commit_map=self._ports.commit_map
             )
+            # A committed or in-flight goal may temporarily have no visible projection.
+            # Fence it once on grant, even if the user never sends a nonzero sample.
+            if previous_authority is None and self._state.indicator_held:
+                self._ports.stop_navigation()
+                self._ports.broadcast_state()
             self._reconcile_manipulation_authority(request, result, previous_target, manipulation)
             reply = result.wire()
         accepted_sample = reply.get("status") == "accepted" and request.action in {
@@ -515,7 +574,6 @@ class InteractionController:
             logger.exception("Native robot mode transition failed")
             self._interaction_reply(request, client_id, "rejected", "native_mode_failed")
         finally:
-            self._state.set_agent_busy(not self._ports.agent_idle())
             self._finish_mode_task()
 
     def authorize_native(
@@ -544,28 +602,6 @@ class InteractionController:
             or not self._ports.capabilities().supports_navigation(NAV_GOAL)
         ):
             return
-        if msg.preview:
-            if not self._state.authorized(
-                client_id, msg.epoch, msg.lease_id, kind="navigation_planning"
-            ):
-                self.drain_retirements()
-                return
-            authority = self._state.authority
-            if authority is not None and authority.source_id == NAVIGATION_MAP_SOURCE:
-                return
-            target = self._state.target
-            if target is None:
-                return
-            self._ports.previews().request(
-                replace(
-                    msg,
-                    position=target.position,
-                    orientation=target.orientation,
-                    target_revision=target.revision,
-                ),
-                client_id,
-            )
-            return
         if not self.authorize_native(client_id, msg, "live"):
             return
         target = self._state.target
@@ -573,25 +609,6 @@ class InteractionController:
             self._ports.submit_goal(
                 replace(msg, position=target.position, orientation=target.orientation)
             )
-
-    async def observe_preview(self, client_id: str, request: NavGoalRequest, frame: object) -> None:
-        # The worker may complete after release, expiry, handover or aim changes.
-        if self._closed or not isinstance(frame, NavGoalFrame):
-            return
-        if request.epoch is None or request.lease_id is None or request.target_revision is None:
-            return
-        generation = self._spatial_generation
-        body = await self._ports.prepare_outbound(navigation_payload(frame))
-        if (not self._closed and generation == self._spatial_generation
-                and self._state.set_preview(
-            body,
-            epoch=request.epoch,
-            lease_id=request.lease_id,
-            target_revision=request.target_revision,
-            source_position=request.position,
-            source_orientation=request.orientation,
-        )):
-            self.broadcast()
 
     def observe_manipulation_snapshot(self, snapshot: dict[str, Any]) -> None:
         self._state.observe_manipulation_snapshot(snapshot)

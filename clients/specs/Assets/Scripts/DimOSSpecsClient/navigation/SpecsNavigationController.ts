@@ -1,26 +1,27 @@
 import type { ReadonlyFacts } from "DimOSARClient.lspkg/Scripts/DimOSARClient/ClientContracts";
 import type { ClientTrackingOrigin as MutableClientTrackingOrigin } from "DimOSARClient.lspkg/Scripts/DimOSARClient/localization/ClientTracking";
-import { requestNavGoal, requestNavCancel } from "DimOSARClient.lspkg/Scripts/DimOSARClient/navigation/NavigationCommands";
-import { type NavFlash, deriveNavigationPresentation, NavigationInteraction, type Placement, NavigationPreviewCoordinator } from "DimOSARClient.lspkg/Scripts/DimOSARClient/navigation/NavigationInteraction";
-
+import { requestNavGoal, requestNavCancel, sphereRayPoint, type JoystickNavigationController } from "DimOSARClient.lspkg/Scripts/DimOSARClient/navigation/NavigationCommands";
+import { type NavFlash, deriveNavigationPresentation, NavigationInteraction, type Placement } from "DimOSARClient.lspkg/Scripts/DimOSARClient/navigation/NavigationInteraction";
 
 import type { ARModuleSession, ARModuleSessionState } from "DimOSARClient.lspkg/Scripts/DimOSARClient/websocket/ARModuleSession";
 import type { Vec3, YawPose } from "DimOSARClient.lspkg/Scripts/DimOSARClient/ClientContracts";
 import type { RobotPresenter } from "../presentation/RobotPresenter";
 import { clientTrackingToSpecsPoint, clientTrackingToSpecsYawPose, specsToClientTrackingPoint, specsToClientTrackingYawPose } from "../utilities/SpecsCoordinates";
 import { NavGoalMarker } from "./NavGoalMarker";
-import { NavigationMarkerRenderer } from "./SpecsNavigationRenderer";
+
 import { InteractionManager } from "SpectaclesInteractionKit.lspkg/Core/InteractionManager/InteractionManager";
-import { InteractorInputType, type Interactor } from "SpectaclesInteractionKit.lspkg/Core/Interactor/Interactor";
-import { worldMarkerHover } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/WorldPresentation";
+import type { RobotMarkerApplyInput } from "DimOSARClient.lspkg/Scripts/DimOSARClient/robot/RobotPresentation";
+import { CursorControllerProvider } from "SpectaclesInteractionKit.lspkg/Providers/CursorControllerProvider/CursorControllerProvider";
+import { HandInputData } from "SpectaclesInteractionKit.lspkg/Providers/HandInputData/HandInputData";
+import { InteractorInputType, TargetingMode, type Interactor } from "SpectaclesInteractionKit.lspkg/Core/Interactor/Interactor";
+import { FLOOR_MARKER_STYLE, worldMarkerHover } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/WorldPresentation";
 
 type ClientTrackingOrigin = ReadonlyFacts<MutableClientTrackingOrigin>;
 
 export class SpecsNavigationController {
   readonly interaction: NavigationInteraction;
   private marker: NavGoalMarker | null = null;
-  private draftMarker: NavGoalMarker | null = null;
-  private readonly probes = new Map<string, NavigationMarkerRenderer>();
+
   private readonly dragPlanes = new Map<string, { plane: DragPlacementPlane; filter: SpecsDragPosition; offset: vec3 | null; time: number }>();
   private readonly floor = new SpecsFloorReference();
   private surveyRemaining = 0;
@@ -41,7 +42,7 @@ export class SpecsNavigationController {
   }) {
     deps.deviceTracking.worldOptions.enableWorldMeshesTracking = false;
     this.interaction = new NavigationInteraction({ sendGoal: pose => requestNavGoal(deps.session, pose),
-      cancel: () => requestNavCancel(deps.session) }, new NavigationPreviewCoordinator(deps.session), 1 / 0.08, deps.session.collaboration);
+      cancel: () => requestNavCancel(deps.session) }, 1 / 0.08, deps.session.collaboration);
   }
 
   isArmed(): boolean {
@@ -52,23 +53,18 @@ export class SpecsNavigationController {
   currentPose(): { position: vec3; rotation: quat } | null {
     if (!this.isArmed()) return null;
     const s = this.interaction.snapshot();
-    return trackingToSpecs(s.dragging ? s : s.draft ?? s.activeGoal.pose ?? s);
+    return trackingToSpecs(s.dragging ? s : s.activeGoal.pose ?? s);
   }
   activePath() { return this.interaction.activePath(); }
-  previewPath() { return this.interaction.previewPath(); }
-  isAiming(): boolean { return this.interaction.isAiming(); }
+
   circleBounds() { return this.marker?.circleBounds(); }
-  draftCircleBounds() { return this.draftMarker?.circleBounds(); }
-  circleOpacity(): number { return this.marker?.circleOpacity() ?? 0.35; }
+
+  circleOpacity(): number { return this.marker?.circleOpacity() ?? FLOOR_MARKER_STYLE.idleOpacity; }
   setViewportHeight(height: number): void { this.viewportHeight = height; }
-  setSelected(selected: boolean): void {
-    if (this.interaction.snapshot().selected === selected) return;
-    this.interaction.setSelected(selected);
-    if (!selected) { this.dragPlanes.clear(); this.setMeshTracking(false); }
-  }
+
   setHovered(hovered: boolean): void { this.hovered = hovered; }
   isMarkerAttachedToRobot(): boolean { return this.interaction.snapshot().attachedToRobot; }
-  ownsDraft(sourceId: string): boolean { return this.interaction.ownsDraft(sourceId); }
+
   setInputEnabled(enabled: boolean): void {
     if (!enabled && this.inputEnabled) { this.cancelDrag(); this.setMeshTracking(false); }
     this.inputEnabled = enabled;
@@ -77,7 +73,7 @@ export class SpecsNavigationController {
   cancelDrag(): void { this.directSource = null; this.dragPlanes.clear(); this.interaction.cancelDrag(); this.render(0); }
   cancelSource(sourceId: string): void {
     if (this.directSource === sourceId) this.cancelDrag();
-    this.clearAim(sourceId);
+
   }
   tick(deltaS: number): void {
     this.floor.advance(deltaS); this.deps.robotPresenter.setFloorHeight?.(this.floor.heightCm);
@@ -106,81 +102,60 @@ export class SpecsNavigationController {
   dispose(): void {
     this.dragPlanes.clear();
     this.setMeshTracking(false);
-    this.interaction.dispose(); this.marker?.destroy(); this.draftMarker?.destroy();
-    for (const probe of this.probes.values()) probe.destroy(); this.probes.clear();
+    this.interaction.dispose(); this.marker?.destroy();
+
   }
   ownsMarkerTarget(object: SceneObject): boolean {
-    return this.marker?.ownsDragTarget(object) === true || this.draftMarker?.ownsDragTarget(object) === true;
+    return this.marker?.ownsDragTarget(object) === true;
   }
 
   ownsPriorityTarget(object: SceneObject): boolean {
-    return this.marker?.ownsInteractionTarget(object) === true || this.draftMarker?.ownsInteractionTarget(object) === true;
+    return this.marker?.ownsInteractionTarget(object) === true;
   }
 
-  aim(sourceId: string, from: vec3, direction: vec3): void {
-    const state = this.interaction.snapshot();
-    if (!this.inputEnabled || !state.selected || !state.visible) { this.clearAim(sourceId); return; }
-    this.interaction.aim(getTime(), this.place(sourceId, from, direction, true), sourceId);
-  }
-  clearAim(sourceId: string): void { this.interaction.clearAim(sourceId); this.dragPlanes.delete(sourceId); }
-  hold(sourceId: string, from: vec3, direction: vec3, fromMarker: boolean): void {
-    if (!this.inputEnabled || !this.isArmed()) return;
-    const selected = this.interaction.snapshot().selected;
-    if (fromMarker || !selected) {
-      if (!fromMarker || this.directSource !== null && this.directSource !== sourceId) return;
-      this.directSource = sourceId;
-    }
-    const placement = this.place(sourceId, from, direction, !fromMarker);
-    if (!placement && (this.directSource === sourceId || this.interaction.ownsDraft(sourceId))) return;
-    this.interaction.hold(getTime(), placement, fromMarker, sourceId);
+  hold(sourceId: string, from: vec3, direction: vec3): void {
+    if (!this.inputEnabled || !this.isArmed() || this.directSource !== null && this.directSource !== sourceId) return;
+    this.directSource = sourceId;
+    const placement = this.place(sourceId, from, direction);
+    if (placement) this.interaction.hold(getTime(), placement, sourceId);
+
   }
   release(sourceId: string, from: vec3, direction: vec3): void {
-    if (!this.inputEnabled || this.directSource !== null && this.directSource !== sourceId) return;
-    const selected = this.interaction.snapshot().selected;
-    if (!selected && this.directSource !== sourceId) return;
-    const displayed = this.directSource === sourceId ? this.dragPlanes.get(sourceId)?.filter.position() : null;
+    if (!this.inputEnabled || this.directSource !== sourceId) return;
+
+    const displayed = this.dragPlanes.get(sourceId)?.filter.position();
     const placement = displayed ? { position: specsToClientTrackingPoint([displayed.x, displayed.y, displayed.z]), blocked: false } :
-      this.place(sourceId, from, direction, this.directSource === null && selected);
+      this.place(sourceId, from, direction);
     this.interaction.release(getTime(), placement, sourceId);
     this.dragPlanes.delete(sourceId);
     this.directSource = null;
   }
 
-  private place(sourceId: string, from: vec3, direction: vec3, floorAim: boolean): Placement {
+  private place(sourceId: string, from: vec3, direction: vec3): Placement {
     const length = direction.length;
     if (![from.x, from.y, from.z, direction.x, direction.y, direction.z, length].every(Number.isFinite) || length < 0.001) return null;
-    const to = from.add(direction.uniformScale((floorAim ? 500 : 2000) / length));
+    const to = from.add(direction.uniformScale(2000 / length));
     this.lastMeshUseAt = getTime(); this.setMeshTracking(true);
     const raw = this.deps.deviceTracking.raycastWorldMesh(from, to).filter(hit => !this.deps.robotPresenter.containsBodyPoint?.(hit.position));
-    if (!floorAim) {
-      const time = getTime();
-      let drag = this.dragPlanes.get(sourceId);
-      if (!drag) {
-        const pose = this.currentPose();
-        if (!pose) return null;
-        drag = { plane: new DragPlacementPlane(pose.position), filter: new SpecsDragPosition(pose.position), offset: null, time };
-        this.dragPlanes.set(sourceId, drag);
-      }
-      const placed = drag.plane.solve(from, direction, raw, time - drag.time, this.floor.heightCm ?? drag.filter.position().y, this.deps.cameraObject.getTransform().getWorldPosition());
-      if (placed && placed.distance(from) <= 2000 && drag.offset === null) {
-        const initial = drag.filter.position();
-        drag.offset = new vec3(initial.x - placed.x, 0, initial.z - placed.z);
-      }
-      const target = placed && drag.offset ? placed.add(drag.offset) : null;
-      const p = target && target.distance(from) <= 2000 ? drag.filter.update(target, time - drag.time) : null;
-      drag.time = time;
-      return p && [p.x, p.y, p.z].every(Number.isFinite) && p.distance(from) <= 2000 ? { position: specsToClientTrackingPoint([p.x, p.y, p.z]), blocked: false } : null;
+
+    const time = getTime();
+    let drag = this.dragPlanes.get(sourceId);
+    if (!drag) {
+      const pose = this.currentPose();
+      if (!pose) return null;
+      drag = { plane: new DragPlacementPlane(pose.position), filter: new SpecsDragPosition(pose.position), offset: null, time };
+      this.dragPlanes.set(sourceId, drag);
     }
-    const floorY = this.floor.heightCm ?? this.deps.robotPresenter.floorWorldY();
-    if (floorY === null) return null;
-    const first = raw[0];
-    if (direction.y >= -0.0001 || first && (first.position.distance(from) > 500 || first.position.sub(from).dot(direction) <= 0 ||
-      first.normal.length < 0.0001 || first.normal.y / first.normal.length < Math.cos(Math.PI / 9) ||
-      Math.abs(first.position.y - floorY) > 18)) return null;
-    const t = (floorY - from.y) / direction.y;
-    const p = from.add(direction.uniformScale(t));
-    if (t < 0 || p.distance(from) > 500) return null;
-    return { position: specsToClientTrackingPoint([p.x, p.y, p.z]), blocked: false };
+    const placed = drag.plane.solve(from, direction, raw, time - drag.time, this.floor.heightCm ?? drag.filter.position().y, this.deps.cameraObject.getTransform().getWorldPosition());
+    if (placed && placed.distance(from) <= 2000 && drag.offset === null) {
+      const initial = drag.filter.position();
+      drag.offset = new vec3(initial.x - placed.x, 0, initial.z - placed.z);
+    }
+    const target = placed && drag.offset ? placed.add(drag.offset) : null;
+    const p = target && target.distance(from) <= 2000 ? drag.filter.update(target, time - drag.time) : null;
+    drag.time = time;
+    return p && [p.x, p.y, p.z].every(Number.isFinite) && p.distance(from) <= 2000 ? { position: specsToClientTrackingPoint([p.x, p.y, p.z]), blocked: false } : null;
+
   }
 
   /** Five bounded floor samples after localization; no always-on room scanning. */
@@ -217,8 +192,8 @@ export class SpecsNavigationController {
   private render(deltaS: number): void {
     const state = this.interaction.snapshot();
     if (!state.visible || state.attachedToRobot && this.floor.heightCm === null) {
-      this.marker?.hide(); this.draftMarker?.hide();
-      for (const probe of this.probes.values()) probe.hide(); return;
+      this.marker?.hide(); return;
+
     }
     if (!this.marker) this.marker = this.createMarker("NavigationTargetMarker");
     // Execution feedback may arrive between streamed drag goals. Keep the
@@ -229,30 +204,11 @@ export class SpecsNavigationController {
     if (frame.mainVisible) this.marker.show(); else this.marker.hide();
     this.marker.setDragEnabled(this.inputEnabled && !frame.flash && !frame.blocked);
     this.marker.setCancelVisible(frame.cancelVisible, true, frame.confirmationId);
-    this.marker.applyWorldStyle({ selected: frame.selected, blocked: frame.blocked, hovered: this.hovered,
-      dragging: frame.dragging, following: frame.following, aiming: false, cancelVisible: frame.cancelVisible,
+    this.marker.applyWorldStyle({ blocked: frame.blocked, hovered: this.hovered,
+      dragging: frame.dragging, following: frame.following, cancelVisible: frame.cancelVisible,
       flash: frame.flash, feedbackProgress: frame.feedbackProgress }, deltaS, this.viewportHeight);
     this.marker.orientViewer(this.deps.cameraObject.getTransform().getWorldPosition());
-    const opacity = this.marker.circleOpacity();
-    if (frame.draftVisible && frame.draftPose) {
-      if (!this.draftMarker) this.draftMarker = this.createMarker("NavigationDraftMarker");
-      const draft = trackingToSpecs(frame.draftPose);
-      this.draftMarker.setPose(draft.position, draft.rotation); this.draftMarker.show();
-      this.draftMarker.setDragEnabled(false); this.draftMarker.setCancelVisible(false);
-      this.draftMarker.applyWorldStyle({ selected: true, dragging: frame.draftHeld, following: false,
-        aiming: true, blocked: state.blocked, flash: null, feedbackProgress: 0, opacity }, deltaS, this.viewportHeight);
-    } else this.draftMarker?.hide();
-    const ids = new Set(frame.probes.map(p => p.sourceId));
-    for (const [id, probe] of this.probes) if (!ids.has(id)) { probe.destroy(); this.probes.delete(id); }
-    for (const probe of frame.probes) {
-      let renderer = this.probes.get(probe.sourceId);
-      if (!renderer) { renderer = new NavigationMarkerRenderer(this.deps.parent, 6, true); this.probes.set(probe.sourceId, renderer); }
-      renderer.root.getTransform().setWorldScale(vec3.one());
-      const p = clientTrackingToSpecsPoint(probe.position);
-      renderer.root.getTransform().setWorldPosition(new vec3(...p)); renderer.show();
-      renderer.apply({ selected: true, dragging: false, following: false, aiming: true, flash: null,
-        feedbackProgress: 0, opacity }, deltaS, this.viewportHeight);
-    }
+
   }
 }
 function trackingToSpecs(pose: { position: Readonly<Vec3>; orientation: Readonly<import("DimOSARClient.lspkg/Scripts/DimOSARClient/ClientContracts").Quat> }) {
@@ -339,88 +295,176 @@ export class SpecsDragPosition {
 export interface NavigationInputPort {
   ownsMarkerTarget(object: SceneObject): boolean;
   isMarkerAttachedToRobot(): boolean;
-  ownsDraft(sourceId: string): boolean;
+
   setHovered(hovered: boolean): void;
-  clearAim(sourceId: string): void;
+
   cancelSource(sourceId: string): void;
   cancelDrag(): void;
-  aim(sourceId: string, from: vec3, direction: vec3): void;
-  hold(sourceId: string, from: vec3, direction: vec3, fromMarker: boolean): void;
+
+  hold(sourceId: string, from: vec3, direction: vec3): void;
   release(sourceId: string, from: vec3, direction: vec3): void;
 }
 
-type NavigationHand = Pick<Interactor, "inputType" | "startPoint" | "direction" | "isActive" | "currentInteractable" | "isTriggering">;
+type NavigationHand = Pick<Interactor, "inputType" | "startPoint" | "direction" | "isActive" | "currentInteractable" | "isTriggering"> &
+  Partial<Pick<Interactor, "targetHitPosition" | "activeTargetingMode">> & { isTracking?(): boolean };
+
+type SphereCapture = {
+  source: NavigationHand;
+  target: SceneObject;
+  reach: number | null;
+  cursor: { cursorPosition: vec3 | null } | null;
+};
+
+function physicalPoint(source: NavigationHand, from: vec3, direction: vec3, reach: number | null): Vec3 | null {
+  if (reach !== null) return sphereRayPoint(specsToClientTrackingPoint([from.x, from.y, from.z]),
+    specsToClientTrackingPoint([direction.x, direction.y, direction.z]), reach);
+  const hand = HandInputData.getInstance().getHand(source.inputType === InteractorInputType.LeftHand ? "left" : "right");
+  // Finger closure alone must never issue a motion command.
+  const wrist = hand.wrist?.position;
+  if (!hand.isTracked() || !wrist) return null;
+  const point: Vec3 = [wrist.x, wrist.y, wrist.z];
+  return point.every(Number.isFinite) ? specsToClientTrackingPoint(point) : null;
+}
 
 /** SIK owns targeting. This adapter captures each accepted navigation gesture until release. */
 export class SpecsNavigationInput {
-  private readonly gestures = new Map<string, { held: boolean; accepted: boolean; fromMarker: boolean; fromRobot: boolean }>();
+  private readonly gestures = new Map<string, { held: boolean; accepted: boolean; fromRobot: boolean }>();
   private readonly cancelledUntilRelease = new Set<string>();
+  private sphere: SphereCapture | null = null;
+  get sphereCaptured(): boolean { return this.sphere !== null; }
+
   constructor(private readonly navigation: NavigationInputPort, private readonly robot?: {
     ownsTarget(object: SceneObject): boolean; setHovered(value: boolean): void;
-  }, private readonly readInteractors?: () => readonly NavigationHand[]) {}
+    ownsSphere?(object: SceneObject): boolean;
+    setSphereControl?(enabled: boolean, scale: number): void;
+  }, private readonly readInteractors?: () => readonly NavigationHand[],
+    private readonly joystick?: JoystickNavigationController) {}
 
-  tick(navigationEnabled = true, robotEnabled = true): void {
+  /** Laser presentation follows odometry, independently of the physical ray sample. */
+  spherePointer(): { id: number; point: vec3 } | null {
+    if (!this.sphere?.cursor) return null;
+    const point = this.sphere.target.getTransform().getWorldPosition();
+    this.sphere.cursor.cursorPosition = point;
+    return { id: this.sphere.source.inputType, point };
+  }
+
+  private endSphere(): void {
+    if (!this.sphere) return;
+    if (this.sphere.cursor) this.sphere.cursor.cursorPosition = null;
+    this.cancelledUntilRelease.add(String(this.sphere.source.inputType));
+    this.sphere = null;
+    this.joystick?.endSphere();
+  }
+
+  private beginSphere(source: NavigationHand, target: SceneObject, from: vec3, direction: vec3): void {
+    if (!this.joystick || this.sphere || source.activeTargetingMode === TargetingMode.Poke) return;
+    const direct = source.activeTargetingMode === TargetingMode.Direct;
+    const hit = source.targetHitPosition;
+    if (source.inputType === InteractorInputType.Mouse && !direct && !hit) return;
+    const reach = source.inputType === InteractorInputType.Mouse ? from.distance(hit ?? from) * 0.01 : null;
+    const point = physicalPoint(source, from, direction, reach);
+    if (!point || !this.joystick.beginSphere(point)) return;
+    const cursor = direct ? null : CursorControllerProvider.getInstance().getCursorByInteractor(source as Interactor);
+    this.sphere = { source, target, reach, cursor: cursor ?? null };
+  }
+
+  tick(navigationEnabled = true, robotEnabled = true, input?: RobotMarkerApplyInput, dt = 0): void {
+    if (this.joystick && input) {
+      this.joystick.applyMarker(input, dt);
+      const supported = input.mode === "localizedOdom" && input.view.capabilities?.navigation.nav_joystick.available === true;
+      this.robot?.setSphereControl?.(supported, this.joystick.sphereScale);
+      if (!navigationEnabled || !this.joystick.sphereActive) this.endSphere();
+    }
+    let sphereHovered = false;
     const manager = InteractionManager.getInstance();
     const mask = InteractorInputType.BothHands | (global.deviceInfoSystem.isEditor() ? InteractorInputType.Mouse : 0);
     const seen = new Set<string>();
     let robotHovered = false;
     let markerHovered = false;
-    for (const hand of this.readInteractors?.() ?? manager.getInteractorsByType(mask)) {
+    const hands: readonly NavigationHand[] = this.readInteractors?.() ?? manager.getInteractorsByType(mask);
+    for (const hand of hands) {
       const id = String(hand.inputType); seen.add(id);
-      const previous = this.gestures.get(id) ?? { held: false, accepted: false, fromMarker: false, fromRobot: false };
+      const previous = this.gestures.get(id) ?? { held: false, accepted: false, fromRobot: false };
       const from = hand.startPoint, direction = hand.direction;
-      if (!hand.isActive() || !from || !direction) {
-        this.navigation.clearAim(id);
+      if (!hand.isActive() || hand.isTracking?.() === false || !from || !direction ||
+          ![from.x, from.y, from.z, direction.x, direction.y, direction.z].every(Number.isFinite)) {
+        if (this.sphere && String(this.sphere.source.inputType) === id) this.endSphere();
+
         if (previous.held) this.cancelledUntilRelease.add(id);
         if (previous.accepted) this.navigation.cancelSource(id);
         this.gestures.delete(id); continue;
       }
       const target = hand.currentInteractable?.getSceneObject();
       const fromMarker = target ? navigationEnabled && this.navigation.ownsMarkerTarget(target) : false;
-      const fromRobot = Boolean(target && robotEnabled && this.robot?.ownsTarget(target));
+      const fromSphere = Boolean(target && robotEnabled && this.robot?.ownsSphere?.(target));
+      const fromRobot = Boolean(target && !fromSphere && robotEnabled && this.robot?.ownsTarget(target));
       const held = hand.isTriggering;
+      if (this.sphere && String(this.sphere.source.inputType) === id) {
+        if (!held || this.sphere.source !== hand) this.endSphere();
+        else {
+          const point = physicalPoint(hand, from, direction, this.sphere.reach);
+          if (point) this.joystick?.dragSphere(getTime(), point);
+          if (!point || !this.joystick?.sphereActive) this.endSphere();
+        }
+      }
       if (!held) this.cancelledUntilRelease.delete(id);
       const hoverEligible = !this.cancelledUntilRelease.has(id);
+      sphereHovered ||= navigationEnabled && hoverEligible && fromSphere;
+      if (navigationEnabled && hoverEligible && fromSphere && target && held && !previous.held) {
+        this.beginSphere(hand, target, from, direction);
+      }
+      if (this.sphere) {
+        if (previous.accepted) this.navigation.cancelSource(id);
+        this.gestures.set(id, { held, accepted: false, fromRobot: false });
+        continue;
+      }
       markerHovered ||= hoverEligible && fromMarker;
       // A robot press belongs to selection, not navigation. Preserve its hover
       // through the press so deselection does not collapse and reopen the box.
-      robotHovered ||= (hoverEligible || previous.fromRobot) && fromRobot && !this.navigation.ownsDraft(id);
+      robotHovered ||= (hoverEligible || previous.fromRobot) && fromRobot;
       if (!navigationEnabled) {
-        this.navigation.clearAim(id);
+
         if (previous.accepted) this.navigation.cancelSource(id);
         if (held) this.cancelledUntilRelease.add(id);
         this.gestures.delete(id); continue;
       }
-      // A captured marker drag or the owner's draft may cross the robot collider.
+      // A captured marker drag may cross the robot collider.
       // Other targets (including UI and walls) still consume the gesture.
-      const ownedRobot = fromRobot && (this.navigation.ownsDraft(id) || previous.accepted && previous.fromMarker);
+      const ownedRobot = (fromRobot || fromSphere) && previous.accepted;
       const unobstructed = !target || fromMarker || ownedRobot === true;
-      let accepted = held && !previous.held ? unobstructed : previous.accepted;
+      let accepted = held && !previous.held ? fromMarker : previous.accepted;
       if (!unobstructed || this.cancelledUntilRelease.has(id)) {
         if (previous.accepted) this.navigation.cancelSource(id);
-        this.navigation.clearAim(id);
+
         if (held) this.cancelledUntilRelease.add(id);
         accepted = false;
       }
-      // Release the captured gesture before returning to idle aim. Unselected
-      // idle aim clears navigation state, including an unfinished direct drag.
-      if (unobstructed && !held && !previous.accepted && !this.cancelledUntilRelease.has(id)) this.navigation.aim(id, from, direction);
-      else if (!held && !previous.accepted) this.navigation.clearAim(id);
-      if (held && accepted) this.navigation.hold(id, from, direction, previous.held ? previous.fromMarker : fromMarker);
-      if (!held && previous.held && previous.accepted) this.navigation.release(id, from, direction);
-      this.gestures.set(id, { held, accepted: held && accepted, fromMarker: previous.held ? previous.fromMarker : fromMarker,
+
+      if (held && accepted) this.navigation.hold(id, from, direction);
+      if (!held && previous.held && accepted) this.navigation.release(id, from, direction);
+      this.gestures.set(id, { held, accepted: held && accepted,
         fromRobot: previous.held ? previous.fromRobot : held && fromRobot && hoverEligible });
     }
+    if (this.sphere && !seen.has(String(this.sphere.source.inputType))) this.endSphere();
+    this.joystick?.hoverSphere(sphereHovered);
     const linked = navigationEnabled && robotEnabled && this.navigation.isMarkerAttachedToRobot();
     const hover = worldMarkerHover(linked, robotHovered, markerHovered);
     this.robot?.setHovered(hover.robot); this.navigation.setHovered(hover.marker);
     for (const [id, gesture] of this.gestures) if (!seen.has(id)) {
-      this.navigation.clearAim(id);
+
       if (gesture.accepted) this.navigation.cancelSource(id);
       if (gesture.held) this.cancelledUntilRelease.add(id);
       this.gestures.delete(id);
     }
   }
 
-  reset(): void { this.gestures.clear(); this.cancelledUntilRelease.clear(); this.navigation.cancelDrag(); this.navigation.setHovered(false); this.robot?.setHovered(false); }
+  reset(): void {
+    this.endSphere();
+    this.joystick?.hoverSphere(false);
+    for (const [id, gesture] of this.gestures) if (gesture.held) this.cancelledUntilRelease.add(id);
+    this.gestures.clear();
+    this.navigation.cancelDrag();
+    this.navigation.setHovered(false);
+    this.robot?.setHovered(false);
+  }
 }

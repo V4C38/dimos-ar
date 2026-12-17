@@ -1,3 +1,4 @@
+import { setMockHands } from "../mocks/HandInputData";
 import { afterEach, expect, it, vi } from "vitest";
 import { SpecsNavigationMapInput } from "../../Assets/Scripts/DimOSSpecsClient/navigation/SpecsNavigationMapInput";
 import { SpecsMapGesture } from "../../Assets/Scripts/DimOSSpecsClient/navigation/SpecsMapGesture";
@@ -23,15 +24,21 @@ function setup() {
     odom_reference_id: "odom", shared_frame_id: "shared", map_odom_rotation: [0, 0, 0, 1], source_generation: 1,
     origin: [-10, -10], resolution: 1, width: 20, height: 20, robot: [0, 0, 0], target: null,
     cells: { length: 400, costAt: () => 0, copyDisplayBytes: () => {} }, heights: [], route: [] };
-  gesture.open(); gesture.update(snapshot, true, true);
+  gesture.open(); gesture.update(snapshot, true);
   const hands: any[] = [];
   const dataRoot: any = { ...root };
-  const input = new SpecsNavigationMapInput(root, dataRoot, gesture, () => hands);
+  const wrist: { side: "left" | "right" | null } = { side: null };
+  const control = (name: string) => {
+    const sceneObject = scene.createSceneObject(name);
+    return { sceneObject, button: { interactable: sceneObject.createComponent("Interactable") } };
+  };
+  const controls = { compass: control("NavigationMapCompassHit"), follow: control("NavigationMapFollowHit") };
+  const input = new SpecsNavigationMapInput(root, dataRoot, gesture, controls, () => hands, () => wrist.side);
   const hand = (id: number, target: string) => ({ inputType: id, startPoint: new vec3(0, 10, 0), direction: new vec3(0, -1, 0),
     isActive: () => true, isTriggering: false, targetHitPosition: null, currentTrigger: InteractorTriggerType.Poke,
     activeTargetingMode: TargetingMode.Poke,
     currentInteractable: { getSceneObject: () => targets.get(target) } });
-  return { input, gesture, ports, root, dataRoot, targets, hands, hand, snapshot };
+  return { input, gesture, ports, root, dataRoot, targets, hands, hand, snapshot, wrist };
 }
 afterEach(() => vi.unstubAllGlobals());
 
@@ -96,6 +103,46 @@ it("reports an active map press before the gesture poll captures it", () => {
   h.root.isEnabledInHierarchy = false; expect(h.input.isCapturingOrPressed()).toBe(false);
 });
 
+it.each([
+  ["NavigationMapFaceHit", TargetingMode.Indirect, InteractorTriggerType.Pinch],
+  ["NavigationMapCompassHit", TargetingMode.Poke, InteractorTriggerType.Poke],
+  ["NavigationMapFollowHit", TargetingMode.Poke, InteractorTriggerType.Poke],
+  ["NavigationMapResizeRightHit", TargetingMode.Direct, InteractorTriggerType.Pinch],
+  ["NavigationMapRobotHit", TargetingMode.Direct, InteractorTriggerType.Pinch],
+] as const)("blocks the attached hand at %s and lets the opposite hand tap the face", (target, mode, trigger) => {
+  const h = setup(), attached = h.hand(InteractorInputType.LeftHand, target);
+  const other = h.hand(InteractorInputType.RightHand, "NavigationMapFaceHit");
+  h.wrist.side = "left"; h.hands.push(attached, other);
+  attached.activeTargetingMode = mode; attached.currentTrigger = trigger;
+  attached.targetHitPosition = new vec3(0, 0, 0); attached.isTriggering = true;
+  expect(h.input.isCapturingOrPressed()).toBe(false);
+  h.input.tick(1, .016, 0);
+  expect(h.gesture.active).toBe(false);
+  other.isTriggering = true; h.input.tick(1.05, .016, 0);
+  expect(h.gesture.owner).toBe(String(other.inputType));
+  attached.isTriggering = false; other.isTriggering = false; h.input.tick(1.1, .016, 0);
+  expect(h.ports.submit).toHaveBeenCalledOnce();
+  expect(h.gesture.compassEnabled).toBe(true);
+  expect(h.gesture.viewport.followingRobot).toBe(true);
+});
+
+it("cancels a held map tap when its owner becomes the following wrist", () => {
+  const h = setup(), hand = h.hand(InteractorInputType.RightHand, "NavigationMapFaceHit");
+  h.hands.push(hand);
+  hand.isTriggering = true; h.input.tick(1, .016, 0);
+  expect(h.gesture.active).toBe(true);
+  h.wrist.side = "right"; h.input.tick(1.05, .016, 0);
+  expect(h.gesture.active).toBe(false);
+  expect(h.ports.cancelPending).toHaveBeenCalledOnce();
+  h.wrist.side = null; h.input.tick(1.1, .016, 0);
+  expect(h.gesture.active).toBe(false);
+  hand.isTriggering = false; h.input.tick(1.15, .016, 0);
+  expect(h.ports.submit).not.toHaveBeenCalled();
+  hand.isTriggering = true; h.input.tick(2, .016, 0);
+  hand.isTriggering = false; h.input.tick(2.1, .016, 0);
+  expect(h.ports.submit).toHaveBeenCalledOnce();
+});
+
 it("cancels a captured SIK gesture when tracking disappears or the map closes", () => {
   const h = setup(), hand = h.hand(1, "NavigationMapFaceHit"); h.hands.push(hand);
   hand.isTriggering = true; h.input.tick(1, 0.016, 0); h.hands.length = 0; h.input.tick(1.1, 0.016, 0);
@@ -110,7 +157,13 @@ it("transfers a two-hand zoom without emitting a goal on either release", () => 
   const h = setup(), a = h.hand(1, "NavigationMapFaceHit"), b = h.hand(2, "NavigationMapFaceHit");
   a.startPoint = new vec3(-4, 10, 0); b.startPoint = new vec3(4, 10, 0); h.hands.push(a, b);
   a.isTriggering = true; h.input.tick(1, 0.016, 0);
+  h.wrist.side = "right";
   b.isTriggering = true; h.input.tick(1.05, 0.016, 0);
+  expect(h.gesture.secondOwner).toBeNull();
+  h.wrist.side = null; h.input.tick(1.06, 0.016, 0);
+  expect(h.gesture.secondOwner).toBeNull();
+  b.isTriggering = false; h.input.tick(1.07, 0.016, 0);
+  b.isTriggering = true; h.input.tick(1.08, 0.016, 0);
   expect(h.gesture.secondOwner).toBe("2");
   b.startPoint = new vec3(8, 10, 0); h.input.tick(1.1, 0.016, 0);
   expect(h.gesture.viewport.radiusM).toBeLessThan(4);
@@ -127,8 +180,9 @@ it("measures two-hand scaling in the fixed dock frame even as the map rotates", 
   const beginScale = vi.spyOn(h.gesture, "beginScale"), holdScale = vi.spyOn(h.gesture, "holdScale");
   a.isTriggering = true; h.input.tick(1, 0.016, 0);
   b.isTriggering = true; h.input.tick(1.1, 0.016, 0);
-  expect(beginScale).toHaveBeenCalledWith("2", [0.02, 0], [0.04, 0]);
-  expect(holdScale).toHaveBeenLastCalledWith([0.02, 0], [0.04, 0]);
+  expect(beginScale).toHaveBeenCalledWith("2", [0.02, 0], [0.04, 0], "face");
+  expect(holdScale).toHaveBeenCalledOnce();
+  expect(holdScale).toHaveBeenLastCalledWith([0.02, 0], [0.04, 0], 0.016);
   point.mockRestore();
 });
 
@@ -182,4 +236,41 @@ it("toggles compass and follow after finger targeting disappears on withdrawal",
     expect(value()).toBe(false);
   }
   expect(h.ports.submit).not.toHaveBeenCalled();
+});
+
+it("uses the pinch midpoint for single and paired rim grips even without a pointing ray", () => {
+  const h = setup();
+  const tracked = (x: number) => ({
+    isTracked: () => true, isFacingCamera: () => true, getPalmPitchAngle: () => 0,
+    indexTip: { position: new vec3(x + 1, -3, 0) }, thumbTip: { position: new vec3(x - 1, -3, 0) },
+  });
+  const point = (left: number, right: number) => {
+    setMockHands({ left: tracked(left), right: tracked(right) });
+    h.input.tick(1, 0, 0);
+  };
+  const grip = (id: number, name: string) => ({
+    ...h.hand(id, name), currentTrigger: InteractorTriggerType.Pinch,
+    activeTargetingMode: TargetingMode.Direct, isTriggering: true, direction: null,
+  });
+  const right = grip(InteractorInputType.RightHand, "NavigationMapResizeRightHit");
+  const left = grip(InteractorInputType.LeftHand, "NavigationMapResizeLeftHit");
+  h.hands.push(right);
+  point(-12, 12);
+  point(-12, 15);
+  expect(h.gesture.diameterM).toBeCloseTo(.28);
+  h.hands.push(left);
+  point(-15, 15);
+  point(-18, 18);
+  expect(h.gesture.diameterM).toBeCloseTo(.34);
+  right.isTriggering = false;
+  point(-18, 18);
+  point(-31, 18);
+  expect(h.gesture.diameterM).toBeCloseTo(.42);
+  point(-30, 18);
+  expect(h.gesture.diameterM).toBeCloseTo(.40);
+  left.isTriggering = false;
+  point(-30, 18);
+  expect(h.gesture.active).toBe(false);
+  expect(h.ports.submit).not.toHaveBeenCalled();
+  setMockHands({});
 });

@@ -7,8 +7,8 @@ import { EMPTY_RAY_LENGTH_M } from "./input/WebXRInteraction";
 import { reportBrowserError, reportDiagnostic } from "./diagnostics/Diagnostics";
 import { HMD_OPTIONS, parseHmdId, profileForHmd } from "./localization/HmdCalibration";
 
-
-import { browserRecognition, browserSynthesis } from "./agent/BrowserSpeechAdapters";
+import { browserMicrophone, browserSynthesis } from "./agent/BrowserSpeechAdapters";
+import { StreamingRecognition } from "@dimos-ar-client/agent/AgentDraftSession";
 import { BrowserMicrophonePermission } from "./agent/BrowserMicrophonePermission";
 import { DimOSWebXRClient } from "./DimOSWebXRClient";
 
@@ -135,15 +135,14 @@ async function boot(): Promise<void> {
       transport: new BrowserWebSocketTransport({ url }),
       clock: new BrowserClientClock(),
       camera,
-      recognitionFactory: session => browserRecognition({
-        available: () => session.view().hello?.speech_transcription === true,
-        availabilityError: () => session.view().hello?.speech_transcription_reason ?? null,
-        transcribe: (data, mime, progress) => session.transcribeSpeech(data, mime, progress),
-      }),
-      synthesis: browserSynthesis(),
+      recognitionFactory: session => new StreamingRecognition(session, browserMicrophone()),
+      synthesisFactory: browserSynthesis,
     });
     const microphoneStatus = document.getElementById("microphone-status");
+    let lastMicrophoneState: BrowserMicrophonePermission["state"] | undefined;
     const renderMicrophone = () => {
+      if (microphone.state === "granted" && lastMicrophoneState !== "granted") client.speech.retry();
+      lastMicrophoneState = microphone.state;
       if (!microphoneStatus) return;
       microphoneStatus.textContent = microphone.error ?? (microphone.state === "requesting"
         ? "Allow microphone access in the browser prompt…"

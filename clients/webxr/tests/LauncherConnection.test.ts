@@ -12,7 +12,7 @@ import { logConsole } from "../../../launcher/app/static/log-console.mjs";
 const metadata = {
   blueprints: [
     { id: "unitree_go2_ar", robot: "unitree_go2", cli: "go2", label: "Go2", description: "Go2 navigation", agent: false, manipulation: false },
-    { id: "openyam_ar_planner", robot: "openyam", cli: "arm", label: "Arm", description: "Arm manipulation", agent: false, manipulation: true },
+    { id: "openyam_ar_teleop", robot: "openyam", cli: "dimos-ar.openyam-ar-teleop", label: "openyam-ar-teleop", description: "Arm manipulation", agent: false, manipulation: true },
   ],
   log_levels: ["INFO", "ERROR"], log_level: "INFO",
 };
@@ -67,7 +67,7 @@ it("keeps dimOS install collapsed when switching to a blueprint with missing pla
   const blueprint = element("blueprintSelect") as HTMLSelectElement;
   const install = element("installBanner") as HTMLDetailsElement;
   await vi.waitFor(() => expect(blueprint.options).toHaveLength(2));
-  blueprint.value = "openyam_ar_planner";
+  blueprint.value = "openyam_ar_teleop";
   blueprint.dispatchEvent(new Event("change"));
   await vi.waitFor(() => expect(install.classList.contains("needs-setup")).toBe(true));
   expect(install.open).toBe(false);

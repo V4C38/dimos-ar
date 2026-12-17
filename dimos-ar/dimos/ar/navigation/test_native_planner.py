@@ -4,18 +4,28 @@ import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
+import pytest
 from reactivex import Subject
 
 from dimos.ar.navigation.native_planner import ARGlobalPlanner
+from dimos.msgs.geometry_msgs.Pose import Pose
 from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
+from dimos.msgs.geometry_msgs.Twist import Twist
+from dimos.msgs.nav_msgs.OccupancyGrid import OccupancyGrid
+from dimos.msgs.nav_msgs.Path import Path
 from dimos.navigation.base import NavigationState
 from dimos.navigation.go2.replanning_a_star.global_planner import GlobalPlanner
+from dimos.navigation.go2.replanning_a_star.local_planner import LocalPlanner
 from test_support.module import MockRPC
 
 
 def test_terminal_carries_goal_identity_captured_at_native_origin():
-    planner = object.__new__(ARGlobalPlanner)
-    planner._lock = threading.RLock()
+    emitted = []
+    planner = ARGlobalPlanner(
+        lambda stamp, phase: emitted.append((stamp, phase)),
+        robot_width=0.4, robot_rotation_diameter=0.6,
+    )
     planner._current_goal = PoseStamped(ts=123, position=[1, 0, 0])
     planner._local_planner = SimpleNamespace(
         get_state=lambda: NavigationState.IDLE, stop_planning=Mock()
@@ -24,8 +34,6 @@ def test_terminal_carries_goal_identity_captured_at_native_origin():
     planner._replan_limiter = SimpleNamespace(reset=Mock())
     planner.path = Subject()
     planner.goal_reached = Subject()
-    emitted = []
-    planner._ar_emit_status = lambda stamp, phase: emitted.append((stamp, phase))
     planner.cancel_goal(arrived=True)
     assert emitted == [(123, "succeeded")]
     planner._current_goal = PoseStamped(ts=456, position=[2, 0, 0])
@@ -55,12 +63,7 @@ def test_native_accept_and_plan_are_serialized_under_same_lock(monkeypatch):
 def test_stop_tombstone_rejects_delayed_goal_then_accepts_new_goal(monkeypatch):
     from dimos.ar.navigation import native_planner
 
-    planner = object.__new__(ARGlobalPlanner)
-    planner._lock = threading.RLock()
-    planner._current_goal = None
-    planner._ar_latest_goal_ts = float("-inf")
-    planner._ar_stopped_at = float("-inf")
-    planner._ar_emit_status = Mock()
+    planner = ARGlobalPlanner(Mock(), robot_width=0.4, robot_rotation_diameter=0.6)
     accepted = []
     monkeypatch.setattr(
         GlobalPlanner, "handle_goal_request", lambda self, goal: accepted.append(goal)
@@ -213,13 +216,9 @@ def takeover_planner(monkeypatch):
     module._ar_fence = NavigationControlFence()
     module._ar_stop_write_failed = False
     module._emit_stop_velocity = Mock()
-    planner = object.__new__(ARGlobalPlanner)
-    planner._lock = threading.RLock()
-    planner._ar_latest_goal_ts = float("-inf")
-    planner._ar_stopped_at = float("-inf")
-    planner._ar_control_fence = module._ar_fence
-    planner._current_goal = None
-    planner._ar_emit_status = Mock()
+    planner = ARGlobalPlanner(
+        Mock(), robot_width=0.4, robot_rotation_diameter=0.6, control_fence=module._ar_fence
+    )
     module._planner = planner
     monkeypatch.setattr(GlobalPlanner, "handle_goal_request", lambda self, goal:
                         setattr(self, "_current_goal", goal))
@@ -275,3 +274,96 @@ def test_takeover_fences_planning_before_waiting_and_rejects_uncertain_stop(monk
     assert module.ar_navigation_agent_manual(True, 0)
     assert module._planner._current_goal is None
     assert module.ar_navigation_agent_manual(False, 0)
+
+
+def test_short_goal_already_within_native_tolerances_resolves_without_a_path(monkeypatch):
+    emit = Mock()
+    planner = ARGlobalPlanner(emit, robot_width=0.4, robot_rotation_diameter=0.6)
+    planner.handle_odom(PoseStamped(position=[0, 0, 0.6]))
+    assert planner.handle_goal_request(PoseStamped(ts=100, position=[0.1, 0, 0]))
+    assert planner.is_goal_reached()
+    assert planner._current_goal is None
+    assert [call.args for call in emit.call_args_list] == [(100, "accepted"), (100, "succeeded")]
+    native_plan = Mock()
+    monkeypatch.setattr(GlobalPlanner, "_plan_path", native_plan)
+    turn = PoseStamped(ts=101, position=[0.1, 0, 0], orientation=[0, 0, 1, 0])
+    assert planner.handle_goal_request(turn)
+    assert planner._current_goal is turn
+    native_plan.assert_called_once()
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_retired_final_rotation_cannot_clear_replacement_or_kill_monitor(monkeypatch, replace):
+    entered, finish, arrived = threading.Event(), threading.Event(), threading.Event()
+    statuses = []
+    velocities = []
+
+    def emit(stamp, phase):
+        statuses.append((stamp, phase))
+        if (stamp, phase) == (100, "succeeded"):
+            arrived.set()
+
+    planner = ARGlobalPlanner(emit, robot_width=0.4, robot_rotation_diameter=0.6)
+    planner.cmd_vel.subscribe(velocities.append)
+    planner.handle_global_costmap(OccupancyGrid(
+        grid=np.zeros((80, 80), dtype=np.int8), resolution=0.05,
+        origin=Pose(position=[-2, -2, 0]),
+    ))
+    planner.handle_odom(PoseStamped(position=[0, 0, 0.6]))
+    first = PoseStamped(ts=100, position=[0.3, 0, 0])
+    next_goal = PoseStamped(ts=101, position=[0.9, 0, 0])
+
+    # Force the local worker to reach its (map-snapped) endpoint first.
+    def find_path(self, goal, robot_pos):
+        endpoint = [0.15, 0, 0] if self._current_goal is first else [0.9, 0, 0]
+        return Path(poses=[PoseStamped(position=[0, 0, 0]), PoseStamped(position=endpoint)])
+
+    native_rotate = LocalPlanner._compute_final_rotation
+    rotated = Mock()
+
+    def pause_final_rotation(worker):
+        entered.set()
+        assert finish.wait(3)
+        rotated(native_rotate(worker))
+        worker.cmd_vel.on_next(Twist(linear=[123, 0, 0]))
+        worker.stopped_navigating.on_next("error")
+        return Twist()
+
+    monkeypatch.setattr(ARGlobalPlanner, "_find_wide_path", find_path)
+    monkeypatch.setattr(LocalPlanner, "_compute_final_rotation", pause_final_rotation)
+    planner.start()
+    worker_thread = None
+    try:
+        assert planner.handle_goal_request(first)
+        worker_thread = planner._local_planner._thread
+        assert entered.wait(2)
+        if replace:
+            with planner._lock:
+                # Queue a stop the monitor has not consumed, then replace its path.
+                planner._local_planner.stopped_navigating.on_next("obstacle_found")
+                assert planner._replan_reason == "obstacle_found"
+                assert planner.handle_goal_request(next_goal)
+                assert planner._replan_reason is None
+                assert planner._current_goal is next_goal
+        else:
+            planner.handle_odom(PoseStamped(position=[0.3, 0, 0]))
+            assert arrived.wait(2)
+            assert planner._current_goal is None
+        finish.set()
+        worker_thread.join(2)
+        assert not worker_thread.is_alive()
+        rotated.assert_called_once()
+        assert all(twist.linear.x != 123 for twist in velocities)
+        with planner._lock:
+            assert planner._replan_reason is None
+            assert planner._thread.is_alive()
+            if replace:
+                assert planner._current_goal is next_goal
+            else:
+                assert planner.handle_goal_request(next_goal)
+        assert (101, "accepted") in statuses
+    finally:
+        finish.set()
+        planner.stop()
+        if worker_thread is not None:
+            worker_thread.join(2)

@@ -28,7 +28,7 @@ class Socket {
     motion_busy: false,
     following_tail: null,
     type: "interaction_state", epoch: "fixture-robot", revision: 0,
-    mode: "manual", authority: null, preview: null, active_goal: null };
+    mode: "manual", authority: null, active_goal: null };
   send(value: string | Uint8Array) {
     this.sent.push(value);
     if (typeof value !== "string") return;
@@ -53,12 +53,9 @@ class Socket {
         sequence: command.sequence ?? -1, sample_ts: 10 }];
       if (shared.authority && command.sequence !== undefined) shared.authority.sequence = command.sequence;
       if (["cancel", "cancel_acquire", "confirm", "release"].includes(command.action)) {
-        if (command.action === "release" && shared.authority?.kind === "navigation_planning") shared.authority.held = false;
-        else {
-          if (shared.authority?.kind === "joystick") this.nativeJoystick.push({ linear: [0,0,0], angular: [0,0,0] });
-          shared.authority = null;
-          if (shared.targets[0] && ["confirm", "release"].includes(command.action)) shared.targets[0].phase = "committed";
-        }
+        if (shared.authority?.kind === "joystick") this.nativeJoystick.push({ linear: [0,0,0], angular: [0,0,0] });
+        shared.authority = null;
+        if (shared.targets[0] && ["confirm", "release"].includes(command.action)) shared.targets[0].phase = "committed";
       }
       shared.revision++;
     }
@@ -76,10 +73,10 @@ class Socket {
   open() { this.readyState = 1; this.onopen?.(new Event("open")); }
   receive(message: object) {
     if (["pose", "nav_goal", "interaction_state", "agent_skill", "presence_state", "manipulation_state"].includes(String((message as {type?: string}).type))) message = { ...message, shared_frame_id: "fixture-map" };
-    const goal = message as { type?: string; preview?: boolean };
+    const goal = message as { type?: string };
     if (goal.type === "nav_goal") {
       this.interaction = { ...this.interaction, revision: this.interaction.revision + 1,
-        [goal.preview ? "preview" : "active_goal"]: message };
+        active_goal: message as InteractionState["active_goal"] };
       message = this.interaction;
     }
     if (["pose", "nav_goal", "interaction_state", "agent_skill", "presence_state", "manipulation_state"].includes(String((message as {type?: string}).type))) message = { ...message, shared_frame_id: "fixture-map" };
@@ -104,7 +101,7 @@ const hello: Hello = {
     object_detection: { available: false, reason: "No detector" },
     lidar: { available: true, reason: null }, localization: { available: true, reason: null },
     estop: { available: true, reason: null }, agent: { available: true, reason: null },
-    navigation: { available: true, reason: null, nav_goal: { preview: false, available: true, reason: null }, nav_joystick: { available: true, reason: null }, nav_map: { available: false, reason: "Map unavailable" } },
+    navigation: { available: true, reason: null, nav_goal: { available: true, reason: null }, nav_joystick: { available: true, reason: null }, nav_map: { available: false, reason: "Map unavailable" } },
   },
 };
 const state: State = {
@@ -173,7 +170,7 @@ describe("WebXR complete ARModule session", () => {
     socket.receive(request);
     expect(f.camera.media.getUserMedia).not.toHaveBeenCalled();
     f.client.ui.nextSetup();
-    expect(f.client.ui.snapshot().captureText).toContain("Scanning");
+    expect(f.client.ui.snapshot().captureText).toContain("Capturing image");
     expect(socket.commands("localization_start_request")).toHaveLength(0);
     await f.camera.source.waitUntilOpen();
     f.tick(); await settle(); f.camera.emit(); await settle();
@@ -269,7 +266,7 @@ describe("WebXR complete ARModule session", () => {
     const ribbon = f.client.route.object.getObjectByName("Executing route ribbon") as THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>;
     expect(ribbon.visible).toBe(true);
     expect(ribbon.material.color.getHex()).toBe(0xffffff);
-    expect(ribbon.material.opacity).toBe(0.85);
+    expect(ribbon.material.opacity).toBe(0.95);
     socket.receive({ type: "nav_goal", ts: 12, path_poses: [] });
     socket.receive({ ...state, nav: { state: "resolved", outcome: "succeeded" } });
     expect(f.client.navigation.flash()).toBe("succeeded");
@@ -322,18 +319,23 @@ describe("WebXR complete ARModule session", () => {
     expect(f.client.session.view().connection).toBe("connecting");
   });
 
-  it("allows skipping connection and animates all three scanning phases", () => {
+  it("allows skipping connection", () => {
     const skipped = fixture();
     skipped.client.ui.nextSetup(); skipped.client.ui.nextSetup();
     expect(skipped.client.ui.setupCompleted).toBe(true);
     expect(skipped.client.session.view().connection).toBe("disconnected");
-    const scanning = fixture(); const socket = scanning.connect(); scanning.client.ui.nextSetup(); socket.receive(request);
-    const phases = new Set<string>();
-    for (let i = 0; i < 3; i++) {
-      scanning.tick(); phases.add(scanning.client.ui.snapshot().captureText.split("\n")[0]);
-      scanning.advance(0.5);
-    }
-    expect(phases).toEqual(new Set(["Scanning .", "Scanning ..", "Scanning ..."]));
+  });
+
+  it("shows frame counts and elapsed detection time in setup", async () => {
+    const f = fixture();
+    const socket = f.connect(); f.client.ui.nextSetup(); socket.receive(request);
+    expect(f.client.ui.snapshot().captureText).toBe("Capturing image 0/1");
+    expect(f.client.ui.snapshot().wizardCardTitle).toBe("Capturing image 0/1");
+    await f.camera.source.waitUntilOpen();
+    f.tick(); await settle(); f.camera.emit(); await settle();
+    f.advance(0.4); f.tick();
+    expect(f.client.ui.snapshot().captureText).toBe("Detecting tag · 0.4s");
+    expect(f.client.ui.snapshot().wizardCardTitle).toBe("Detecting tag · 0.4s");
   });
 
   it("retries handshake through the existing session and restores post-setup settings", () => {
@@ -357,7 +359,7 @@ it("records only a held draft after skipped alignment and sends only on confirma
   f.client.ui.setOperatingMode("agent"); f.client.ui.menuOpen = true; f.tick();
   expect(f.client.originStore.hasTrackingOrigin).toBe(false);
   expect(f.client.speech.beginRecording()).toBe(true);
-  expect(f.client.isRobotSelected()).toBe(true);
+  expect(f.client.isRobotSelected()).toBe(false);
   onText("go forward", false); f.client.speech.endRecording();
   expect(socket.commands("user_message_request")).toHaveLength(0);
   expect(f.client.speech.submitTyped(f.client.speech.snapshot().prompt)).toBe(true);
@@ -369,6 +371,78 @@ it("records only a held draft after skipped alignment and sends only on confirma
   f.client.ui.setOperatingMode("manual"); f.tick(); expect(f.client.speech.beginRecording()).toBe(false);
   f.client.suspend(); expect(f.client.isRobotSelected()).toBe(false);
   f.client.restartSetup(); expect(f.client.speech.snapshot().status).toBe("Off");
+});
+
+it("retries selected capture, keeps it through menu and gesture release, and retires it on tracking loss", () => {
+  const starts: Parameters<RecognitionPort["start"]>[] = [];
+  let playing = false;
+  const f = fixture({ start(...callbacks) { starts.push(callbacks); }, stop() {} }, {
+    get isPlaying() { return playing; },
+    speak() {},
+    stop() { playing = false; },
+  });
+  const socket = f.connect();
+  const armIndicator = vi.spyOn(f.client.manipulation.renderer.controlsView.baseLabel, "setAgentLabel");
+  const navIndicator = vi.spyOn(f.client.robot, "feedback");
+  f.client.ui.flow.finish();
+  f.client.ui.setOperatingMode("agent");
+  f.client.ui.menuOpen = true;
+  f.client.setRobotSelected(true);
+  f.tick();
+  expect(starts).toHaveLength(1);
+  starts[0][1]("Microphone permission denied");
+  f.tick();
+  expect(starts).toHaveLength(1);
+  f.client.speech.retry();
+  f.tick();
+  expect(starts).toHaveLength(2);
+  const [recognize, , , started] = starts[1];
+  started();
+  f.client.ui.menuOpen = false;
+  f.client.loseInput(true);
+  f.tick();
+  expect(f.client.speech.snapshot().status).toBe("Listening");
+  expect(armIndicator).toHaveBeenLastCalledWith("Agent listening");
+  expect(navIndicator.mock.lastCall?.[0]).toMatchObject({ agentLabel: "Agent listening", activity: "Idle" });
+  playing = true;
+  f.tick();
+  expect(armIndicator).toHaveBeenLastCalledWith("Agent responding");
+  expect(navIndicator.mock.lastCall?.[0]).toMatchObject({ agentLabel: "Agent responding", activity: "Idle" });
+  recognize("go home", true, true);
+  expect(socket.commands("user_message_request").at(-1)?.text).toBe("go home");
+  f.client.suspend();
+  recognize("late result", true, true);
+  f.tick();
+  expect(socket.commands("user_message_request")).toHaveLength(1);
+  expect(f.client.isRobotSelected()).toBe(false);
+  expect(armIndicator).toHaveBeenLastCalledWith("Agent idle");
+  expect(navIndicator.mock.lastCall?.[0].agentLabel).toBe("Agent idle");
+});
+
+it("prioritizes spoken stop over prompt delivery and interrupts reply audio", () => {
+  const starts: Parameters<RecognitionPort["start"]>[] = [];
+  const stopAudio = vi.fn();
+  const speak = vi.fn();
+  const f = fixture({ start(...callbacks) { starts.push(callbacks); callbacks[3](); }, stop() {} },
+    { speak, stop: stopAudio });
+  const socket = f.connect();
+  f.client.ui.flow.finish();
+  f.client.ui.setOperatingMode("agent");
+  f.client.setRobotSelected(true);
+  f.tick();
+  socket.receive({ type: "agent_message", text: "Beginning the task" });
+  f.tick();
+  expect(speak).toHaveBeenCalledOnce();
+  const [recognize] = starts[0];
+  recognize("stop now", false);
+  recognize("resume operation", true, true);
+  f.tick();
+  expect(socket.commands("estop_request")).toHaveLength(1);
+  expect(socket.commands("resume_operation_request")).toHaveLength(0);
+  expect(socket.commands("user_message_request")).toHaveLength(0);
+  expect(stopAudio).toHaveBeenCalled();
+  expect(starts).toHaveLength(1);
+  expect(f.client.speech.isListening()).toBe(false);
 });
 
 it("sends each emergency stop once immediately and keeps feedback pressed for 350ms", () => {
@@ -476,10 +550,9 @@ it("uses one activity derivation for the UI badge and robot through idle, recogn
   const feedback = vi.spyOn(f.client.robot, "feedback");
   f.client.ui.flow.finish(); f.client.ui.setOperatingMode("agent"); f.client.ui.menuOpen = true;
   f.client.setRobotSelected(true); f.tick();
-  expect(f.client.speech.snapshot().status).toBe("Ready");
+  expect(f.client.speech.snapshot().status).toBe("Listening");
   expect(f.client.ui.snapshot().activity).toBe("Idle");
   expect(feedback.mock.calls.at(-1)?.[0].activity).toBe("Idle");
-  expect(f.client.speech.beginRecording()).toBe(true); f.tick();
   expect(f.client.ui.snapshot().activity).toBe("Idle");
   expect(feedback.mock.calls.at(-1)?.[0].activity).toBe("Idle");
   f.client.speech.endRecording(true);
@@ -515,7 +588,7 @@ it("excludes the arm handle from ray picking while another client owns control",
     authority: { client_id: "other", source_id: "hand", acquisition_id: "other-grab",
       lease_id: "other-lease", kind: "manipulation_following", group_id: "arm",
       held: true, expires_at: 1000, sequence: 0 },
-     preview: null, active_goal: null,
+     active_goal: null,
   };
   const collider = f.client.manipulation.renderer.handle.collider;
   const intersections = () => {
@@ -532,7 +605,7 @@ it("excludes the arm handle from ray picking while another client owns control",
   expect(intersections().length).toBeGreaterThan(0);
 });
 
-it("reopens the localization wizard from an aligned runtime and restores its baseline when dismissed", () => {
+it.each(["Skip", "Back"])("restores the baseline and resumes scanning after wizard %s", action => {
   const f = fixture(), socket = f.connect();
   submitAlignment(f.client, 9); socket.result([1, 2, 3]);
   f.client.ui.flow.finish();
@@ -547,10 +620,70 @@ it("reopens the localization wizard from an aligned runtime and restores its bas
   expect(restart).toHaveBeenCalledOnce();
   socket.receive({ type: "localization_context", shared_frame_id: "vps", odom_reference_id: "fixture-odom", revision: 1,
     rebase: { previous_shared_frame_id: "fixture-map", position: [4, -3, .2], orientation: [0, 0, Math.SQRT1_2, Math.SQRT1_2] } });
-  f.client.ui.flow.finish(); f.tick();
+  if (action === "Skip") f.client.ui.nextSetup();
+  else {
+    f.client.ui.previousSetup();
+    expect(f.client.ui.wizardStep).toBe("connect");
+    f.client.ui.previousSetup();
+  }
+  f.tick();
   const restored = f.client.originStore.T_map_tracking;
   expect(restored?.shared_frame_id).toBe("vps");
   expect(restored?.position[0]).toBeCloseTo(2);
   expect(restored?.position[1]).toBeCloseTo(-2);
   expect(restored?.position[2]).toBeCloseTo(3.2);
+  expect(f.client.ui.setupCompleted).toBe(true);
+  expect(socket.commands("localization_start_request")).toHaveLength(1);
+  socket.receive({ ...request, capture_id: "runtime-scan" });
+  expect(f.client.episode.view().phase).toBe("capturing");
+});
+
+it("does not restore a manual localization baseline after the shared frame is reset", () => {
+  const f = fixture(), socket = f.connect();
+  submitAlignment(f.client, 9); socket.result([1, 2, 3]);
+  f.client.ui.completeSetup();
+  const resumeTracking = vi.spyOn(f.client.episode, "resumeTracking");
+
+  f.client.realign();
+  socket.receive({ type: "localization_context", shared_frame_id: "fixture-map",
+    odom_reference_id: "fixture-odom", revision: 1, reset: true });
+  f.client.ui.nextSetup(); f.tick();
+
+  expect(f.client.ui.setupCompleted).toBe(true);
+  expect(f.client.originStore.hasTrackingOrigin).toBe(false);
+  expect(resumeTracking).not.toHaveBeenCalled();
+});
+
+it.each(["manual", "agent"] as const)("keeps %s selected through review dismissal and successful realignment", mode => {
+  const f = fixture(), socket = f.connect();
+  submitAlignment(f.client, 9); socket.result();
+  f.client.ui.completeSetup();
+  if (mode === "agent") f.client.ui.setOperatingMode(mode);
+  const modeRequests = () => socket.commands("interaction_request").filter(command => command.action === "mode");
+  const before = modeRequests().length;
+
+  f.client.ui.requestAlignmentReview("tracking-loss");
+  f.client.ui.dismissAlignmentReview();
+  expect(f.client.ui.snapshot().operatingMode).toBe(mode);
+  f.client.ui.requestAlignmentReview("tracking-loss");
+  f.client.realign();
+  expect(f.client.ui.snapshot()).toMatchObject({ operatingMode: mode, setupCompleted: false });
+  submitAlignment(f.client, 11); socket.result([1, 2, 3]);
+  expect(f.client.originStore.T_map_tracking?.position).toEqual([1, 2, 3]);
+  expect(f.client.ui.snapshot()).toMatchObject({ operatingMode: mode, setupCompleted: true, alignmentReview: null });
+  expect(modeRequests()).toHaveLength(before);
+});
+
+it("a shared change to Agent never reuses a Manual selection to start listening", () => {
+  const start = vi.fn();
+  const f = fixture({ start, stop: vi.fn() });
+  const socket = f.connect();
+  f.client.ui.flow.finish();
+  f.client.setRobotSelected(true);
+  expect(f.client.isRobotSelected()).toBe(true);
+  socket.receive({ type: "interaction_state", epoch: "fixture-robot", revision: 100,
+    targets: [], motion_busy: false, following_tail: null, mode: "agent", authority: null, active_goal: null });
+  f.tick();
+  expect(f.client.isRobotSelected()).toBe(false);
+  expect(start).not.toHaveBeenCalled();
 });

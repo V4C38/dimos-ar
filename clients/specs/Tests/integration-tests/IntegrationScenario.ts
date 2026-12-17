@@ -2,10 +2,8 @@ import { integrationTestsEnabled } from "../Scripts/Integration Test Harness";
 import { runGoldenCase } from "./IntegrationGoldenCases";
 import { runRegressionCase } from "./IntegrationRegressionCases";
 // Hardware inputs are deterministic fixtures. Production state owners, SIK/SUK controls and renderers run unchanged.
-import { WORLD_DASH_STYLE } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/WorldPresentation";
 import { decodeLocalizationObservations,LIDAR_FOURCC } from "DimOSARClient.lspkg/Scripts/DimOSARClient/websocket/protocol";
 import { emitReviewEvent, findProductionRoot } from "./IntegrationHost";
-import { WorldMeshRenderer } from "../Scripts/DimOSSpecsClient/presentation/WorldMeshRenderer";
 import { WristMenuController } from "../Scripts/DimOSSpecsClient/presentation/WristMenuController";
 import { clientTrackingToSpecsPoint,specsToClientTrackingPoint } from "../Scripts/DimOSSpecsClient/utilities/SpecsCoordinates";
 import { IntegrationArmGolden } from "./IntegrationArmGolden";
@@ -43,6 +41,7 @@ export class ReviewScenario extends BaseScriptComponent {
   }[] = [];
   clock = 0;
   sent: any[] = [];
+  lastPromptAt = -Infinity;
   batches: any[] = [];
   captureTs = 0;
   captureFailure = false;
@@ -50,9 +49,10 @@ export class ReviewScenario extends BaseScriptComponent {
   move: ((progress: number) => void) | null = null;
   origin = [0, 0, 0];
   goal = [...CATALOG.fixtures.goal];
-  recognitionText: ((text: string, final: boolean) => void) | null = null;
+  recognitionText: ((text: string, final: boolean, boundary?: boolean) => void) | null = null;
   recognitionError: ((error: string) => void) | null = null;
   recognitionEnd: (() => void) | null = null;
+  synthesisStops = 0;
   caps: any;
   lidarState: any = { enabled: false, min_height_m: -10, max_height_m: 10, max_range_m: 5 };
   navState: any = { state: "idle", outcome: null };
@@ -79,22 +79,6 @@ export class ReviewScenario extends BaseScriptComponent {
     this.failed ||= !passed;
     this.emit({ type: "result", caseId, name, passed });
   }
-  /** Measure uploaded vertices after every authored transform, rather than trusting nominal radii. */
-  measuredCircleRadius(renderer: any): number {
-    const dashed = renderer.draftCircle?.object.enabled === true;
-    const circle = (dashed ? renderer.draftCircle : renderer.circle) as WorldMeshRenderer;
-    const vertices = circle.visual.mesh!.extractVerticesForAttribute("position");
-    const transform = circle.object.getTransform();
-    const center = transform.getWorldPosition(), matrix = transform.getWorldTransform();
-    let radius = 0;
-    for (let i = 0; i < vertices.length; i += 3) {
-      const point = matrix.multiplyPoint(new vec3(vertices[i], vertices[i + 1], vertices[i + 2]));
-      radius = Math.max(radius, Math.hypot(point.x - center.x, point.z - center.z));
-    }
-    // Adaptive stroke positions store the centerline; the shader adds half its physical width.
-    const scale = transform.getWorldScale();
-    return radius + (dashed ? WORLD_DASH_STYLE.widthM * 50 * Math.max(Math.abs(scale.x), Math.abs(scale.z)) : 0);
-  }
   after(delay: number, run: () => void): void { this.deferred.push({ at: this.clock + delay, run }); }
   later(delay: number, test: () => boolean, caseId = this.activeCase): void { this.after(delay, () => this.check(caseId, test(), caseId)); }
   wire(value: Record<string, unknown>): void { this.peer.send(value); }
@@ -120,7 +104,7 @@ export class ReviewScenario extends BaseScriptComponent {
       this.batches.push(decodeLocalizationObservations(data));
       if (this.autoLocalize) this.after(0.1, () => this.acceptLocalization());
     };
-    this.peer.onGoal = target => this.navigationGoal(target, false);
+    this.peer.onGoal = target => this.after(0.01, () => this.navigationGoal(target));
     this.peer.onNavigationCancel = () => this.state("idle", null);
     this.peer.onMapGoal = target => { this.mapGoal = target; if (this.mapRequest) this.peer.navigationMap(this.mapRequest, "native-fixture-odom", target.position); };
     this.cameraPosition = root.cameraObject.getTransform().getWorldPosition();
@@ -134,7 +118,7 @@ export class ReviewScenario extends BaseScriptComponent {
       manipulation: { available: false, reason: "No arm" },
       object_detection: { available: false, reason: "No detector" },
       lidar: available, localization: available, estop: available, agent: available,
-      navigation: { ...available, nav_goal: { ...available, preview: true }, nav_joystick: { available: false, reason: "Hand input only" }, nav_map: available } };
+      navigation: { ...available, nav_goal: { ...available }, nav_joystick: { available: false, reason: "Hand input only" }, nav_map: available } };
     root.transport.connect = () => { };
     root.transport.close = () => { };
     root.transport.createSibling = () => this.peer;
@@ -165,7 +149,13 @@ export class ReviewScenario extends BaseScriptComponent {
       stop: () => { this.recognitionText = null; }, finish: () => this.recognitionEnd?.(),
     };
     root.speechController.draft.snapshotValue.recognitionAvailable = true;
-    root.speechController.draft.deps.synthesis = { speak: (_text: string, end: () => void) => end(), stop: () => root.tts.stop() };
+    root.speechController.draft.deps.synthesis = {
+      speak: (_text: string, end: () => void) => end(),
+      stop: () => {
+        root.tts.stop();
+        this.synthesisStops++;
+      },
+    };
     const camera = root.cameraObject.getTransform(), desired = camera.getWorldPosition().add(camera.getWorldRotation().multiplyVec3(new vec3(15, -127, -300)));
     const position = specsToClientTrackingPoint([desired.x, desired.y, desired.z]);
     this.origin = position.map((v, i) => CATALOG.fixtures.pose[i] - v);
@@ -199,21 +189,21 @@ export class ReviewScenario extends BaseScriptComponent {
     }
     if (message.type === "localization_start_request")
       this.after(0.1, () => this.captureRequest());
-    if (message.type === "nav_goal_request") {
-      if (!message.preview || !this.peer.previewOwner(message)) throw new Error("Unfenced native fixture navigation command");
-      const target = this.peer.canonical();
-      if (target) this.after(0.1, () => this.navigationGoal(target, true, message.preview_id, message.lease_id));
+    if (message.type === "nav_goal_request" && !this.peer.authorizes(message)) {
+      throw new Error("Unfenced native fixture navigation command");
+    }
+    if (message.type === "user_message_request") {
+      this.lastPromptAt = getTime();
+      this.wire({ type: "agent_delivery", status: "accepted" });
+      this.after(0.05, () => this.wire({ type: "agent_message", text: CATALOG.fixtures.response }));
     }
   }
-  navigationGoal(target: any, preview: boolean, previewId?: string, leaseId?: string): void {
+  navigationGoal(target: any): void {
     const p = target.position, q = target.orientation, yaw = 2 * Math.atan2(q[2], q[3]);
+    this.goal = [...p];
     const path = [[...CATALOG.fixtures.pose.slice(0, 2), 0, 0], [(p[0] + 2) / 2, p[1] / 2, 0, yaw], [p[0], p[1], p[2], yaw]];
-    const goal = { type: "nav_goal", pose: [p[0], p[1], p[2], yaw], path_poses: path, ts: getTime(),
-      ...(preview ? { preview: true, preview_id: previewId } : {}) };
-    if (preview) this.peer.setPreview(goal, target, leaseId);
-    else this.peer.setGoal(goal);
-    this.wire(goal);
-    if (!preview) this.state("following_path", null);
+    this.wire({ type: "nav_goal", pose: [p[0], p[1], p[2], yaw], path_poses: path, ts: getTime() });
+    this.state("following_path", null);
   }
   ready(capabilities = this.caps, reconnect = false, providers: ("fiducial_marker" | "vps")[] = ["vps"]): void {
     const session = this.root.session;
@@ -224,6 +214,7 @@ export class ReviewScenario extends BaseScriptComponent {
     session.onTransportOpen();
     const request = [...this.sent].reverse().find(row => row.type === "hello_request");
     this.wire({ resume_token: "fixture-resume", type: "hello", shared_frame_id: "fixture-map", protocol_version: 2, bulk_url: "/bulk", bulk_token: "fixture-token", bulk_epoch: "fixture-epoch", client_id: "native-integration", odom_reference_id: "native-fixture-odom", time_sync: { ts_client: request.ts_client, ts_server: getTime() },
+      speech_transcription: capabilities.agent?.available === true,
       robot: { ...CATALOG.fixtures.robot, ...(capabilities.manipulation?.available ? { display_name: "OpenYAM" } : {}) }, capabilities, localization: { providers } });
     this.peer.reset();
     this.state("idle", null);
@@ -286,11 +277,21 @@ export class ReviewScenario extends BaseScriptComponent {
     this.root.uiPresenter.setupWizardController.hide();
     this.showMenu();
   }
+  aimMarker(offsetCm = 0): void {
+    const marker = this.root.navigationController.marker;
+    const target = marker.dragInteractable;
+    const center = marker.dragObject.getTransform().getWorldPosition();
+    const camera = this.root.cameraObject.getTransform();
+    const rotation = camera.getWorldRotation();
+    const from = camera.getWorldPosition().add(rotation.multiplyVec3(new vec3(offsetCm, 0, 0)));
+    const point = center.add(rotation.multiplyVec3(new vec3(offsetCm, 0, 0)));
+    this.input!.active = true;
+    this.input!.ray(from, point, target);
+  }
   startGoal(): void {
-    this.aim();
-    this.input!.start(null);
-    this.after(0.2, () => this.input!.end());
-    this.after(0.45, () => this.input!.start(null));
+    this.aimMarker();
+    this.input!.start();
+    this.after(0.2, () => this.aimMarker(25));
     this.after(0.65, () => this.input!.end());
   }
   tick(): void {
@@ -388,7 +389,7 @@ export class ReviewScenario extends BaseScriptComponent {
   } {
     if (id.startsWith("manipulation_") || id.startsWith("map_")) return { x: 0, y: 0, width: 1, height: 1 };
     const root = this.root, camera = root.cameraObject.getComponent("Component.Camera") as Camera;
-    const worldCases = new Set(["robot_hover", "robot_selected", "relocalization", "navigation_preview", "navigation_drag", "navigation_route", "robot_movement", "navigation_success", "navigation_cancelled", "world_marker"]);
+    const worldCases = new Set(["robot_hover", "robot_selected", "relocalization", "navigation_marker", "navigation_route", "robot_movement", "navigation_success", "navigation_cancelled", "world_marker"]);
     let points: vec3[] = [];
     if (worldCases.has(id)) {
       for (const p of [CATALOG.fixtures.pose, this.goal]) {

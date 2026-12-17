@@ -1,6 +1,6 @@
 import type { ReadonlyFacts } from "@dimos-ar-client/ClientContracts";
 import { ARM_VISUAL_STYLE } from "@dimos-ar-client/manipulation/ManipulationPresentation";
-import { NAVIGATION_OUTCOME_STYLE, strokeJoints2D, STROKE_JOIN_SEGMENTS, WORLD_DASH_STYLE, circleStrokeSegments, NAVIGATION_CANCEL_STYLE, navigationCancelReveal, NAVIGATION_PREVIEW_ARROW_STYLE, ROUTE_STYLE } from "@dimos-ar-client/presentation/WorldPresentation";
+import { NAVIGATION_OUTCOME_STYLE, strokeJoints2D, STROKE_JOIN_SEGMENTS, NAVIGATION_CANCEL_STYLE, navigationCancelReveal, ROUTE_STYLE } from "@dimos-ar-client/presentation/WorldPresentation";
 import * as THREE from "three";
 import { AdaptiveDashedLineRenderer } from "../presentation/AdaptiveDashedLineRenderer";
 import { NAV_FEEDBACK_ANIMATION_S, NAV_FEEDBACK_TIMING, type NavFlash } from "@dimos-ar-client/navigation/NavigationInteraction";
@@ -32,7 +32,6 @@ const CANCEL_DIAMETER_M = NAVIGATION_CANCEL_STYLE.diameterM;
 
 export class WebXRNavGoalView {
   readonly object: THREE.Group;
-  readonly probe = new THREE.Group();
   private readonly outcomeRing = new THREE.Mesh(new THREE.RingGeometry(GOAL_RADIUS_M - FLOOR_MARKER_STYLE.strokeM, GOAL_RADIUS_M, 128), markerMaterial());
   private readonly outcomeGlyph = new THREE.Group();
   private readonly outcomeJoin = new THREE.Mesh(new THREE.CircleGeometry(NAVIGATION_OUTCOME_STYLE.glyphWidthM / 2, STROKE_JOIN_SEGMENTS), markerMaterial());
@@ -53,15 +52,11 @@ export class WebXRNavGoalView {
 
   private readonly visuals = new THREE.Group();
   private readonly connectorRenderer = new AdaptiveDashedLineRenderer();
-  private readonly draftCircleRenderer = new AdaptiveDashedLineRenderer();
   private readonly connector = this.connectorRenderer.object;
-  private readonly probeStem = new AdaptiveDashedLineRenderer();
-  private readonly probeCircleRenderer = new AdaptiveDashedLineRenderer();
   private cancelRequested = false;
   private cancelProgress = 0;
   private cancelConfirmationId = 0;
 
-  private selected = false;
   private hovered = false;
   private dragging = false;
   private following = false;
@@ -69,15 +64,14 @@ export class WebXRNavGoalView {
   private visualScale = 1;
   private pulseTime = 0;
   private motion = 0;
-  private aiming = false;
   private flash: NavFlash | null = null;
   private blocked = false;
 
-  constructor(private readonly radiusM: number = GOAL_RADIUS_M) {
+  constructor() {
     this.object = new THREE.Group();
     this.object.name = "WebXRNavGoalView";
     this.discMaterial = new THREE.MeshBasicMaterial({ visible: false });
-    this.disc = new THREE.Mesh(new THREE.CylinderGeometry(this.radiusM + 0.0016, this.radiusM + 0.0016, 0.018, 48), this.discMaterial);
+    this.disc = new THREE.Mesh(new THREE.CylinderGeometry(GOAL_RADIUS_M + 0.0016, GOAL_RADIUS_M + 0.0016, 0.018, 48), this.discMaterial);
     this.disc.name = "Navigation hit surface";
     this.arrowMaterial = markerMaterial();
     const arrow = new THREE.Shape();
@@ -88,9 +82,9 @@ export class WebXRNavGoalView {
     this.arrow.name = "NavigationHeading";
     this.arrow.rotation.x = -Math.PI / 2;
     this.arrow.position.set(0, 0.023, 0);
-    this.arrow.scale.setScalar(1.3 * this.radiusM / GOAL_RADIUS_M);
+    this.arrow.scale.setScalar(1.3);
     this.ringMaterial = markerMaterial();
-    this.ring = new THREE.Mesh(new THREE.RingGeometry(this.radiusM - FLOOR_MARKER_STYLE.strokeM, this.radiusM, 128), this.ringMaterial);
+    this.ring = new THREE.Mesh(new THREE.RingGeometry(GOAL_RADIUS_M - FLOOR_MARKER_STYLE.strokeM, GOAL_RADIUS_M, 128), this.ringMaterial);
     this.ring.name = "NavigationCircle";
     this.ring.rotation.x = -Math.PI / 2;
     this.ring.position.y = 0.015;
@@ -124,9 +118,8 @@ export class WebXRNavGoalView {
     this.cancelRoot.visible = false;
 
     this.connector.name = "Navigation cancel connector";
-    this.draftCircleRenderer.object.name = "Navigation draft circle";
     this.connectorRenderer.setSegments([[0, 0.02, 0], [0, 0.275, 0]]);
-    this.connectorRenderer.setStyle(0.00275, 0.6);
+    this.connectorRenderer.setStyle(NAVIGATION_CANCEL_STYLE.connectorWidthM, NAVIGATION_CANCEL_STYLE.connectorOpacity);
     this.outcomeRing.name = "Navigation outcome ring";
     this.outcomeRing.rotation.x = -Math.PI / 2;
     this.outcomeRing.position.y = 0.016;
@@ -144,17 +137,7 @@ export class WebXRNavGoalView {
     this.outcomeJoin.raycast = () => {};
     this.outcomeGlyph.add(...this.outcomeStrokes, this.outcomeJoin);
     this.visuals.add(this.arrow, this.ring, this.outcomeRing, this.outcomeGlyph);
-    this.probe.name = "Navigation floor probe";
-    this.probeCircleRenderer.object.name = "Navigation probe circle";
-    this.probeCircleRenderer.setSegments(circleStrokeSegments(0.06 - WORLD_DASH_STYLE.widthM / 2), true);
-    this.probeCircleRenderer.setStyle(WORLD_DASH_STYLE.widthM, FLOOR_MARKER_STYLE.selectedOpacity);
-    this.probe.add(this.probeCircleRenderer.object);
-    this.probeStem.setSegments([[0, 0, 0], [0, 0.165, 0]]);
-    this.probeStem.setStyle(0.00275, 0.6);
-    this.probe.add(this.probeStem.object);
-    this.probe.traverse(node => { node.raycast = () => {}; });
-    this.probe.visible = false;
-    this.object.add(this.disc, this.visuals, this.cancelRoot, this.connector, this.draftCircleRenderer.object);
+    this.object.add(this.disc, this.visuals, this.cancelRoot, this.connector);
     this.object.visible = false;
     // Proximity uses the circular hit surface, not the decorative arrow/ring bounding boxes.
     this.arrow.userData.proximityTarget = this.ring.userData.proximityTarget = false;
@@ -172,7 +155,7 @@ export class WebXRNavGoalView {
 
   circleBounds(): { center: Vec3; radius: number } {
     const center = this.ring.getWorldPosition(new THREE.Vector3()).toArray() as Vec3;
-    return { center, radius: this.radiusM * this.ring.getWorldScale(new THREE.Vector3()).x };
+    return { center, radius: GOAL_RADIUS_M * this.ring.getWorldScale(new THREE.Vector3()).x };
   }
 
   pose(): { position: Vec3; orientation: Quat } {
@@ -199,23 +182,11 @@ export class WebXRNavGoalView {
   setInteraction(dragging: boolean, following: boolean): void { this.dragging = dragging; this.following = following; }
   setBlocked(blocked: boolean): void {
     this.blocked = blocked;
-    for (const target of [this.disc, this.arrow, this.ring]) target.userData.rayDisabled = blocked || this.aiming;
+    for (const target of [this.disc, this.arrow, this.ring]) target.userData.rayDisabled = blocked;
     this.applyStyle(0);
   }
   setHovered(hovered: boolean): void { this.hovered = hovered; }
-  setSelected(selected: boolean): void { this.selected = selected; }
-  setAiming(aiming: boolean): void {
-    this.aiming = aiming;
-    for (const mesh of [this.disc, this.arrow, this.ring]) mesh.userData.rayDisabled = aiming || this.blocked;
-  }
-
-  setProbe(position: Vec3 | null): void {
-    this.probe.visible = position !== null;
-    if (position) this.probe.position.fromArray(position);
-  }
-
   circleOpacity(): number { return this.opacity; }
-  setSharedOpacity(opacity: number): void { this.opacity = opacity; this.probeCircleRenderer.setStyle(WORLD_DASH_STYLE.widthM, opacity); this.setMarkerStyle(this.blocked ? ARM_VISUAL_STYLE.warningColor : MARKER_COLOR, opacity); }
 
   tick(deltaS: number): void {
     deltaS = Math.max(0, deltaS);
@@ -226,42 +197,32 @@ export class WebXRNavGoalView {
 
   private applyStyle(deltaS: number): void {
     const alpha = 1 - Math.exp(-32 * deltaS);
-    const moving = this.following && !this.dragging && !this.aiming && !this.flash;
+    const moving = this.following && !this.dragging && !this.flash;
     this.motion += ((moving ? 1 : 0) - this.motion) * alpha;
     this.pulseTime = (this.pulseTime + deltaS) % 1.2;
     const pulse = (1 - Math.cos(this.pulseTime / 1.2 * Math.PI * 2)) / 2;
     const opacity = this.flash ? 1 : this.dragging ? FLOOR_MARKER_STYLE.dragOpacity :
-      this.following ? 1 : this.selected || this.hovered ? FLOOR_MARKER_STYLE.selectedOpacity : IDLE_OPACITY;
+      this.following ? 1 : this.hovered ? FLOOR_MARKER_STYLE.selectedOpacity : IDLE_OPACITY;
     this.opacity += (opacity - this.opacity) * alpha;
-    const scale = this.radiusM < GOAL_RADIUS_M ? 1 : (this.selected ? 1.15 : 1) * (this.hovered ? 1.04 : 1);
+    const scale = this.hovered ? 1.04 : 1;
     this.visualScale += (scale - this.visualScale) * alpha;
     this.visuals.scale.setScalar(this.visualScale);
-    const arrowScale = 1.3 * this.radiusM / GOAL_RADIUS_M;
-    this.arrow.scale.set(arrowScale * (this.aiming ? NAVIGATION_PREVIEW_ARROW_STYLE.widthScale : 1), arrowScale, arrowScale);
-    this.disc.scale.setScalar(this.radiusM < GOAL_RADIUS_M ? 1 : this.selected ? 1.15 : 1);
     this.ring.scale.setScalar(1 + 0.04 * pulse * this.motion);
     this.arrow.position.z = -0.012 * pulse * this.motion;
-    // Keep the ring stroke physical even when selection/aim scales its radius.
-    this.probeCircleRenderer.setStyle(WORLD_DASH_STYLE.widthM, this.opacity);
-    const radius = this.radiusM;
+    // Keep the ring stroke physical as its radius scales.
     const strokeScale = this.visualScale * this.ring.scale.x;
     const positions = this.ring.geometry.getAttribute("position");
     for (let i = 0; i < 129; i++) {
       const angle = i / 128 * Math.PI * 2;
-      positions.setXYZ(i, Math.cos(angle) * (radius - FLOOR_MARKER_STYLE.strokeM / strokeScale), Math.sin(angle) * (radius - FLOOR_MARKER_STYLE.strokeM / strokeScale), 0);
+      positions.setXYZ(i, Math.cos(angle) * (GOAL_RADIUS_M - FLOOR_MARKER_STYLE.strokeM / strokeScale), Math.sin(angle) * (GOAL_RADIUS_M - FLOOR_MARKER_STYLE.strokeM / strokeScale), 0);
     }
     positions.needsUpdate = true;
-    // Keep dash length/gap in world metres instead of inheriting the marker's selection scale.
-    if (this.aiming) {
-      this.draftCircleRenderer.object.position.y = 0.015 * this.visualScale;
-      this.draftCircleRenderer.setSegments(circleStrokeSegments(radius * strokeScale - WORLD_DASH_STYLE.widthM / 2), true);
-    }
     this.setMarkerStyle(this.blocked ? ARM_VISUAL_STYLE.warningColor : MARKER_COLOR, this.opacity);
     this.applyFeedback();
   }
 
   setCancelVisible(visible: boolean, confirmationId = 0): void {
-    const requested = visible && this.object.visible && !this.aiming && !this.flash;
+    const requested = visible && this.object.visible && !this.flash;
     if (requested !== this.cancelRequested || confirmationId !== this.cancelConfirmationId) this.cancelProgress = 0;
     this.cancelConfirmationId = confirmationId;
     this.cancelRequested = requested;
@@ -313,8 +274,6 @@ export class WebXRNavGoalView {
   }
 
   private applyFeedback(): void {
-    this.ring.visible = !this.aiming || this.flash !== null;
-    this.draftCircleRenderer.object.visible = this.aiming && this.flash === null;
     this.outcomeRing.visible = this.flash !== null;
     this.arrow.visible = this.flash === null;
     this.outcomeStrokes.forEach(stroke => { stroke.visible = this.flash !== null; });
@@ -349,16 +308,8 @@ export class WebXRNavGoalView {
 
   dispose(): void {
     this.object.removeFromParent();
-    this.probe.removeFromParent();
-    this.probeStem.dispose();
-    this.probeCircleRenderer.dispose();
-    this.probe.traverse(node => {
-      if (node instanceof THREE.Mesh) { node.geometry.dispose(); (node.material as THREE.Material).dispose(); }
-      if (node instanceof THREE.InstancedMesh) node.dispose();
-    });
     for (const mesh of [this.outcomeRing, this.outcomeJoin, ...this.outcomeStrokes]) { mesh.geometry.dispose(); mesh.material.dispose(); }
     this.connectorRenderer.dispose();
-    this.draftCircleRenderer.dispose();
     this.disc.geometry.dispose();
     this.arrow.geometry.dispose();
     this.ring.geometry.dispose();
@@ -374,13 +325,10 @@ export class WebXRNavGoalView {
   }
 
   private setMarkerStyle(color: number, opacity: number): void {
-    this.draftCircleRenderer.setStyle(WORLD_DASH_STYLE.widthM, opacity);
-    this.draftCircleRenderer.object.material.uniforms.uColor.value.setHex(color);
     for (const material of [this.arrowMaterial, this.ringMaterial]) {
       material.color.setHex(color);
       material.opacity = opacity;
     }
-    if (this.aiming) this.arrowMaterial.opacity *= NAVIGATION_PREVIEW_ARROW_STYLE.opacityScale;
   }
 }
 
@@ -388,12 +336,12 @@ function markerMaterial(): THREE.MeshBasicMaterial {
   return new THREE.MeshBasicMaterial({ color: MARKER_COLOR, side: THREE.DoubleSide, toneMapped: false, transparent: true, depthWrite: false });
 }
 
-export type RouteStyle = { preview?: boolean; executing?: boolean; startCircle?: RouteCircle; endCircle?: RouteCircle };
+export type RouteStyle = { executing?: boolean; startCircle?: RouteCircle; endCircle?: RouteCircle };
 
 export class WebXRRouteRenderer {
   readonly object = new THREE.Group();
   private readonly dashed = new AdaptiveDashedLineRenderer(ROUTE_STYLE.strokeM, ROUTE_STYLE.dashM, ROUTE_STYLE.gapM);
-  private readonly solid = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial({ color: 0xffffff, opacity: 0.85, transparent: true, depthWrite: false, side: THREE.DoubleSide, toneMapped: false }));
+  private readonly solid = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial({ color: 0xffffff, opacity: ROUTE_STYLE.confirmedOpacity, transparent: true, depthWrite: false, side: THREE.DoubleSide, toneMapped: false }));
 
   constructor() {
     this.object.name = "WebXRRouteRenderer";
@@ -423,11 +371,11 @@ export class WebXRRouteRenderer {
       const tracking = mapToClientTrackingYawPose(pose, origin);
       return clientTrackingToWebxrPoint([tracking[0], tracking[1], tracking[2]]);
     });
-    const solid = style.executing === true && !style.preview;
+    const solid = style.executing === true;
     const width = solid ? ROUTE_STYLE.ribbonWidthM : ROUTE_STYLE.strokeM;
     this.dashed.object.visible = !solid;
     this.solid.visible = solid;
-    this.dashed.setStyle(ROUTE_STYLE.strokeM, style.preview ? ROUTE_STYLE.previewOpacity : ROUTE_STYLE.confirmedOpacity);
+    this.dashed.setStyle(ROUTE_STYLE.strokeM, ROUTE_STYLE.confirmedOpacity);
     const prepared = prepareRoutePath(converted, {
       startCircle: style.startCircle,
       endCircle: style.endCircle,

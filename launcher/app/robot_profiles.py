@@ -88,6 +88,7 @@ class RobotProfiles:
                 "robot": robot,
                 "name": self._name(name),
                 "armodule": config,
+                **({"map_save_path": source["map_save_path"]} if source and "map_save_path" in source else {}),
             }
             self._save([*profiles, profile])
             return copy.deepcopy(profile)
@@ -113,6 +114,8 @@ class RobotProfiles:
                 )
                 self._validate_native_map(profile["robot"], config)
                 profile["armodule"] = config
+                if "map_save_path" in settings and profile["robot"] == "unitree_go2":
+                    profile["map_save_path"] = settings["map_save_path"]
             self._save(profiles)
             return copy.deepcopy(profile)
 

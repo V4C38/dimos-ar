@@ -64,3 +64,13 @@ it("still cancels a pinched poke on tracking loss", () => {
   f.touch.update(f.source, null, [f.button], () => true, true);
   expect(f.end).toHaveBeenCalledOnce(); expect(f.end.mock.calls[0][2]).toBe(true);
 });
+
+it("requires a fresh approach after a hand becomes eligible to poke again", () => {
+  const f = fixture();
+  f.move(.05); f.move(.04);
+  f.touch.update(f.source, new THREE.Vector3(0, 0, .01), [f.button], () => false);
+  f.move(.005);
+  expect(f.start).not.toHaveBeenCalled();
+  f.move(.05); f.move(.02); f.move(.005);
+  expect(f.start).toHaveBeenCalledOnce();
+});

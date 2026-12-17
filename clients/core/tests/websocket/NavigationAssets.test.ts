@@ -9,7 +9,7 @@ function fixture() {
   session.start(); session.onTransportOpen();
   session.onTransportText(JSON.stringify(helloAt(0)) + "\n" + JSON.stringify(stateFrame()) + "\n"); session.tick();
   const base: InteractionState = { type: "interaction_state", shared_frame_id: "fixture-map", epoch: "robot", revision: 0, mode: "manual",
-    authority: null, targets: [], following_tail: null, motion_busy: false, preview: null, active_goal: null };
+    authority: null, targets: [], following_tail: null, motion_busy: false, active_goal: null };
   const send = (value: object) => { session.onTransportText(JSON.stringify(value) + "\n"); session.tick(); };
   const ref = (id: string) => ({ epoch: "fixture-epoch", id, revision: id });
   const goal = (x: number): NavGoal => ({ type: "nav_goal", ts: x, pose: [x, 0, 0, 0], path_poses: [[0,0,0,0], [x,0,0,0]] });
@@ -54,20 +54,4 @@ describe("atomic navigation asset promotion", () => {
     f.session.stop();
   });
 
-  it("retains advisory routes only within their lease and never treats an explicit failed route as pending", () => {
-    const f = fixture();
-    const authority = { client_id: "other", source_id: "hand", acquisition_id: "grab", lease_id: "lease",
-      kind: "navigation_planning", held: true, expires_at: 5, sequence: 1 };
-    f.send({ ...f.base, revision: 1, authority, preview: { ...f.goal(1), preview: true } });
-    const first = f.session.view().nav_preview;
-    f.send({ ...f.base, revision: 2, authority, preview: { ...f.pending(2), preview: true } });
-    expect(f.session.view().nav_preview).toBe(first);
-    f.send({ ...f.base, revision: 3, authority: { ...authority, lease_id: "successor" }, preview: { ...f.pending(3), preview: true } });
-    expect(f.session.view().nav_preview).toBeNull();
-    f.finish(2); expect(f.session.view().nav_preview).toBeNull();
-    f.finish(3); expect(f.session.view().nav_preview?.pose?.[0]).toBe(3);
-    f.send({ ...f.base, revision: 4, authority, preview: { type: "nav_goal", preview: true, ts: 4, path_poses: [] } });
-    expect(f.session.view().nav_preview?.path_poses).toHaveLength(0);
-    f.session.stop();
-  });
 });

@@ -14,7 +14,7 @@ export function immediateAuthority(options: {
     motion_busy: false,
     following_tail: null,
     type: "interaction_state", epoch: "test-epoch", revision: 0,
-    mode: "manual", authority: null, target: null, targets: [], preview: null, active_goal: null };
+    mode: "manual", authority: null, target: null, targets: [], active_goal: null };
   let serial = 0;
   const collaboration = new CollaborationController({ ready: options.ready ?? (() => true),
     clientId: () => "test-client", now, send: text => {

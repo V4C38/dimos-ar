@@ -1,3 +1,4 @@
+import type { AgentLabel } from "@dimos-ar-client/agent/AgentDraftSession";
 import type { ReadonlyFacts } from "@dimos-ar-client/ClientContracts";
 import { RobotBoundsAnimation, ROBOT_LABEL_STYLE } from "@dimos-ar-client/presentation/WorldPresentation";
 import { RobotMarkerLabel } from "./RobotMarkerLabel";
@@ -26,6 +27,7 @@ type ClientTrackingOrigin = ReadonlyFacts<MutableClientTrackingOrigin>;
 export type RobotFeedback = {
   tone: StatusTone;
   activity: string;
+  agentLabel?: AgentLabel | null;
 };
 
 export class WebXRRobotPresenter {
@@ -35,7 +37,7 @@ export class WebXRRobotPresenter {
     THREE.SphereGeometry,
     THREE.ShaderMaterial
   >;
-  private readonly labelGroup: THREE.Group;
+  private readonly labelGroup: RobotMarkerLabel;
   readonly markerCollider: THREE.Mesh;
   readonly collider: THREE.Mesh<THREE.BoxGeometry, THREE.MeshBasicMaterial>;
   private readonly floorCircle: THREE.Mesh;
@@ -161,11 +163,11 @@ export class WebXRRobotPresenter {
     view: ARModuleSessionState,
     origin: ClientTrackingOrigin | null,
     setupCompleted: boolean,
-  ): void {
+  ): RobotMarkerApplyInput {
     const input = deriveRobotMarkerApplyInput({ setupCompleted, view, origin });
     if (input.mode === "hidden") {
       this.reset();
-      return;
+      return input;
     }
     const live = input.mode === "localizedOdom";
     this.collider.userData.interactionEnabled = this.markerCollider.userData.interactionEnabled = live;
@@ -180,9 +182,16 @@ export class WebXRRobotPresenter {
       this.object.userData.title = input.robot.display_name;
       this.object.userData.coordinates = "";
       this.object.visible = true;
-      return;
+      return input;
     }
     this.applyLocalized(input);
+    return input;
+  }
+
+  setSphereInteraction(available: boolean, scale: number): void {
+    this.markerCollider.userData.rayPriority = available ? 10 : 20;
+    this.indicator.scale.setScalar(scale);
+    this.markerCollider.scale.copy(this.indicator.scale);
   }
 
   setConnectorFloorY(y: number | null): void {
@@ -251,11 +260,13 @@ export class WebXRRobotPresenter {
 
   feedback(info: RobotFeedback): void {
     const title = String(this.object.userData.title || "Robot");
-    const status = this.object.visible && !this.lastOrigin ? "Last seen" : info.activity;
-    const message = String(this.object.userData.coordinates ?? "");
-    (this.labelGroup as RobotMarkerLabel).setFeedback(
+    const lastSeen = this.object.visible && !this.lastOrigin;
+    const coordinates = String(this.object.userData.coordinates ?? "");
+    const message = [lastSeen ? "Last seen" : "", coordinates].filter(Boolean).join("\n");
+    this.labelGroup.setAgentLabel(info.agentLabel ?? null);
+    this.labelGroup.setFeedback(
       title,
-      status,
+      info.activity,
       message,
       toneHex(info.tone),
     );
@@ -403,6 +414,7 @@ export class WebXRRobotPresenter {
   private updateCorrection(): void {
     const floorY = Math.max(this.object.position.y + this.floorOffset[1] + 0.001, this.connectorFloorY ?? -Infinity);
     this.correction.update(this.object.visible ? this.lastOrigin : null, this.correctionTime, floorY);
+    this.markerCollider.position.copy(this.indicator.position);
     this.updateLabelPosition();
   }
 

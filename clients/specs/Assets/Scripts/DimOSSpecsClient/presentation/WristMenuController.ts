@@ -149,6 +149,8 @@ export type WristMenuControllerDeps = {
   centerOffsetCm?: () => number;
   onPin?: () => void;
   keepOpen?: () => boolean;
+  canRecall?: () => boolean;
+  onRecall?: () => void;
   onMenuShow: () => void;
   onMenuHide: (immediate: boolean) => void;
 };
@@ -159,6 +161,7 @@ export class WristMenuController {
   private readonly gates = { left: new PalmGestureGate(), right: new PalmGestureGate() };
   private source: "left" | "right" | null = null;
   private visible = false;
+  private recallable = false;
   private summonOffset = vec3.zero();
   private placementOffset = vec3.zero();
 
@@ -170,17 +173,23 @@ export class WristMenuController {
     deps.onMenuHide(true);
   }
 
-  pin(): void { this.source = null; this.deps.onPin?.(); }
+  pin(): void {
+    this.recallable = this.visible;
+    this.detach();
+  }
   showPinned(): void {
-    this.visible = true; this.pin();
+    this.visible = true;
+    this.recallable = false;
+    this.detach();
     this.deps.onMenuShow();
   }
+  private detach(): void { this.source = null; this.deps.onPin?.(); }
   isPinned(): boolean { return this.visible && this.source === null; }
   /** Preserve an application-driven shift while following the summoning hand. */
   shiftPlacement(delta: vec3): void { if (this.source) this.placementOffset = this.placementOffset.add(delta); }
   sourceHand(): "left" | "right" | null { return this.source; }
   closeImmediate(): void {
-    this.source = null; this.visible = false;
+    this.source = null; this.visible = false; this.recallable = false;
     this.gates.left.reset(); this.gates.right.reset();
     this.deps.onMenuHide(true);
   }
@@ -196,17 +205,19 @@ export class WristMenuController {
       const changed = this.gates[side].update({ isTracked: tracked,
         palmPitchDeg: tracked ? hand.getPalmPitchAngle() : null,
         isFacingCamera: tracked && hand.isFacingCamera(), palmFacingDotUp }, getTime());
-      if (this.source === side && !tracked) { this.pin(); continue; }
-      if (changed && this.gates[side].isOpen && !this.visible) {
-        this.visible = true; this.source = side;
+      if (this.source === side && !tracked) { this.detach(); continue; }
+      const recalling = this.recallable && !this.deps.keepOpen?.() && (this.deps.canRecall?.() ?? true);
+      if (changed && this.gates[side].isOpen && (!this.visible || recalling)) {
+        this.visible = true; this.source = side; this.recallable = false;
         this.summonOffset = vec3.zero(); this.placementOffset = vec3.zero();
-        this.updateHandForward();
-        this.placeAtPalm(); this.deps.onBeforeShow?.(); this.deps.onMenuShow();
+        this.placeAtPalm();
+        if (recalling) this.deps.onRecall?.();
+        else { this.deps.onBeforeShow?.(); this.deps.onMenuShow(); }
       } else if (!this.gates[side].isOpen && this.source === side && !this.deps.keepOpen?.()) {
         this.source = null; this.visible = false; this.deps.onMenuHide(false);
       }
     }
-    if (this.visible && this.source && !this.deps.keepOpen?.()) this.placeAtPalm(dt);
+    if (this.visible && this.source) this.placeAtPalm(dt);
   }
 
   private updateHandForward(): void {
@@ -231,9 +242,10 @@ export class WristMenuController {
     const transform = this.deps.panel.getTransform();
     const camera = this.deps.cameraObject?.getTransform();
     const wrist = hand.wrist?.position;
+    if (!wrist && dt !== undefined) return;
     const offset = dt === undefined ? 0 : this.deps.centerOffsetCm?.() ?? 0;
     const target = (wrist ? new vec3(wrist.x, wrist.y + 20 + offset, wrist.z).add(this.summonOffset) :
-      this.deps.anchorRoot.getTransform().getWorldPosition()).add(this.placementOffset);
+      this.deps.anchorRoot.getTransform().getWorldPosition()).add(new vec3(0, 5, 0)).add(this.placementOffset);
     const alpha = dt === undefined ? 1 : 1 - Math.exp(-12 * Math.max(0, dt));
     transform.setWorldPosition(vec3.lerp(transform.getWorldPosition(), target, alpha));
     if (camera) {

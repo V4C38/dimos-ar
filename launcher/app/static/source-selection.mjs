@@ -21,6 +21,7 @@ export class LaunchConfiguration {
   constructor({ blueprint = "" } = {}) {
     this._blueprint = blueprint;
     this.selectionRevision = 0;
+    this.mappingSource = null;
     this.blueprints = new Map();
     this.logLevels = [];
     this.defaultLogLevel = "";
@@ -36,7 +37,10 @@ export class LaunchConfiguration {
   get blueprint() { return this._blueprint; }
   selectBlueprint(id) {
     if (this.blueprints.size && !this.blueprints.has(id)) return false;
-    if (id !== this._blueprint) this.selectionRevision++;
+    if (id !== this._blueprint) {
+      this.selectionRevision++;
+      this.mappingSource = null;
+    }
     this._blueprint = id;
     return true;
   }
@@ -45,6 +49,20 @@ export class LaunchConfiguration {
   get robot() { return this.spec?.robot ?? null; }
   get replayRobot() { return replayRobot(this.robot); }
   get manipulation() { return this.spec?.manipulation === true; }
+  get recordingMap() { return this.spec?.map_recording === true; }
+
+  sourceSelection(savedSource) {
+    if (!this.recordingMap) return savedSource;
+    return this.mappingSource ?? (savedSource === "simulated" ? "" : savedSource);
+  }
+
+  selectSource(selection, preferences) {
+    if (this.recordingMap) {
+      this.mappingSource = selection;
+      return;
+    }
+    preferences[this.replayRobot + "_source"] = selection;
+  }
 }
 
 /** One request may publish only while its original selection is still current. */

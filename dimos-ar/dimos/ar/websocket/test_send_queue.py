@@ -212,14 +212,14 @@ def test_oversized_control_record_fails_closed() -> None:
 
 
 @pytest.mark.asyncio
-async def test_latest_navigation_snapshot_keeps_preview_and_active_goal_together() -> None:
+async def test_latest_navigation_snapshot_keeps_marker_target_and_active_goal_together() -> None:
     websocket = _FakeWebSocket()
     queue = ClientSendQueue(websocket)
     active = {"type": "nav_goal", "path_poses": [[1, 2, 0, 0]], "pose": [1, 2, 0, 0], "ts": 1}
-    preview = {"type": "nav_goal", "preview": True, "preview_id": "aim", "path_poses": [], "ts": 2}
+    target = {"domain": "navigation", "position": [2, 3, 0]}
     queue.enqueue(json.dumps({"type": "interaction_state", "revision": 1,
-                              "active_goal": active, "preview": None}) + "\n")
-    latest = {"type": "interaction_state", "revision": 2, "active_goal": active, "preview": preview}
+                              "active_goal": active, "targets": []}) + "\n")
+    latest = {"type": "interaction_state", "revision": 2, "active_goal": active, "targets": [target]}
     queue.enqueue(json.dumps(latest) + "\n")
     queue.start()
     await websocket.wait_for_sent(1)

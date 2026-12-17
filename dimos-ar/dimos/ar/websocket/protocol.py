@@ -5,6 +5,9 @@ pose/settings content and its revision are unchanged. Reset clears its group dra
 only after ownership and busy admission; it introduces no additional wire fields.
 The explicit interaction takeover action reuses acquisition fields and grants
 manual navigation authority only after native agent work has been fenced/stopped.
+The pose-free robot-indicator joystick source uses acquire or takeover and
+shares the existing planar velocity codec. Replication validates its lease.
+Navigation-map robot and target poses use native [x, y, yaw] triples.
 Navigation-map bulk headers identify the shared frame and carry the native-to-shared
 rotation; their binary codec is owned by the bulk transport.
 """
@@ -58,7 +61,6 @@ def decode_navigation_map_grid_ack(data: dict[str, Any]) -> tuple[str, str]:
         raise ValueError("invalid navigation map grid acknowledgement")
     return subscription_id, grid_id
 
-
 class ManipulationProtectionState(TypedDict, total=False):
     """Additive, read-only motor protection facts in manipulation_state."""
 
@@ -81,11 +83,19 @@ class ManipulationEvaluation(TypedDict):
 def _dumps(payload: dict[str, Any]) -> str:
     return json.dumps(payload, separators=(",", ":"), allow_nan=False)
 
-
 def encode_text(payload: dict[str, Any]) -> str:
     """JSON text frame — newline-terminated per PROTOCOL.md."""
     return _dumps(payload) + "\n"
 
+def encode_speech_result(request_id: str, status: str, text: str) -> str:
+    """An empty completion clears interim text without terminating the stream."""
+    field = "message" if status == "rejected" else "text"
+    return encode_text({
+        "type": "speech_transcription_result",
+        "request_id": request_id,
+        "status": status,
+        field: text,
+    })
 
 def _require_type(data: dict[str, Any], key: str, expected: type) -> Any:
     if key not in data:
@@ -100,7 +110,6 @@ def _finite_float(data: dict[str, Any], key: str) -> float:
     if key not in data:
         raise ValueError(f"Missing required field: {key}")
     return _strict_finite_number(data[key], key)
-
 
 def _vec3(data: dict[str, Any], key: str) -> tuple[float, float, float]:
     raw = _require_type(data, key, list)
@@ -119,12 +128,10 @@ def _quat(data: dict[str, Any], key: str) -> tuple[float, float, float, float]:
 def _finite_vec3(data: dict[str, Any], key: str) -> tuple[float, float, float]:
     return _vec3(data, key)
 
-
 def _strict_finite_number(value: object, key: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"Field {key!r} must be a number")
     return finite_number(value, f"Field {key!r}")
-
 
 def _finite_quat(data: dict[str, Any], key: str) -> tuple[float, float, float, float]:
     values = _quat(data, key)
@@ -147,7 +154,6 @@ class HelloRequest:
 class EstopRequest:
     pass
 
-
 @dataclass(frozen=True)
 class ResumeOperationRequest:
     epoch: str
@@ -157,7 +163,6 @@ class ResumeOperationRequest:
 @dataclass(frozen=True)
 class LocalizationStartRequest:
     pass
-
 
 @dataclass(frozen=True)
 class LocalizationTracking:
@@ -179,7 +184,6 @@ class LocalizationCaptureProgress:
 class LidarSettingsRequest(LidarSettings):
     pass
 
-
 @dataclass(frozen=True)
 class NavigationMapRequest:
     """Control-lane viewport; grid acknowledgements travel on the bulk lane."""
@@ -199,13 +203,11 @@ class StateRequest:
 class UserMessageRequest:
     text: str
 
-
 @dataclass(frozen=True)
 class ClientPose:
     position: tuple[float, float, float]
     orientation: tuple[float, float, float, float]
     ts: float
-
 
 @dataclass(frozen=True)
 class ClientError:
@@ -216,7 +218,6 @@ class ClientError:
     message_ts: float | None = None
     request_id: str | None = None
     suppressed_count: int = 0
-
 
 Inbound = (
     InteractionRequest
@@ -236,7 +237,6 @@ Inbound = (
     | ClientPose
     | ClientPresence
 )
-
 
 def decode_hello_request(text: str) -> HelloRequest:
     """Parse the first-frame ``hello_request``. Raises ValueError on malformed input."""
@@ -258,7 +258,6 @@ def decode_hello_request(text: str) -> HelloRequest:
     if not isinstance(name, str) or not name.strip() or len(name) > 80 or not name.isprintable():
         raise ValueError("invalid client name")
     return HelloRequest(_finite_float(data, "ts_client"), token, presence, name.strip())
-
 
 def decode_inbound(text: str) -> Inbound:
     """Parse an inbound JSON frame. Raises ValueError on malformed input."""
@@ -306,20 +305,14 @@ def decode_inbound(text: str) -> Inbound:
         return decode_interaction_request(data)
 
     if msg_type == "nav_goal_request":
-        preview_id = _require_type(data, "preview_id", str) if "preview_id" in data else None
-        if preview_id is not None and not (1 <= len(preview_id) <= 128):
-            raise ValueError("preview_id must contain 1 to 128 characters")
-        if preview_id is not None and data.get("preview") is not True:
-            raise ValueError("preview_id requires preview: true")
+        if "preview" in data or "preview_id" in data:
+            raise ValueError("Planning-only navigation previews are unsupported")
         return NavGoalRequest(
             position=_finite_vec3(data, "position"),
             orientation=_finite_quat(data, "orientation"),
-            preview=_require_type(data, "preview", bool) if "preview" in data else False,
-            preview_id=preview_id,
             epoch=identifier(data, "epoch"),
             lease_id=identifier(data, "lease_id"),
             sequence=sequence(data),
-            target_revision=sequence(data, "target_revision"),
         )
 
     if msg_type == "estop_request":
@@ -466,7 +459,6 @@ class LocalizationObservation:
     camera_position: tuple[float, float, float]
     camera_orientation: tuple[float, float, float, float]
 
-
 def decode_localization_observations(data: bytes) -> tuple[LocalizationObservation, ...]:
     """Parse a binary ``localization_observations`` frame."""
     if len(data) < 6:
@@ -485,7 +477,6 @@ def decode_localization_observations(data: bytes) -> tuple[LocalizationObservati
     if offset != len(data):
         raise ValueError("localization_observations has unexplained trailing bytes")
     return tuple(observations)
-
 
 def _decode_localization_observation(
     data: bytes,
@@ -589,7 +580,6 @@ class TimeSync:
     def to_server_ts(self, ts_client: float) -> float:
         return ts_client + (self.ts_server - self.ts_client)
 
-
 def observation_from_localization(
     wire: LocalizationObservation,
     *,
@@ -607,7 +597,6 @@ def observation_from_localization(
 class LocalizationMetadata(TypedDict):
     providers: list[LocalizationProviderType]
 
-
 @dataclass(frozen=True)
 class HelloBody:
     robot: RobotDescription
@@ -616,11 +605,9 @@ class HelloBody:
     odom_reference_id: str
     localization: LocalizationMetadata
     shared_frame_id: str
-    nav_goal_preview: bool = False
     nav_map: Capability = Capability(False, "navigation map not available on this source")
     server_info: dict[str, str] | None = None
     source: dict[str, Any] | None = None
-
 
 @dataclass(frozen=True)
 class Hello:
@@ -639,7 +626,6 @@ class Hello:
     presence: bool = False
     speech_transcription: bool = False
     speech_transcription_reason: str | None = None
-    nav_goal_preview: bool = False
     nav_map: Capability = Capability(False, "navigation map not available on this source")
     server_info: dict[str, str] | None = None
     source: dict[str, Any] | None = None
@@ -647,7 +633,6 @@ class Hello:
 
 def _capability_wire(cap: Capability) -> dict[str, Any]:
     return {"available": cap.available, "reason": cap.reason}
-
 
 def encode_hello(hello: Hello) -> str:
     capabilities: dict[str, Any] = {}
@@ -660,8 +645,6 @@ def encode_hello(hello: Hello) -> str:
                 if nested is None:
                     raise ValueError(f"hello.navigation_inputs missing {key}")
                 entry[key] = _capability_wire(nested)
-                if key == "nav_goal":
-                    entry[key]["preview"] = hello.nav_goal_preview
         capabilities[str(name)] = entry
     return encode_text(
         {
@@ -694,7 +677,6 @@ def encode_hello(hello: Hello) -> str:
             **({"server_info": hello.server_info} if hello.server_info is not None else {}),
         }
     )
-
 
 @dataclass(frozen=True)
 class LocalizationObservationsRequest:
@@ -754,7 +736,6 @@ def encode_localization_observations_request(request: LocalizationObservationsRe
 class AgentState:
     idle: bool
 
-
 @dataclass(frozen=True)
 class RobotLink:
     status: Literal["waiting", "online", "offline"]
@@ -769,11 +750,9 @@ class StateSnapshot:
     lidar: LidarSettings
     nav: NavState
     agent: AgentState
-    nav_preview_costmap_ts: float | None = None
     playback: dict[str, Any] | None = None
     safety: dict[str, Any] | None = None
     robot_link: RobotLink | None = None
-
 
 def encode_state(snapshot: StateSnapshot) -> str:
     return encode_text(
@@ -790,11 +769,6 @@ def encode_state(snapshot: StateSnapshot) -> str:
             ),
             **({"safety": snapshot.safety} if snapshot.safety is not None else {}),
             **({"playback": snapshot.playback} if snapshot.playback else {}),
-            **(
-                {"nav_preview_costmap_ts": snapshot.nav_preview_costmap_ts}
-                if snapshot.nav_preview_costmap_ts is not None
-                else {}
-            ),
             "server": {"connected_clients": snapshot.connected_clients},
             "lidar": {
                 "enabled": snapshot.lidar.enabled,
@@ -810,13 +784,15 @@ def encode_state(snapshot: StateSnapshot) -> str:
         }
     )
 
+def encode_agent_delivery(status: Literal["accepted", "queued", "rejected"]) -> str:
+    return encode_text({"type": "agent_delivery", "status": status})
+
 
 def encode_agent_message(text: str) -> str:
     stripped = text.strip()
     if not stripped:
         raise ValueError("agent_message.text must be non-blank")
     return encode_text({"type": "agent_message", "text": stripped})
-
 
 def encode_agent_skill(
     *, name: str, args: dict[str, Any], shared_frame_id: str | None = None
@@ -829,7 +805,6 @@ def encode_agent_skill(
     if shared_frame_id is not None:
         body["shared_frame_id"] = shared_frame_id
     return encode_text(body)
-
 
 def encode_pose(
     *,
@@ -883,14 +858,9 @@ def navigation_payload(nav_goal: NavGoalFrame) -> dict[str, Any]:
         "path_poses": [list(point) for point in nav_goal.path_poses],
         "ts": nav_goal.ts,
     }
-    if nav_goal.preview:
-        body["preview"] = True
-        if nav_goal.preview_id is not None:
-            body["preview_id"] = nav_goal.preview_id
     if nav_goal.pose is not None:
         body["pose"] = list(nav_goal.pose)
     return body
-
 
 def encode_lidar_binary(
     *,
@@ -916,7 +886,6 @@ class BaseSightingPayload(TypedDict):
     orientation: list[float]
     ts: float
     tracking_reference_id: str
-
 
 def base_sighting_payload(
     sighting: TagSighting, tracking_reference_id: str

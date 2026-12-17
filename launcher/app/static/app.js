@@ -1,6 +1,6 @@
 import { LauncherSession } from "./launcher-session.mjs?v=replay";
 import { replayTimeline } from "./replay-timeline.mjs";
-import { sourceRequest, replayPreferenceKey, LaunchConfiguration, HardwareDiscovery } from "./source-selection.mjs?v=launcher-controls-12";
+import { sourceRequest, replayPreferenceKey, LaunchConfiguration, HardwareDiscovery } from "./source-selection.mjs?v=launcher-controls-13";
 import { logConsole } from "./log-console.mjs";
 import { markerMountEditor } from "./marker-mount-editor.mjs";
 import { settingsWriter, profilesForRobot, ProfileSettingsEditor, LauncherPreferences } from "./persistence.mjs";
@@ -56,6 +56,10 @@ import { launcherPresentation } from "./presentation.mjs?v=launcher-controls-7";
   const blueprintHelp = $("blueprintHelp");
   const blueprintHelpBtn = $("blueprintHelpBtn");
   const agentConfig = $("agentConfig");
+  const mapRecordingConfig = $("mapRecordingConfig");
+  const mapRecordingSummary = $("mapRecordingSummary");
+  const mapSavePath = $("mapSavePath");
+  const browseMapSave = $("browseMapSave");
   const locCard = $("locCard");
   const locSummary = $("locSummary");
   const agentSummary = $("agentSummary");
@@ -142,15 +146,17 @@ import { launcherPresentation } from "./presentation.mjs?v=launcher-controls-7";
     nativeMapEnabled.disabled = nativeMapFile.disabled = browseNativeMap.disabled = configIsLocked() || manipulation;
 
 
-    const rememberedSource = preferences.values[`${configuration.replayRobot}_source`] || "auto";
-    renderSourceOptions(rememberedSource);
+    const selectedSource = preferredSource();
+    renderSourceOptions(selectedSource);
     syncSource();
 
     if (editor.settingsReady) {
       if (refreshProfiles) void refreshRobotProfiles();
-      if (rememberedSource.startsWith("device:")) void refreshRobotDiscovery();
+      if (selectedSource.startsWith("device:")) void refreshRobotDiscovery();
     }
     agentConfig.classList.toggle("hidden", !spec.agent);
+    locCard.classList.toggle("hidden", Boolean(spec.map_recording));
+    mapRecordingConfig.classList.toggle("hidden", !spec.map_recording);
     syncConfigCards();
     syncHardwareSetup();
     if (manipulation) void refreshPlanner();
@@ -158,6 +164,12 @@ import { launcherPresentation } from "./presentation.mjs?v=launcher-controls-7";
 
   function recordingExampleLabel() {
     return configuration.replayRobot === "go2" ? "Recording: Unitree Go2 AR example" : "Recording: OpenYAM AR example";
+  }
+
+  let launcherPreferencesState = "loading";
+  function preferredSource() {
+    const saved = preferences.values[configuration.replayRobot + "_source"] || "auto";
+    return configuration.sourceSelection(configuration.recordingMap && launcherPreferencesState !== "loaded" ? "" : saved);
   }
 
   function renderSourceOptions(selected = $("robotSource").value, missing = "saved") {
@@ -175,6 +187,10 @@ import { launcherPresentation } from "./presentation.mjs?v=launcher-controls-7";
       select.append(option);
     }
     if (selected.startsWith("device:") && ![...select.options].some(option => option.value === selected)) add(selected, `${selected.slice(7)} (${missing})`);
+    const placeholder = select.querySelector('[value=""]');
+    placeholder.hidden = !configuration.recordingMap || selected !== "";
+    const simulated = select.querySelector('[value="simulated"]');
+    simulated.hidden = simulated.disabled = configuration.recordingMap;
     select.value = selected;
   }
 
@@ -280,7 +296,7 @@ import { launcherPresentation } from "./presentation.mjs?v=launcher-controls-7";
   }
 
   function syncConfigCards(render = true) {
-    const locMissing = locNotSetup();
+    const locMissing = !configuration.spec?.map_recording && locNotSetup();
     locCard.classList.toggle("needs-setup", locMissing);
     locSummary.textContent = locMissing ? "incomplete" : "";
     locSummary.dataset.phase = locMissing ? "needs_setup" : "";
@@ -289,6 +305,11 @@ import { launcherPresentation } from "./presentation.mjs?v=launcher-controls-7";
     agentConfig.classList.toggle("needs-setup", agentMissing);
     agentSummary.textContent = agentMissing ? "incomplete" : "";
     agentSummary.dataset.phase = agentMissing ? "needs_setup" : "";
+
+    const mapMissing = configuration.spec?.map_recording && !mapSavePath.value.trim();
+    mapRecordingConfig.classList.toggle("needs-setup", Boolean(mapMissing));
+    mapRecordingSummary.textContent = mapMissing ? "incomplete" : "";
+    mapRecordingSummary.dataset.phase = mapMissing ? "needs_setup" : "";
 
     if (render) renderControls();
   }
@@ -319,6 +340,7 @@ import { launcherPresentation } from "./presentation.mjs?v=launcher-controls-7";
       vps_vendor: vpsVendor.value || "multiset",
       map_code: mapCode.value.trim() || null,
       native_map_file: nativeMapEnabled.checked && !manipulationSelected() ? nativeMapFile.value.trim() || null : null,
+      map_save_path: mapSavePath.value.trim() || null,
       mounts: editor.mounts,
       dimos_log_level: logLevel.value || configuration.defaultLogLevel,
     };
@@ -353,6 +375,7 @@ import { launcherPresentation } from "./presentation.mjs?v=launcher-controls-7";
     fiducialEnabled.checked = Boolean(data.fiducial_marker);
     vpsEnabled.checked = Boolean(data.vps);
     vpsVendor.value = data.vps_vendor || "multiset";
+    if (document.activeElement !== mapSavePath) mapSavePath.value = data.map_save_path || "";
     if (document.activeElement !== nativeMapFile) {
       nativeMapFile.value = data.native_map_file || "";
       nativeMapEnabled.checked = Boolean(data.native_map_file);
@@ -404,6 +427,7 @@ import { launcherPresentation } from "./presentation.mjs?v=launcher-controls-7";
     vpsEnabled.disabled = locked;
     vpsVendor.disabled = locked;
     mapCode.disabled = locked;
+    mapSavePath.disabled = browseMapSave.disabled = locked || !configuration.spec?.map_recording;
     nativeMapEnabled.disabled = nativeMapFile.disabled = browseNativeMap.disabled = locked || manipulationSelected();
     multisetClientId.disabled = locked;
     multisetClientSecret.disabled = locked;
@@ -428,7 +452,7 @@ import { launcherPresentation } from "./presentation.mjs?v=launcher-controls-7";
       case "installing":
         return { label: "Installing", detail: "", phase: "installing" };
       case "starting":
-        return { label: "Starting", detail: `Starting dimOS with ${configuration.blueprint}…`, phase: "starting" };
+        return { label: "Starting", detail: `Starting dimOS with ${configuration.spec?.label ?? configuration.blueprint}…`, phase: "starting" };
       case "running":
         return { label: "Running", detail: "", phase: "running" };
       case "stopping":
@@ -511,7 +535,8 @@ import { launcherPresentation } from "./presentation.mjs?v=launcher-controls-7";
     syncInstallBanner(view);
     startBtn.disabled = view.startDisabled || !editor.settingsReady || !editor.robotProfileId ||
       editor.requests.busy("start") || editor.requests.busy("install") ||
-      profileTransitionPending() || pendingStops.size > 0;
+      profileTransitionPending() || pendingStops.size > 0 ||
+      (configuration.recordingMap && (!$("robotSource").value || launcherPreferencesState === "loading" || !mapSavePath.value.trim()));
     stopBtn.disabled = pendingStops.has(service.status.phase === "stopping");
     const phase = service.status.phase;
     const starting = phase === "starting" || editor.requests.busy("start");
@@ -592,8 +617,10 @@ import { launcherPresentation } from "./presentation.mjs?v=launcher-controls-7";
     dimosPython.disabled = browseDimosInstall.disabled = cloneDir.disabled = dimosRef.disabled = installDisabled;
     installBanner.querySelectorAll('input[name="setupMode"]').forEach(input => { input.disabled = installDisabled; });
 
+    const checkoutHint = !candidate && currentState === "found" && service.status.check_ok === false
+      ? "dimOS was found. Click Install to set up dimos-ar for this checkout." : "";
     const hasInstallStatus = ["found", "missing", "incompatible"].includes(selectedState);
-    installHint.textContent = installError || (showInstall && !installDisabled && !hasInstallStatus && selectedCheck?.message) || (hasInstallStatus ? "" : needsInstall
+    installHint.textContent = installError || checkoutHint || (showInstall && !installDisabled && !hasInstallStatus && selectedCheck?.message) || (hasInstallStatus ? "" : needsInstall
       ? service.status.check_ok === true
         ? "Install the manipulation planner dependencies to use this blueprint."
         : "A dimOS environment is required to continue."
@@ -637,7 +664,7 @@ import { launcherPresentation } from "./presentation.mjs?v=launcher-controls-7";
         const dot = document.createElement("span");
         dot.className = `connection-indicator ${state}`;
         dot.setAttribute("aria-hidden", "true");
-        const displayName = kind === "client" && /^(spectacles|specs)$/i.test(name || "") ? "SPECS" : name;
+        const displayName = kind === "client" && /^specs$/i.test(name || "") ? "SPECS" : name;
         const identity = [displayName || (kind === "client" ? "AR client" : "Robot"), id]
           .filter(Boolean).join(" · ");
         const recording = kind === "robot" && name?.endsWith(" (Recording)");
@@ -669,8 +696,8 @@ import { launcherPresentation } from "./presentation.mjs?v=launcher-controls-7";
     renderConnections(status.connections);
     const { pin, host_ip: ip, webxr_phase: webxrPhase, webxr_error: webxrError } = status;
     const url = status.webxr_url || status.webxr_local_url;
-    const running = status.phase === "running";
-    $("ipCard").classList.toggle("hidden", status.phase !== "running" && !pin && !url && !status.connections?.length);
+    const running = status.phase === "running" && !configuration.blueprints.get(status.blueprint)?.map_recording;
+    $("ipCard").classList.toggle("hidden", !running && !pin && !url && !status.connections?.length);
     $("pinRow").classList.toggle("hidden", !pin);
     $("pinSummary").textContent = pin ?? "";
     $("hostIpRow").classList.toggle("hidden", !ip);
@@ -836,11 +863,11 @@ import { launcherPresentation } from "./presentation.mjs?v=launcher-controls-7";
     syncLocalizationPanels();
     schedulePersist();
   });
-  [vpsVendor, mapCode, nativeMapFile, multisetClientId, multisetClientSecret, logLevel].forEach((el) => {
+  [vpsVendor, mapCode, nativeMapFile, mapSavePath, multisetClientId, multisetClientSecret, logLevel].forEach((el) => {
     el.addEventListener("change", schedulePersist);
     el.addEventListener("blur", schedulePersist);
   });
-  [mapCode, nativeMapFile, multisetClientId, multisetClientSecret].forEach((el) => {
+  [mapCode, nativeMapFile, mapSavePath, multisetClientId, multisetClientSecret].forEach((el) => {
     el.addEventListener("input", syncConfigCards);
   });
   apiKey.addEventListener("input", syncConfigCards);
@@ -930,6 +957,12 @@ import { launcherPresentation } from "./presentation.mjs?v=launcher-controls-7";
       schedulePersist();
     });
 
+  bindPathPicker(browseMapSave, mapSavePath, "/api/browse-map-save", "mapSavePicker",
+    () => [environmentScope(), editor.robotProfileId, configuration.blueprint], () => {
+      syncConfigCards();
+      schedulePersist();
+    });
+
   installBtn.addEventListener("click", async () => {
     if (editor.requests.busy("install")) return;
     const body = { ...setupLocation(), manipulation: configuration.manipulation };
@@ -968,6 +1001,7 @@ import { launcherPresentation } from "./presentation.mjs?v=launcher-controls-7";
   }
 
   startBtn.addEventListener("click", async () => {
+    if (startBtn.disabled) return;
     showActionError("");
     startBtn.disabled = true;
     const selection = () => JSON.stringify([environmentScope(), editor.robotProfileId,
@@ -983,7 +1017,7 @@ import { launcherPresentation } from "./presentation.mjs?v=launcher-controls-7";
       renderControls();
       return;
     }
-    await saveLauncherPreferences().catch(reportPreferencesError);
+    if (!configuration.recordingMap) await saveLauncherPreferences().catch(reportPreferencesError);
     if (!request.current()) { request.finish(); renderControls(); return; }
     const body = {
       blueprint: configuration.blueprint,
@@ -1145,6 +1179,7 @@ import { launcherPresentation } from "./presentation.mjs?v=launcher-controls-7";
     fiducialEnabled.checked = settings.fiducial_marker;
     vpsEnabled.checked = settings.vps;
     mapCode.value = settings.map_code || "";
+    mapSavePath.value = settings.map_save_path || "";
     nativeMapFile.value = settings.native_map_file || "";
     nativeMapEnabled.checked = Boolean(settings.native_map_file);
     markerEditor.load(settings.mounts);
@@ -1198,12 +1233,16 @@ import { launcherPresentation } from "./presentation.mjs?v=launcher-controls-7";
       }
     }
   }
-  robotIp.addEventListener("change", () => { void saveLauncherPreferences().catch(reportPreferencesError); });
+  robotIp.addEventListener("change", () => {
+    if (!configuration.recordingMap) void saveLauncherPreferences().catch(reportPreferencesError);
+  });
   $("robotSource").addEventListener("change", () => {
-    preferences.values[`${configuration.replayRobot}_source`] = $("robotSource").value;
+    const selection = $("robotSource").value;
+    configuration.selectSource(selection, preferences.values);
+    renderSourceOptions(selection);
     syncSource();
-    if ($("robotSource").value === "manual" && !robotIp.value.trim()) robotIp.focus();
-    void saveLauncherPreferences().catch(reportPreferencesError);
+    if (selection === "manual" && !robotIp.value.trim()) robotIp.focus();
+    if (!configuration.recordingMap) void saveLauncherPreferences().catch(reportPreferencesError);
   });
   function refreshRobotDiscovery({ quiet = false } = {}) {
     return hardware.discover({
@@ -1307,20 +1346,21 @@ import { launcherPresentation } from "./presentation.mjs?v=launcher-controls-7";
       const response = await fetch("/api/launcher-preferences");
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || "Could not load saved preferences");
+      launcherPreferencesState = "loaded";
       if (!preferences.hydrate(data)) return;
       if (typeof data.manual_ip === "string") robotIp.value = data.manual_ip;
-      const value = preferences.values[`${configuration.replayRobot}_source`] || "auto";
-      renderSourceOptions(value);
-      syncSource();
-      renderControls();
-      if (value.startsWith("device:") && !presentation().locked) void refreshRobotDiscovery();
     } catch (error) {
+      launcherPreferencesState = "failed";
       if (!preferences.edited) appendLog(`Could not load launcher preferences: ${error}`);
+    } finally {
+      const selection = preferredSource();
+      renderSourceOptions(selection);
+      syncSource();
+      if (selection.startsWith("device:") && !presentation().locked) void refreshRobotDiscovery();
     }
   }
   function reportPreferencesError(error) { appendLog(`Could not save launcher preferences: ${error}`); }
   function saveLauncherPreferences() {
-    preferences.values[`${configuration.replayRobot}_source`] = $("robotSource").value;
     return preferences.save(body => fetch("/api/launcher-preferences", {
       method: "PUT", headers: { "Content-Type": "application/json" }, body,
     }), robotIp.value.trim());

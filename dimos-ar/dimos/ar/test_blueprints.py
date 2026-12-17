@@ -61,6 +61,40 @@ def test_unitree_go2_ar_agentic_wires_agent_ports() -> None:
     assert "McpServer" in names
 
 
+def test_go2_agentic_uses_ar_replies_and_preserves_native_skills() -> None:
+    if unitree_go2_ar_agentic is None:
+        pytest.skip("unitree_go2_agentic blueprint is not installed")
+
+    from dimos.agents.skills.navigation import NavigationSkillContainer
+    from dimos.agents.skills.observe_skill import ObserveSkill
+    from dimos.agents.skills.speak_skill import SpeakSkill
+    from dimos.agents.system_prompt import SYSTEM_PROMPT
+    from dimos.ar.robot.guarded_agent import ARGuardedAgent
+    from dimos.robot.unitree.go2.blueprints.agentic.unitree_go2_agentic import (
+        unitree_go2_agentic,
+    )
+    from dimos.robot.unitree.unitree_skill_container import UnitreeSkillContainer
+
+    active = {atom.module: atom for atom in unitree_go2_ar_agentic.active_blueprints}
+    native = {atom.module: atom for atom in unitree_go2_agentic.solidify().active_blueprints}
+    assert SpeakSkill in native
+    assert SpeakSkill not in active
+    for skill in (NavigationSkillContainer, ObserveSkill, UnitreeSkillContainer):
+        assert active[skill].kwargs == native[skill].kwargs
+
+    prompt = active[ARGuardedAgent].kwargs["system_prompt"]
+    assert prompt.startswith(SYSTEM_PROMPT.split("# COMMUNICATION", 1)[0])
+    assert "`speak`" not in prompt
+    assert "must be one or two short sentences" in prompt
+    assert "only for the actual destination" in prompt
+    assert "Never guess coordinates" in prompt
+    assert "never navigation prerequisites" in prompt
+    for skill_name in ("ar_place_marker", "ar_remove_marker", "ar_get_client_pose"):
+        assert skill_name in prompt
+    native_navigation = SYSTEM_PROMPT.split("## Navigation Flow", 1)[1].split("# BEHAVIOR", 1)[0]
+    assert native_navigation in prompt
+
+
 @pytest.mark.parametrize("blueprint", [unitree_go2_ar, unitree_go2_ar_agentic])
 def test_go2_blueprints_connect_preview_costmap(blueprint) -> None:
     if blueprint is None:
@@ -157,3 +191,15 @@ def test_go2_composition_resolves_control_and_delivers_peer_odometry(blueprint, 
         native.stop()
         planner.stop()
     peer.stop.assert_called_once()
+
+
+@pytest.mark.parametrize("heading", ["# COMMUNICATION", "# SKILL COORDINATION"])
+def test_agent_prompt_requires_both_native_sections(monkeypatch, heading) -> None:
+    if unitree_go2_ar_agentic is None:
+        pytest.skip("unitree_go2_agentic blueprint is not installed")
+    from dimos.agents import system_prompt
+    from dimos.ar.blueprints import _go2_ar_blueprint, unitree_go2_agentic
+
+    monkeypatch.setattr(system_prompt, "SYSTEM_PROMPT", system_prompt.SYSTEM_PROMPT.replace(heading, ""))
+    with pytest.raises(ValueError, match="prompt sections"):
+        _go2_ar_blueprint(unitree_go2_agentic, agent=True)

@@ -36,7 +36,7 @@ def test_runtime_command_forces_mock_before_blueprint_import(tmp_path):
     cli.touch()
     command = runner.runtime_command(python, tmp_path / "config")
     assert command == [str(python), str(cli), "--simulation=mock", "--viewer=none", "run",
-                       "dimos-ar.openyam-ar-planner", "--config", str(tmp_path / "config")]
+                       "dimos-ar.openyam-ar-teleop", "--config", str(tmp_path / "config")]
     cli.unlink()
     with pytest.raises(ValueError, match=r"dimos-ar\[manipulation\]"):
         runner.runtime_command(python, tmp_path / "config")

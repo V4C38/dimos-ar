@@ -10,7 +10,6 @@ from dimos.ar.module import (
     LocalizationConfig,
     LocalizationProviderConfig,
 )
-from dimos.ar.navigation.preview import NavigationPreviewService
 from dimos.ar.navigation.types import NavState
 from dimos.ar.replication.interaction import InteractionRequest
 from dimos.ar.robot.agent_service import ARAgentService
@@ -53,6 +52,11 @@ class _FakeWs:
         else:
             self.sent.append((client_id, text))
 
+    def schedule_agent_reply(self, reply: str) -> None:
+        from dimos.ar.websocket.protocol import encode_agent_message
+
+        self.schedule_broadcast_text(encode_agent_message(reply))
+
     def schedule_broadcast_text(self, text: str) -> None:
         if json.loads(text).get("type", "").startswith("interaction_"):
             self.interaction_broadcasts.append(text)
@@ -81,6 +85,7 @@ def _module_with_localization(
         cancel=lambda: None,
     )
     module._native_map = None
+    module._go2_peer_online = None
     module._pairing_log_at = 0.0
     module._pairing_rejected = 0
     module._pairing_accepted = 0
@@ -123,12 +128,7 @@ def _module_with_localization(
         frames=lambda: module._localization.frames,
         connection_count=lambda: module._ws_server.connection_count,
         broadcast=module._ws_server.schedule_broadcast_text,
-    )
-    module._previews = NavigationPreviewService(
-        SimpleNamespace(plan=lambda *_args: None),
-        frames=lambda: module._localization.frames,
-        odometry=module._odometry.latest,
-        on_preview=module._on_navigation_preview,
+        publish_reply=module._ws_server.schedule_agent_reply,
     )
     module._interaction_controller = module._build_interaction_controller()
     return module

@@ -19,6 +19,7 @@ class BlueprintDefinition:
     description: str
     agent: bool = False
     manipulation: bool = False
+    map_recording: bool = False
 
     @property
     def label(self) -> str:
@@ -39,7 +40,13 @@ BLUEPRINTS = {
             agent=True,
         ),
         BlueprintDefinition(
-            "openyam_ar_planner", "openyam", "dimos-ar.openyam-ar-planner",
+            "unitree_go2_map", "unitree_go2", "unitree-go2-map",
+            "Record a LiDAR map for later relocalization. Drive the Go2 through the area, "
+            "then stop the blueprint to finish saving. Agent and AR controls are unavailable in this mode.",
+            map_recording=True,
+        ),
+        BlueprintDefinition(
+            "openyam_ar_teleop", "openyam", "dimos-ar.openyam-ar-teleop",
             "OpenYAM · manipulation: plan/review/execute or grab the end effector to follow.",
             manipulation=True,
         ),
@@ -92,6 +99,8 @@ class ResolvedRobotSource:
 
     def cli_arguments(self, blueprint: str) -> tuple[str, ...]:
         definition = blueprint_definition(blueprint)
+        if definition.map_recording and (self.robot_ip == "simulated" or self.replay or self.simulation):
+            raise ValueError("LiDAR map recording requires a live Go2")
         if definition.manipulation:
             if self.replay:
                 return ("run", "dimos-ar.openyam-ar-replay")

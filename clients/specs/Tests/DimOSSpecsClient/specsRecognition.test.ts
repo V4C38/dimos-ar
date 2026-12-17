@@ -1,79 +1,130 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { setMockTime } from "../setup/lens-globals";
-import { SpecsRecognition } from "../../Assets/Scripts/DimOSSpecsClient/agent/SpecsSpeechAdapters";
+import { SpecsAgentController, type AgentSpeechControllerDeps } from "../../Assets/Scripts/DimOSSpecsClient/agent/SpecsAgentController";
+import { SpecsMicrophone } from "../../Assets/Scripts/DimOSSpecsClient/agent/SpecsSpeechAdapters";
 
-let options: any;
-beforeEach(() => {
-  setMockTime(0);
-  (globalThis as any).AsrModule = {
-    AsrMode: { HighAccuracy: 1 }, AsrStatusCode: { Unauthenticated: 2, NoInternet: 3 },
-    AsrTranscriptionOptions: { create: () => ({
-      onTranscriptionUpdateEvent: { add: (callback: unknown) => { options = { update: callback }; } },
-      onTranscriptionErrorEvent: { add: (callback: unknown) => { options.error = callback; } },
-    }) },
+beforeEach(() => setMockTime(0));
+
+function microphoneFixture() {
+  const frame = new Float32Array(1200).fill(0.25);
+  const control = {
+    sampleRate: 24000,
+    maxFrameSize: frame.length * 2,
+    start: vi.fn(),
+    stop: vi.fn(),
+    getAudioFrame: vi.fn((_target: Float32Array) => ({ x: 0 })),
   };
-});
-const flush = async () => { for (let i = 0; i < 5; i++) await Promise.resolve(); };
+  const microphone = new SpecsMicrophone({ control } as unknown as AudioTrackAsset);
+  const samples = vi.fn(), error = vi.fn(), started = vi.fn();
+  const queueFrame = () => control.getAudioFrame.mockImplementationOnce(target => {
+    target.set(frame);
+    return { x: frame.length };
+  });
+  return { control, microphone, frame, samples, error, started, queueFrame };
+}
 
-it("lets a silence-final arrive after release instead of discarding the transcript", async () => {
-  const module = { startTranscribing: vi.fn(), stopTranscribing: vi.fn().mockResolvedValue(undefined) };
-  const adapter = new SpecsRecognition(module as unknown as AsrModule);
-  const text = vi.fn(), end = vi.fn();
-  adapter.start(text, vi.fn(), end, vi.fn()); await flush();
-  adapter.finish(); expect(module.stopTranscribing).not.toHaveBeenCalled();
-  options.update({ text: "go to the doorway", isFinal: true });
-  expect(text).toHaveBeenCalledWith("go to the doorway", true); expect(end).toHaveBeenCalledOnce();
-  await flush(); expect(module.stopTranscribing).toHaveBeenCalledOnce();
-  setMockTime(2); adapter.tick(); expect(end).toHaveBeenCalledOnce();
-});
+it("starts native capture and forwards the samples read on a tick", () => {
+  const { control, microphone, frame, samples, error, started, queueFrame } = microphoneFixture();
+  microphone.start(samples, error, started);
+  expect(control.start).toHaveBeenCalledOnce();
+  expect(started).not.toHaveBeenCalled();
 
-it("keeps one native recording across final fragments while the user holds the control", async () => {
-  const module = { startTranscribing: vi.fn(), stopTranscribing: vi.fn().mockResolvedValue(undefined) };
-  const adapter = new SpecsRecognition(module as unknown as AsrModule);
-  const text = vi.fn(), end = vi.fn();
-  adapter.start(text, vi.fn(), end, vi.fn()); await flush();
-  options.update({ text: "go through the doorway", isFinal: true });
-  options.update({ text: "then stop", isFinal: false });
-  expect(text.mock.calls).toEqual([["go through the doorway", true], ["then stop", false]]);
-  expect(end).not.toHaveBeenCalled();
-  expect(module.startTranscribing).toHaveBeenCalledOnce();
-  expect(module.stopTranscribing).not.toHaveBeenCalled();
-  adapter.stop(); await flush();
-  expect(module.stopTranscribing).toHaveBeenCalledOnce();
-  options.update({ text: "stale", isFinal: true });
-  expect(text).toHaveBeenCalledTimes(2);
+  queueFrame();
+  setMockTime(0.05);
+  microphone.tick();
+  expect(started).toHaveBeenCalledOnce();
+  expect(samples).toHaveBeenCalledOnce();
+  expect(samples).toHaveBeenCalledWith(frame);
+  expect(error).not.toHaveBeenCalled();
+  microphone.stop();
 });
 
-it.each([
-  [2, "sign in to Spectacles to use speech recognition"],
-  [3, "Spectacles needs an internet connection for speech recognition"],
-])("reports native failure %s without presenting it as permission refusal", async (code, reason) => {
-  const module = { startTranscribing: vi.fn(), stopTranscribing: vi.fn().mockResolvedValue(undefined) };
-  const adapter = new SpecsRecognition(module as unknown as AsrModule), error = vi.fn();
-  adapter.start(vi.fn(), error, vi.fn(), vi.fn()); await flush();
-  options.error(code);
-  expect(error).toHaveBeenCalledWith(reason);
-  adapter.stop(); await flush();
+it("stops reading on cancellation and forwards new frames to the next capture", () => {
+  const { control, microphone, samples, error, started, queueFrame } = microphoneFixture();
+  microphone.start(samples, error, started);
+  microphone.stop();
+  expect(control.stop).toHaveBeenCalledOnce();
+  control.getAudioFrame.mockClear();
+  microphone.tick();
+  expect(control.getAudioFrame).not.toHaveBeenCalled();
+
+  const newSamples = vi.fn();
+  microphone.start(newSamples, error, started);
+  queueFrame();
+  setMockTime(0.05);
+  microphone.tick();
+  expect(newSamples).toHaveBeenCalledOnce();
+  expect(samples).not.toHaveBeenCalled();
+  microphone.stop();
 });
 
-it("serializes a fresh recording after native stop and ignores stale callbacks", async () => {
-  let resolveStop = () => {};
-  const module = { startTranscribing: vi.fn(), stopTranscribing: vi.fn(() => new Promise<void>(resolve => { resolveStop = resolve; })) };
-  const adapter = new SpecsRecognition(module as unknown as AsrModule), oldText = vi.fn(), newText = vi.fn();
-  adapter.start(oldText, vi.fn(), vi.fn(), vi.fn()); await flush(); const oldOptions = options;
-  adapter.stop(); adapter.start(newText, vi.fn(), vi.fn(), vi.fn()); await flush();
-  expect(module.startTranscribing).toHaveBeenCalledOnce();
-  oldOptions.update({ text: "stale", isFinal: false }); expect(oldText).not.toHaveBeenCalled();
-  resolveStop(); await flush(); expect(module.startTranscribing).toHaveBeenCalledTimes(2);
-  options.update({ text: "new draft", isFinal: false }); expect(newText).toHaveBeenCalledWith("new draft", false);
+it("reports native microphone startup failure without starting the capture", () => {
+  const { control, microphone, samples, error, started } = microphoneFixture();
+  control.start.mockImplementationOnce(() => { throw new Error("microphone unavailable"); });
+  microphone.start(samples, error, started);
+  microphone.tick();
+  expect(error).toHaveBeenCalledOnce();
+  expect(started).not.toHaveBeenCalled();
+  expect(samples).not.toHaveBeenCalled();
 });
 
-it("preserves the last interim draft when a native final never arrives", async () => {
-  const module = { startTranscribing: vi.fn(), stopTranscribing: vi.fn().mockResolvedValue(undefined) };
-  const adapter = new SpecsRecognition(module as unknown as AsrModule), text = vi.fn(), end = vi.fn();
-  adapter.start(text, vi.fn(), end, vi.fn()); await flush();
-  options.update({ text: "last interim", isFinal: false }); adapter.finish();
-  setMockTime(1.2); adapter.tick(); await flush();
-  expect(end).toHaveBeenCalledOnce(); expect(module.stopTranscribing).toHaveBeenCalledOnce();
-  options.update({ text: "late", isFinal: true }); expect(text).toHaveBeenCalledTimes(1);
+it("stops capture when reading a native frame fails", () => {
+  const { control, microphone, samples, error, started } = microphoneFixture();
+  microphone.start(samples, error, started);
+  control.getAudioFrame.mockImplementationOnce(() => { throw new Error("microphone disconnected"); });
+  microphone.tick();
+  microphone.tick();
+  expect(error).toHaveBeenCalledOnce();
+  expect(control.stop).toHaveBeenCalledOnce();
+  expect(control.getAudioFrame).toHaveBeenCalledOnce();
+  expect(samples).not.toHaveBeenCalled();
+});
+
+it("releases a stalled input and recovers when the next hold produces audio", () => {
+  const f = microphoneFixture();
+  f.microphone.start(f.samples, f.error, f.started);
+  setMockTime(5);
+  f.microphone.tick();
+  expect(f.error).toHaveBeenCalledWith(expect.stringContaining("permission"));
+  expect(f.control.stop).toHaveBeenCalledOnce();
+  expect(f.started).not.toHaveBeenCalled();
+  f.microphone.start(f.samples, f.error, f.started);
+  f.queueFrame();
+  f.microphone.tick();
+  expect(f.started).toHaveBeenCalledOnce();
+  f.microphone.stop();
+});
+
+it("measures local input after skipped setup and releases it on release or mode change", () => {
+  const { control, queueFrame } = microphoneFixture();
+  const openSpeech = vi.fn(), sendText = vi.fn();
+  let agent = true;
+  const controller = new SpecsAgentController({
+    microphone: { control } as unknown as AudioTrackAsset,
+    session: {
+      view: () => ({ connection: "disconnected", state: null, capabilities: null,
+        agentMessage: null, agentMessageRevision: 0 }) as ReturnType<AgentSpeechControllerDeps["session"]["view"]>,
+      openSpeech, sendText,
+    },
+    tts: { tick: vi.fn(), stop: vi.fn(), speak: vi.fn() },
+    getOperatingMode: () => agent ? "agent" : "manual",
+    isSelected: () => false,
+    isSetupCompleted: () => true,
+    emergencyStop: vi.fn(),
+  });
+  controller.bind();
+  expect(controller.beginRecording()).toBe(true);
+  queueFrame();
+  controller.tick();
+  expect(controller.microphoneLevel).toBe(0.25);
+  controller.endRecording();
+  expect(controller.microphoneLevel).toBeNull();
+  expect(controller.beginRecording()).toBe(true);
+  agent = false;
+  controller.tick();
+  expect(controller.microphoneLevel).toBeNull();
+  expect(control.stop).toHaveBeenCalledTimes(2);
+  expect(openSpeech).not.toHaveBeenCalled();
+  expect(sendText).not.toHaveBeenCalled();
+  controller.dispose();
 });

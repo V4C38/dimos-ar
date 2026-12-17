@@ -32,15 +32,14 @@ export class DeferredAssetReplies {
   }
   drop(key: string): void { this.pending.delete(key); }
   deadline(requestId: string): number | null {
-    return this.pending.get(requestId)?.deadline ?? [...this.pending.values()].find(reply =>
-      (reply.value.preview as Value | null)?.preview_id === requestId)?.deadline ?? null;
+    return this.pending.get(requestId)?.deadline ?? null;
   }
   invalidate(stream: string): void {
     this.generations.set(stream, (this.generations.get(stream) ?? 0) + 1);
     for (const [key, reply] of this.pending) if (reply.stream === stream) this.pending.delete(key);
   }
   defer(value: Value, deadline: number | null, spatialRetired = false): void {
-    const key = String(value.request_id ?? value.preview_id ?? value.type);
+    const key = String(value.request_id ?? value.type);
     const stream = value.type === "manipulation_state" || value.type === "interaction_state" ? value.type : null;
     if (!this.pending.has(key) && this.pending.size >= 64) throw new Error("Asset correlation budget exceeded");
     this.pending.set(key, { value, deadline: deadline ?? this.clock.now() + 120,

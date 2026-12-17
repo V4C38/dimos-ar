@@ -72,5 +72,27 @@ it("does not toggle selection when a held pinch enters another mesh", () => {
   source.isTriggering = false; input.tick(true);
   source.isTriggering = true; input.tick(true); input.tick(true);
   expect(port.pressTarget).toHaveBeenCalledOnce();
-  expect(port.pressTarget).toHaveBeenCalledWith(mesh, "2");
+  expect(port.pressTarget).toHaveBeenCalledWith(mesh, "2", true);
+});
+
+it("routes Agent mode presses to selection without capturing the arm handle", () => {
+  const mesh = {} as SceneObject, handle = {} as SceneObject;
+  const port = { begin: vi.fn(() => true), hold: vi.fn(), end: vi.fn(), interrupt: vi.fn(),
+    pressTarget: vi.fn((object: SceneObject) => object === mesh), ownsHandle: (object: SceneObject) => object === handle };
+  const hand = { inputType: 2, isActive: () => true, startPoint: new vec3(0, 0, 0),
+    orientation: new quat(1, 0, 0, 0), isTriggering: true, currentInteractable: { getSceneObject: () => mesh } };
+  setMockInteractors([hand]);
+  const input = new SpecsManipulationInput(port);
+  input.tick(false, true);
+  input.tick(false, true);
+  expect(port.pressTarget).toHaveBeenCalledOnce();
+  expect(port.pressTarget).toHaveBeenCalledWith(mesh, "2", false);
+  hand.isTriggering = false;
+  input.tick(false, true);
+  hand.currentInteractable = { getSceneObject: () => handle };
+  hand.isTriggering = true;
+  input.tick(false, true);
+  expect(port.begin).not.toHaveBeenCalled();
+  expect(port.hold).not.toHaveBeenCalled();
+  expect(input.capture.owner).toBeNull();
 });

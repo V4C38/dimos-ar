@@ -34,52 +34,12 @@ describe("navigation marker terminal heading", () => {
   );
 });
 
-
-
-
-it("removes invalid floor probes independently and cancels only their draft owner", () => {
-  let hits = [{ position: new vec3(0, 0, -100), normal: new vec3(0, 1, 0) }];
-  const view: any = { connection: "ready", hasTrackingOrigin: true, nav: null, nav_goal: null,
-    capabilities: { navigation: { available: true, nav_goal: { preview: false, available: true } } }, state: null };
-  const origin: any = { position: [0, 0, 0], orientation: [0, 0, 0, 1], alignment_id: "fixture-alignment", shared_frame_id: "fixture-map", odom_reference_id: "fixture-odom", tracking_reference_id: "fixture-tracking", confidence: 1, ts: 0 };
-  const controller = new SpecsNavigationController({ session: { collaboration: immediateAuthority({ now: () => getTime() }).collaboration, view: () => view, sendText: vi.fn() } as any,
-    deviceTracking: { worldOptions: {}, raycastWorldMesh: () => hits } as any,
-    robotPresenter: { floorPose: () => null, deadzoneRadiusCm: () => null, floorWorldY: () => 0 } as any,
-    parent: {} as SceneObject, cameraObject: { getTransform: () => ({ getWorldPosition: () => new vec3(0, 100, 0) }) } as any, navGoalMarkerPrefab: {} as ObjectPrefab });
-  controller.applyView(view, origin); controller.setSelected(true);
-  const from = new vec3(0, 100, 0), direction = new vec3(0, -1, -1);
-  controller.aim("left", from, direction); controller.aim("right", from, direction);
-  expect(controller.interaction.snapshot().probes).toHaveLength(2);
-  controller.hold("left", from, direction, false);
-  controller.cancelSource("left");
-  expect(controller.interaction.snapshot().draft).toBeNull();
-  expect(controller.interaction.snapshot().probes.map(p => p.sourceId)).toEqual(["right"]);
-  hits = []; controller.aim("right", from, direction);
-  expect(controller.interaction.snapshot().probes).toHaveLength(1); // Stable floor survives scan gaps.
-  hits = [{ position: new vec3(0, 0, -100), normal: new vec3(0, 1, 0) }];
-  controller.aim("right", from, direction);
-  controller.aim("right", from, vec3.zero());
-  expect(controller.interaction.snapshot().probes).toEqual([]);
-  for (const invalid of [
-    { position: new vec3(0, 0, -100), normal: new vec3(0, 0, 1) },
-    { position: new vec3(0, 40, -100), normal: new vec3(0, 1, 0) },
-    { position: new vec3(0, 0, 100), normal: new vec3(0, 1, 0) },
-    { position: new vec3(0, 0, -1000), normal: new vec3(0, 1, 0) },
-  ]) {
-    hits = [{ position: new vec3(0, 0, -100), normal: new vec3(0, 1, 0) }];
-    controller.aim("right", from, direction);
-    expect(controller.interaction.snapshot().probes).toHaveLength(1);
-    hits = [invalid]; controller.aim("right", from, direction);
-    expect(controller.interaction.snapshot().probes).toEqual([]);
-  }
-});
-
-it.each([false, true])("streams marker drags across frames with selection %s across replans and feedback", selected => {
+it("streams marker drags across replans and feedback", () => {
   let point = new vec3(0, 0, -100);
   const cast = vi.fn(() => [{ position: point, normal: new vec3(0, 1, 0) }]);
   const options: any = {};
   const view: any = { connection: "ready", hasTrackingOrigin: true, nav: null, nav_goal: null,
-    capabilities: { navigation: { available: true, nav_goal: { preview: false, available: true } } }, state: null };
+    capabilities: { navigation: { available: true, nav_goal: { available: true } } }, state: null };
   const origin: any = { position: [0, 0, 0], orientation: [0, 0, 0, 1], alignment_id: "fixture-alignment", shared_frame_id: "fixture-map", odom_reference_id: "fixture-odom", tracking_reference_id: "fixture-tracking", confidence: 1, ts: 0 };
   const sendText = vi.fn();
   const authority = immediateAuthority({ now: () => getTime() });
@@ -90,13 +50,13 @@ it.each([false, true])("streams marker drags across frames with selection %s acr
     parent: {} as SceneObject, cameraObject: { getTransform: () => ({ getWorldPosition: () => new vec3(0, 100, 0) }) } as any, navGoalMarkerPrefab: {} as ObjectPrefab });
   controller.applyView(view, origin);
   const from = new vec3(0, 100, 0), ray = new vec3(0, -1, -1);
-  controller.aim("left", from, ray); controller.aim("right", from, ray);
+
   controller.release("left", from, ray);
   expect(cast).not.toHaveBeenCalled(); expect(options.enableWorldMeshesTracking).toBe(false);
   view.capabilities.estop = { available: true };
   view.nav_goal = { type: "nav_goal", ts: 1, pose: [1, 0, 0, 0], path_poses: [] };
   view.nav = { state: "following_path", outcome: null };
-  controller.applyView(view, origin); controller.setSelected(selected);
+  controller.applyView(view, origin);
   const marker = {} as SceneObject, body = {} as SceneObject;
   const hand = { inputType: 1, startPoint: from, direction: ray, isActive: () => true,
     isTriggering: true, currentInteractable: { getSceneObject: () => marker } };
@@ -143,10 +103,10 @@ it.each([false, true])("streams marker drags across frames with selection %s acr
   expect(options.enableWorldMeshesTracking).toBe(false);
 });
 
-it("keeps direct dragging continuous across scanned robot surfaces without allowing floor placement on them", () => {
+it("keeps direct dragging continuous across scanned robot surfaces", () => {
   let hit = { position: new vec3(0, 0, -100), normal: new vec3(0, 1, 0) };
   const view: any = { connection: "ready", hasTrackingOrigin: true, nav: null, nav_goal: null,
-    capabilities: { estop: { available: true }, navigation: { available: true, nav_goal: { preview: false, available: true } } }, state: null };
+    capabilities: { estop: { available: true }, navigation: { available: true, nav_goal: { available: true } } }, state: null };
   const origin: any = { position: [0, 0, 0], orientation: [0, 0, 0, 1], alignment_id: "fixture-alignment", shared_frame_id: "fixture-map", odom_reference_id: "fixture-odom", tracking_reference_id: "fixture-tracking", confidence: 1, ts: 0 };
   const controller = new SpecsNavigationController({ session: { collaboration: immediateAuthority({ now: () => getTime() }).collaboration, view: () => view, sendText: vi.fn() } as any,
     deviceTracking: { worldOptions: {}, raycastWorldMesh: () => [hit] } as any,
@@ -156,25 +116,24 @@ it("keeps direct dragging continuous across scanned robot surfaces without allow
   controller.applyView(view, origin);
   const from = new vec3(0, 100, 0);
   let time = 0; setMockTime(time);
-  controller.hold("left", from, new vec3(0, -1, -1), true);
+  controller.hold("left", from, new vec3(0, -1, -1));
   for (const x of [15, 20, 30, 40]) {
     // The robot's top/side replaces the floor hit while the pinch continues.
     hit = { position: new vec3(x / 2, 50, -50), normal: new vec3(0, 0, 1) };
     for (let i = 0; i < 30; i++) {
       setMockTime(time += 1 / 60);
-      controller.hold("left", from, new vec3(x / 100, -1, -1), true);
+      controller.hold("left", from, new vec3(x / 100, -1, -1));
     }
     expect(controller.interaction.isDragging()).toBe(true);
     const expected = specsNavigationPoseInTracking(new vec3(x, 0, -100), quat.quatIdentity()).position;
     controller.interaction.snapshot().position.forEach((value, index) => expect(value).toBeCloseTo(expected[index], 2));
   }
   (controller as any).render = () => {};
-  controller.cancelDrag(); controller.setSelected(true);
-  controller.aim("right", from, new vec3(0, -1, -1));
-  expect(controller.interaction.snapshot().probes).toEqual([]);
+  controller.cancelDrag();
+
   // Direct dragging stays on its plane even where the room scan is not floor.
-  controller.hold("left", from, new vec3(2, -1, -1), true);
-  for (let i = 0; i < 30; i++) { setMockTime(time += 1 / 60); controller.hold("left", from, new vec3(2.3, -1, -1), true); }
+  controller.hold("left", from, new vec3(2, -1, -1));
+  for (let i = 0; i < 30; i++) { setMockTime(time += 1 / 60); controller.hold("left", from, new vec3(2.3, -1, -1)); }
   expect(controller.interaction.isDragging()).toBe(true);
 });
 
@@ -191,17 +150,17 @@ it("rejects direct drag intersections outside the queried 20 metre ray segment",
 
 it("keeps an edge grab anchored instead of dragging the circle center to the pinch ray", () => {
   const view: any = { connection: "ready", hasTrackingOrigin: true, nav: null, nav_goal: null,
-    capabilities: { estop: { available: true }, navigation: { available: true, nav_goal: { preview: false, available: true } } } };
+    capabilities: { estop: { available: true }, navigation: { available: true, nav_goal: { available: true } } } };
   const controller = new SpecsNavigationController({ session: { collaboration: immediateAuthority({ now: () => getTime() }).collaboration, view: () => view, sendText: vi.fn() } as any,
     deviceTracking: { worldOptions: {}, raycastWorldMesh: () => [] } as any,
     robotPresenter: { floorPose: () => ({ position: new vec3(0, 0, -100), rotation: quat.quatIdentity() }) } as any,
     parent: {} as any, cameraObject: { getTransform: () => ({ getWorldPosition: () => new vec3(0, 100, 0) }) } as any, navGoalMarkerPrefab: {} as any });
   const origin: any = { position: [0, 0, 0], orientation: [0, 0, 0, 1], alignment_id: "fixture-alignment", shared_frame_id: "fixture-map", odom_reference_id: "fixture-odom", tracking_reference_id: "fixture-tracking", confidence: 1, ts: 0 };
   controller.applyView(view, origin); const from = new vec3(0, 100, 0);
-  for (let i = 0; i < 60; i++) { setMockTime(i / 60); controller.hold("left", from, new vec3(.15, -1, -1), true); }
+  for (let i = 0; i < 60; i++) { setMockTime(i / 60); controller.hold("left", from, new vec3(.15, -1, -1)); }
   expect(controller.interaction.isDragging()).toBe(false);
   expect(controller.currentPose()!.position).toEqual(new vec3(0, 0, -100));
-  for (let i = 60; i < 120; i++) { setMockTime(i / 60); controller.hold("left", from, new vec3(.45, -1, -1), true); }
+  for (let i = 60; i < 120; i++) { setMockTime(i / 60); controller.hold("left", from, new vec3(.45, -1, -1)); }
   expect(controller.interaction.isDragging()).toBe(true);
   expect(controller.currentPose()!.position.x).toBeCloseTo(30, 1);
 });
@@ -209,7 +168,7 @@ it("keeps an edge grab anchored instead of dragging the circle center to the pin
 it("does not place an attached marker at world zero while the robot floor is still unknown", () => {
   let floor: { position: vec3; rotation: quat } | null = null;
   const view: any = { connection: "ready", hasTrackingOrigin: true, nav: null, nav_goal: null,
-    capabilities: { navigation: { available: true, nav_goal: { preview: false, available: true } } } };
+    capabilities: { navigation: { available: true, nav_goal: { available: true } } } };
   const controller = new SpecsNavigationController({ session: { collaboration: immediateAuthority().collaboration, view: () => view } as any,
     deviceTracking: { worldOptions: {}, raycastWorldMesh: () => [] } as any,
     robotPresenter: { floorPose: () => floor, floorWorldY: () => floor?.position.y ?? null } as any,
@@ -221,7 +180,6 @@ it("does not place an attached marker at world zero while the robot floor is sti
   expect(controller.currentPose()!.position.y).toBe(8);
 });
 
-
 it("reports transport failure from navigation cancellation", () => {
   let view: any;
   const controller = new SpecsNavigationController({
@@ -230,7 +188,7 @@ it("reports transport failure from navigation cancellation", () => {
     robotPresenter: {} as any, cameraObject: { getTransform: () => ({ getWorldPosition: () => new vec3(0, 100, 0) }) } as any, parent: {} as any, navGoalMarkerPrefab: {} as any,
   });
   view = { connection: "ready", hasTrackingOrigin: true,
-    capabilities: { navigation: { available: true, nav_goal: { preview: false, available: true } }, estop: { available: true } },
+    capabilities: { navigation: { available: true, nav_goal: { available: true } }, estop: { available: true } },
     nav: { state: "following_path" }, nav_goal: null };
   controller.interaction.applyView(view, { position: [0, 0, 0], orientation: [0, 0, 0, 1], alignment_id: "fixture-alignment", shared_frame_id: "fixture-map", odom_reference_id: "fixture-odom", tracking_reference_id: "fixture-tracking", confidence: 1, ts: 0 }, null, 0);
   // No authored scene is needed to verify command success propagation.

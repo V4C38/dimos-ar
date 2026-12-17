@@ -234,8 +234,17 @@ def test_source_reset_stops_old_epoch_even_without_editing_owner():
     module._ws_server.schedule_disconnect_all = Mock()
     module._retire_robot_source()
     assert module._interaction_controller.state.epoch != old_epoch
-    assert module._manipulation_service.emergency_stop.call_args.args[0] == old_epoch
+    module._manipulation_service.emergency_stop.assert_not_called()
+    epoch, revision, request_id = module._manipulation_service.controlled_stop.call_args.args
+    assert epoch == old_epoch
     assert module._interaction_controller.state.motion_busy
+    module._on_manipulation_result(
+        ManipulationRequest(request_id, "cancel", "", {
+            "authority_epoch": epoch, "authority_revision": revision,
+        }), {"status": "aborted"},
+    )
+    assert not module._interaction_controller.state.motion_busy
+    assert not module._state_snapshot().safety["stopped"]
 
 
 @pytest.mark.asyncio
@@ -590,6 +599,54 @@ async def test_positive_agent_acknowledgement_is_cached_even_if_a_turn_starts():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("interrupt", [False, True])
+async def test_link_loss_retires_agent_and_only_restores_fresh_input(interrupt):
+    module = _module_with_localization([], agent_available=True)
+    module._agent_control = SimpleNamespace()
+    controller = module._interaction_controller
+    controller.state.connect("owner")
+    controller.state.confirm_native_mode("agent")
+    module._ws_server.connection_count = 0
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def call(method, *args, **kwargs):
+        if method == "ar_agent_set_manual":
+            assert args == (False,)
+            started.set()
+            await release.wait()
+        return True
+
+    rpc = SimpleNamespace(call=AsyncMock(side_effect=call), wait_idle=AsyncMock())
+    controller._native_mode_rpc = rpc
+    controller.stop_agent(preserve_mode=True)
+    await controller._agent_stop_task
+    assert controller.state.mode == "agent"
+    assert not controller.agent_input_available
+    await asyncio.sleep(0)
+    assert not started.is_set()
+    controller._recover_agent()
+    assert controller.mode_task is None
+    module._ws_server.connection_count = 1
+    controller._recover_agent()
+    await asyncio.wait_for(started.wait(), 1)
+    assert not controller.agent_input_available
+    await module.handle_agent_idle(True)
+    assert controller.state.agent_busy
+    if interrupt:
+        controller.stop_agent()
+        assert controller.state.mode == "manual"
+    release.set()
+    await controller._mode_task
+    if controller._agent_stop_task:
+        await asyncio.wait_for(controller._agent_stop_task, 1)
+    assert controller.state.mode == ("manual" if interrupt else "agent")
+    assert not controller.state.agent_busy
+    assert controller.agent_input_available is not interrupt
+    assert not controller.native_mode_uncertain
+    assert rpc.call.await_args.args[0] == ("ar_agent_takeover" if interrupt else "ar_agent_set_manual")
+
+
+@pytest.mark.asyncio
 async def test_unknown_agent_resume_does_not_cache_success_or_clear_uncertainty():
     module = _module_with_localization([], agent_available=True)
     module._interaction_controller.state.connect("owner")
@@ -706,48 +763,7 @@ async def test_controller_close_drains_owned_tasks_and_prevents_restart():
     assert controller._poll_task is None
     assert controller.mode_task is None
     rpc.close.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_closed_controller_rejects_inflight_preview_and_new_agent_input():
-
-    from dimos.ar.navigation.types import NavGoalFrame, NavGoalRequest
-
-    module = _module_with_localization([], agent_available=True)
-    controller = module._interaction_controller
-    owner = controller.state
-    owner.connect("owner")
-    owner.handle(
-        "owner",
-        InteractionRequest(
-            "grab", "acquire", owner.epoch, kind="navigation_planning",
-            position=(1.0, 0.0, 0.0), orientation=(0.0, 0.0, 0.0, 1.0),
-        ),
-    )
-    authority = owner.authority
-    target = owner.target
-    request = NavGoalRequest(
-        position=target.position, orientation=target.orientation, preview=True,
-        epoch=owner.epoch, lease_id=authority.lease_id, target_revision=target.revision,
-    )
-    entered, release = asyncio.Event(), asyncio.Event()
-
-    async def prepare(body):
-        entered.set()
-        await release.wait()
-        return body
-
-    module._ws_server.prepare_outbound_async = prepare
-    task = asyncio.create_task(controller.observe_preview(
-        "owner", request, NavGoalFrame(pose=(1.0, 0.0, 0.0, 0.0), path_poses=(), ts=1.0, shared_frame_id="session:test")
-    ))
-    await asyncio.wait_for(entered.wait(), 1)
-    await controller.close()
-    release.set()
-    await task
-    assert owner.preview is None
-    owner.stop()
-    owner.confirm_native_mode("agent")
+    controller.state.confirm_native_mode("agent")
     assert not controller.agent_input_available
 
 
@@ -757,7 +773,7 @@ def test_navigation_marker_cancel_stops_only_navigation_without_latching_safety(
     for client in ("owner", "other"):
         state.connect(client)
     state.handle("owner", InteractionRequest(
-        "grab", "acquire", state.epoch, kind="navigation_planning", source_id="hand"
+        "grab", "acquire", state.epoch, kind="live", source_id="hand"
     ))
     state.set_active_goal({"type": "nav_goal", "ts": 42.0,
                            "pose": [1, 2, 0, 0], "path_poses": []})
@@ -772,56 +788,85 @@ def test_navigation_marker_cancel_stops_only_navigation_without_latching_safety(
     module._on_interaction_request(request, "other")
     module._navigation_service.cancel.assert_called_once()
     module._on_interaction_request(InteractionRequest(
-        "next", "acquire", state.epoch, kind="navigation_planning", source_id="hand"
+        "next", "acquire", state.epoch, kind="live", source_id="hand"
     ), "other")
     reply = json.loads(module._ws_server.interaction_sent[-1][1])
     assert reply["status"] == "accepted"
 
 
+@pytest.mark.parametrize("projecting", [False, True])
+def test_indicator_grab_interrupts_navigation_once_and_keeps_exclusive_control(projecting):
+    module = _module_with_localization([])
+    state = module._interaction_controller.state
+    state.connect("owner")
+    state.connect("other")
+    epoch = state.epoch
+    pose = {"position": (1, 0, 0), "orientation": (0, 0, 0, 1)}
+    lease = state.handle("other", InteractionRequest(
+        "goal", "acquire", epoch, kind="live", **pose,
+    )).lease_id
+    state.handle("other", InteractionRequest(
+        "commit", "release", epoch, lease_id=lease, sequence=1, **pose,
+    ))
+    assert state.target is not None
+    if not projecting:
+        state.set_active_goal({"ts": 42.0})
+    module._navigation_service.cancel = Mock()
+    grab = InteractionRequest(
+        "grab", "acquire", epoch, kind="joystick", source_id="robot-indicator",
+    )
+    module._on_interaction_request(grab, "owner")
+    module._on_interaction_request(grab, "owner")
+    assert state.indicator_held and state.target is None and state.active_goal is None
+    assert not module._safety.stopped
+    module._navigation_service.cancel.assert_called_once()
+    for kind, source in [("live", "hand"), ("navigation_planning", "navigation-map"),
+                         ("joystick", "joystick")]:
+        result = state.handle("other", InteractionRequest(
+            f"new-{kind}", "acquire", epoch, kind=kind, source_id=source,
+        ))
+        assert result.status == "busy"
+    lease = state.authority.lease_id
+    assert state.handle("owner", InteractionRequest(
+        "update", "update", epoch, lease_id=lease, sequence=1, **pose,
+    )).status == "rejected"
+    module._on_interaction_request(InteractionRequest(
+        "end", "release", epoch, lease_id=lease, sequence=2,
+    ), "owner")
+    assert state.authority is None and state.target is None
+    state.set_active_goal({"ts": 58.0})
+    module._on_interaction_request(grab, "owner")
+    assert state.active_goal == {"ts": 58.0}
+    module._navigation_service.cancel.assert_called_once()
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("rebase", [False, True])
-async def test_rebase_during_preview_asset_preparation_discards_old_geometry(rebase):
-    import asyncio
-    from types import SimpleNamespace
-    from unittest.mock import Mock
-
-    import numpy as np
-
-    from dimos.ar.navigation.types import NavGoalFrame, NavGoalRequest
-    from dimos.ar.replication.controller import InteractionController
-    from dimos.ar.replication.interaction import InteractionRequest
-
-    entered, finish = asyncio.Event(), asyncio.Event()
-
-    async def prepare(body):
-        entered.set()
-        await finish.wait()
-        return body
-
-    ports = SimpleNamespace(prepare_outbound=prepare, previews=lambda: Mock())
-    controller = InteractionController(ports)
-    owner = controller.state
-    owner.connect("a")
-    acquired = owner.handle("a", InteractionRequest("grab", "acquire", owner.epoch,
-                            acquisition_id="grab", kind="navigation_planning"))
-    owner.handle("a", InteractionRequest("update", "update", owner.epoch,
-                 lease_id=acquired.lease_id, sequence=1, position=(1., 2., 0.),
-                 orientation=(0., 0., 0., 1.)))
-    request = NavGoalRequest(position=(1., 2., 0.), orientation=(0., 0., 0., 1.),
-                 preview=True, epoch=owner.epoch, lease_id=acquired.lease_id,
-                 sequence=2, target_revision=owner.target.revision)
-    frame = NavGoalFrame(pose=(1., 2., 0., 0.), path_poses=[(1., 2., 0., 0.)],
-                         ts=1., shared_frame_id="session:test", preview=True)
-    task = asyncio.create_task(controller.observe_preview("a", request, frame))
-    await entered.wait()
-    epoch, authority = owner.epoch, owner.authority
-    matrix = np.eye(4)
-    matrix[0, 3] = 10
-    if rebase:
-        controller.rebase_shared_frame(matrix, shared_frame_id="vps:office")
-    else:
-        controller.frame_changed()
-    finish.set()
-    await task
-    assert owner.preview is None
-    assert owner.epoch == epoch and owner.authority == authority
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_indicator_takeover_waits_for_agent_and_respects_pending_release(cancel):
+    module = _module_with_localization([], agent_available=True)
+    module._agent_control = Mock()
+    controller = module._interaction_controller
+    state = controller.state
+    state.connect("owner")
+    state.confirm_native_mode("agent")
+    state.set_active_goal({"ts": 42.0})
+    rpc = AsyncMock(return_value=True)
+    controller._native_mode_rpc = SimpleNamespace(call=rpc)
+    for malformed in ({"kind": "live"}, {"kind": "joystick", "group_id": "arm"}):
+        module._on_interaction_request(InteractionRequest(
+            "bad", "takeover", state.epoch, source_id="robot-indicator", **malformed,
+        ), "owner")
+        assert controller.mode_task is None
+    grab = InteractionRequest(
+        "grab", "takeover", state.epoch, kind="joystick", source_id="robot-indicator",
+    )
+    module._on_interaction_request(grab, "owner")
+    assert state.authority is None
+    if cancel:
+        module._on_interaction_request(InteractionRequest(
+            "abort", "cancel_acquire", state.epoch, acquisition_id="grab",
+        ), "owner")
+    await controller.mode_task
+    rpc.assert_awaited_once_with("ar_agent_takeover", timeout=2)
+    assert state.mode == "manual" and state.active_goal is None
+    assert state.indicator_held is not cancel

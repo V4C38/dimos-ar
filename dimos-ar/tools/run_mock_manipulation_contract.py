@@ -46,7 +46,7 @@ def runtime_command(python: Path, config: Path) -> list[str]:
     if not cli.is_file():
         raise ValueError(f"No dimOS CLI beside {python}; install dimos-ar[manipulation] in that environment")
     return [str(python), str(cli), "--simulation=mock", "--viewer=none", "run",
-            "dimos-ar.openyam-ar-planner", "--config", str(config)]
+            "dimos-ar.openyam-ar-teleop", "--config", str(config)]
 
 
 def write_configuration(directory: Path, port: int) -> Path:

@@ -6,9 +6,10 @@ it("retires robot picking and outlines when disconnect clears the description", 
   // focused on the connected -> disconnected model boundary that crashed Preview.
   const colliderRoot = { enabled: true, getTransform: () => ({ setLocalPosition: vi.fn() }) };
   const outline = { hide: vi.fn() }, circle = { hide: vi.fn() }, connector = { hide: vi.fn() };
+  const setAgentLabel = vi.fn();
   const renderer = Object.assign(Object.create(RobotWorldRenderer.prototype), {
     colliderRoot, markerRoot: { enabled: true }, collider: { shape: {} }, outline, circle, connector,
-    correction: { reset: vi.fn() },
+    correction: { reset: vi.fn() }, setAgentLabel,
   }) as RobotWorldRenderer;
   renderer.setRobot({ display_name: "Go2", body_bounds_m: [0.7, 0.5, 0.55], footprint_m: [0.7, 0.5], base_height_m: 0.33 });
   renderer.setSelected(true);
@@ -16,4 +17,45 @@ it("retires robot picking and outlines when disconnect clears the description", 
   expect(() => renderer.setRobot(null)).not.toThrow();
   expect(colliderRoot.enabled).toBe(false);
   expect(outline.hide).toHaveBeenCalled(); expect(circle.hide).toHaveBeenCalled(); expect(connector.hide).toHaveBeenCalled();
+  expect(setAgentLabel).toHaveBeenLastCalledWith(null);
+});
+
+it("updates the Agent status independently from robot activity and connection tone", () => {
+  const status = { text: "" };
+  const setAgentLabel = vi.fn();
+  const triangles = vi.fn();
+  const renderer = Object.assign(Object.create(RobotWorldRenderer.prototype), {
+    status, setAgentLabel,
+    title: { getBoundingBox: () => ({ getSize: () => ({ x: 4 }) }) },
+    detail: { getSceneObject: () => ({ enabled: true }) },
+    dot: { object: { getTransform: () => ({ setLocalPosition: vi.fn() }) }, triangles },
+  }) as RobotWorldRenderer;
+  renderer.labels("Go2", "Executing", "", "success");
+  renderer.labels("Go2", "Executing", "", "success", "Agent listening");
+  expect(setAgentLabel).toHaveBeenLastCalledWith("Agent listening");
+  expect(status.text).toBe("Executing");
+  expect(triangles).toHaveBeenCalledOnce();
+  renderer.labels("Go2", "Executing", "", "success", "Agent responding");
+  expect(setAgentLabel).toHaveBeenLastCalledWith("Agent responding");
+  renderer.labels("Go2", "Executing", "", "success");
+  expect(setAgentLabel).toHaveBeenLastCalledWith(null);
+  expect(status.text).toBe("Executing");
+});
+
+it("scales the single indicator without displacing its collider from the corrected position", () => {
+  const corrected = new vec3(15, 5, -170);
+  const setLocalScale = vi.fn(), setWorldPosition = vi.fn();
+  const markerRoot = { getTransform: () => ({ setWorldPosition }) };
+  const renderer = Object.assign(Object.create(RobotWorldRenderer.prototype), {
+    markerRoot, indicator: { object: { getTransform: () => ({ getWorldPosition: () => corrected, setLocalScale }) } },
+    connector: { object: { getTransform: () => ({ setWorldPosition: vi.fn() }) } },
+    correction: { update: vi.fn() },
+  }) as RobotWorldRenderer;
+  renderer.setSphereControl(true, 1.2);
+  renderer.updateCorrection(null, null, 1024);
+  expect(setLocalScale).toHaveBeenCalledWith(new vec3(1.2, 1.2, 1.2));
+  expect(setWorldPosition).toHaveBeenCalledWith(corrected);
+  expect(renderer.ownsSphere(markerRoot as SceneObject)).toBe(true);
+  renderer.setSphereControl(false, 1);
+  expect(renderer.ownsSphere(markerRoot as SceneObject)).toBe(false);
 });

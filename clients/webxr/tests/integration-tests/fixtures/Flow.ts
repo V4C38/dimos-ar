@@ -1,7 +1,7 @@
 import { mkdir, writeFile, copyFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, type Page, type TestInfo } from "@playwright/test";
-import { shared } from "./Runtime";
+import { exitXR, shared } from "./Runtime";
 
 export class Flow {
   readonly checks: {
@@ -68,11 +68,11 @@ export class Flow {
             ui: app?.client.ui.snapshot(),
             successProgress: app?.client.ui.snapshot().setupSuccessProgress,
             tracking: app?.tracking,
-            source: app?.menuAnchor.source?.handedness,
+            source: app?.inputController.panels.menuAnchor.source?.handedness,
             navigation: app?.client.navigation.interaction.snapshot(),
             interaction: app?.client.session.collaboration.raw(),
-            preview: app?.client.session.view().nav_preview,
-            previewVisible: app?.client.previewRoute.object.visible,
+            markerVisible: app?.client.navigation.marker.object.visible,
+            routeVisible: app?.client.route.object.visible,
           };
         })
         .catch(() => null);
@@ -116,7 +116,11 @@ export class Flow {
       join(this.directory, "case-results.json"),
       JSON.stringify({ checks: this.checks, testStatus: info.status }, null, 2),
     );
-    await this.page.close();
+    try {
+      await exitXR(this.page);
+    } finally {
+      await this.page.close();
+    }
     if (!video) throw new Error("Integration recording unavailable");
     await video.saveAs(join(this.directory, "recording.webm"));
   }

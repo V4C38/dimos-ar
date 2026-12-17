@@ -19,5 +19,7 @@ Calibration is read only from named profiles in `~/.config/dimos/ar-profiles.jso
 The launcher does not import the native global `armodule` section, rename existing
 profiles, or copy credentials from a repository-root `.env`. Credentials belong in
 `launcher/.env`; source choices belong in `ar-launcher.json`. Existing files are
-left in place. Each run uses an immutable native config snapshot that replaces its
-AR section with the selected profile and preserves other dimOS configuration.
+left in place. Each AR run uses an immutable native config snapshot that replaces
+its AR section with the selected profile and preserves unrelated dimOS settings.
+The `unitree-go2-map` snapshot omits the AR section and configures the LiDAR
+mapper to save to the path in the Go2 profile.

@@ -15,28 +15,186 @@ import time
 from typing import Any
 
 from dimos_lcm.std_msgs import Bool, String
+from reactivex import Subject
+from reactivex.disposable import CompositeDisposable
 
 from dimos.ar.navigation.control_fence import NavigationControlFence
+from dimos.ar.navigation.route_search import route_cells
 from dimos.core.core import rpc
 from dimos.core.module import Module
 from dimos.core.stream import Out
 from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
 from dimos.msgs.geometry_msgs.Twist import Twist
+from dimos.msgs.geometry_msgs.Vector3 import Vector3
+from dimos.msgs.nav_msgs.OccupancyGrid import OccupancyGrid
+from dimos.msgs.nav_msgs.Path import Path
+from dimos.navigation.base import NavigationState
 from dimos.navigation.go2.replanning_a_star.global_planner import GlobalPlanner
+from dimos.navigation.go2.replanning_a_star.local_planner import LocalPlanner, StopMessage
 from dimos.navigation.go2.replanning_a_star.module import ReplanningAStarPlanner
 from dimos.utils.logging_config import setup_logger
+from dimos.utils.trigonometry import angle_diff
 
 logger = setup_logger()
 
 
+class _PathWorker(LocalPlanner):  # type: ignore[misc]
+    def stop_planning(self) -> None:
+        # A retired worker may still be inside a control iteration. Its own
+        # finally block resets its state after the iteration has finished.
+        # Keep the thread reference so this worker is never assigned a second path.
+        self._stop_planning_event.set()
+
+    def get_state(self) -> NavigationState:
+        if self._stop_planning_event.is_set():
+            return NavigationState.IDLE
+        return super().get_state()  # type: ignore[no-any-return]
+
+
 class ARGlobalPlanner(GlobalPlanner):  # type: ignore[misc]
-    def __init__(self, emit_status: Callable[[float, str], None], *args: Any,
-                 control_fence: NavigationControlFence | None = None, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
+    _replan_reason: StopMessage | None
+
+    def __init__(
+        self, emit_status: Callable[[float, str], None], *,
+        robot_width: float, robot_rotation_diameter: float,
+        nerf_speed: float = 1.0, simulation: bool = False,
+        control_fence: NavigationControlFence | None = None,
+    ) -> None:
+        super().__init__(
+            robot_width=robot_width, robot_rotation_diameter=robot_rotation_diameter,
+            nerf_speed=nerf_speed, simulation=simulation,
+        )
         self._ar_emit_status = emit_status
         self._ar_latest_goal_ts = float("-inf")
         self._ar_stopped_at = float("-inf")
         self._ar_control_fence = control_fence
+        self._ar_worker_config = (robot_width, nerf_speed, simulation)
+        self._ar_cmd_vel: Subject[Twist] = Subject()
+        self._ar_navigation_costmap: Subject[OccupancyGrid] = Subject()
+        self._ar_worker_subscriptions = CompositeDisposable()
+        self._disposables.add(self._ar_worker_subscriptions)
+        self._ar_replace_worker()
+
+    @property
+    def cmd_vel(self) -> Subject[Twist]:
+        return self._ar_cmd_vel
+
+    @property
+    def navigation_costmap(self) -> Subject[OccupancyGrid]:
+        return self._ar_navigation_costmap
+
+    def _ar_replace_worker(self) -> None:
+        self._ar_worker_subscriptions.clear()
+        robot_width, nerf_speed, simulation = self._ar_worker_config
+        worker = _PathWorker(
+            self._navigation_map, self._goal_tolerance, robot_width=robot_width,
+            nerf_speed=nerf_speed, simulation=simulation,
+        )
+        self._local_planner = worker
+        if self._current_odom is not None:
+            worker.handle_odom(self._current_odom)
+
+        # A callback already in flight can outlive subscription disposal.
+        def guarded(action: Callable[[Any], None]) -> Callable[[Any], None]:
+            def forward(message: Any) -> None:
+                with self._lock:
+                    if (worker is self._local_planner and self._current_goal is not None
+                            and not worker._stop_planning_event.is_set()):
+                        action(message)
+            return forward
+
+        self._ar_worker_subscriptions.add(worker.cmd_vel.subscribe(
+            guarded(self._ar_cmd_vel.on_next)
+        ))
+        self._ar_worker_subscriptions.add(worker.navigation_costmap.subscribe(
+            guarded(self._ar_navigation_costmap.on_next)
+        ))
+        self._ar_worker_subscriptions.add(worker.stopped_navigating.subscribe(
+            guarded(self._on_stopped_navigating)
+        ))
+
+    def start(self) -> None:
+        # Worker subscriptions are scoped to a path instead of the monitor's lifetime.
+        self._stop_planner.clear()
+        self._thread = threading.Thread(target=self._thread_entrypoint, daemon=True)
+        self._thread.start()
+
+    def handle_odom(self, msg: PoseStamped) -> None:
+        # Keep the active worker and the global monitor on the same odometry.
+        with self._lock:
+            super().handle_odom(msg)
+
+    def _at_goal(self, goal: PoseStamped, odom: PoseStamped) -> bool:
+        distance = math.hypot(goal.x - odom.x, goal.y - odom.y)
+        yaw_error = angle_diff(goal.orientation.euler[2], odom.orientation.euler[2])
+        return bool(distance < self._goal_tolerance and abs(yaw_error) < self._rotation_tolerance)
+
+    def _plan_path(self) -> None:
+        goal, odom = self._current_goal, self._current_odom
+        if goal is not None and odom is not None and self._at_goal(goal, odom):
+            self.cancel_goal(arrived=True)
+        else:
+            super()._plan_path()
+
+    def _thread_entrypoint(self) -> None:
+        last_state = None
+        last_stuck_check = time.perf_counter()
+        while not self._stop_planner.is_set():
+            self._replan_event.wait(timeout=0.1)
+            # Consume worker events and evaluate odometry in the same critical
+            # section as cancellation and replacement.
+            with self._lock:
+                if self._stop_planner.is_set():
+                    break
+                reason = self._replan_reason
+                self._replan_reason = None
+                self._replan_event.clear()
+                goal, odom = self._current_goal, self._current_odom
+                if goal is None or odom is None:
+                    continue
+                if reason is not None:
+                    self._handle_stop_message(reason)
+                    last_stuck_check = time.perf_counter()
+                    continue
+                if self._at_goal(goal, odom):
+                    self.cancel_goal(arrived=True)
+                    continue
+                worker = self._local_planner
+                deviation = worker.get_distance_to_path()
+                if deviation is not None and deviation > self._max_path_deviation:
+                    logger.info("Robot veered off track. Replanning.", deviation=round(deviation, 2),
+                                threshold=self._max_path_deviation)
+                    self._replan_path()
+                    last_stuck_check = time.perf_counter()
+                    continue
+                state = (worker, worker.get_unique_state()[1])
+                if state != last_state:
+                    last_state = state
+                    last_stuck_check = time.perf_counter()
+                    continue
+                if (time.perf_counter() - last_stuck_check > self._stuck_time_window
+                        and self._position_tracker.is_stuck()):
+                    logger.info("Robot is stuck. Replanning.")
+                    self._replan_path()
+                    last_stuck_check = time.perf_counter()
+
+    def _find_wide_path(self, goal: Vector3, robot_pos: Vector3) -> Path | None:
+        # Keep the pinned Go2 map selection and footprint handling. Only replace
+        # the search, before native _plan_path publishes and tracks one path.
+        distance = math.hypot(goal.x - robot_pos.x, goal.y - robot_pos.y)
+        navigation_map = self._navigation_map if distance > 1.5 else self._navigation_map_near
+        costmap = navigation_map.make_gradient_costmap(1.1)
+        self._clear_robot_footprint(costmap, navigation_map.binary_costmap, robot_pos)
+        start = costmap.world_to_grid(robot_pos)
+        end = costmap.world_to_grid(goal)
+        cells = route_cells(costmap.grid, (int(start.x), int(start.y)), (int(end.x), int(end.y)))
+        if not cells:
+            return None
+        poses = []
+        for cell in cells:
+            point = costmap.grid_to_world(cell)
+            poses.append(PoseStamped(frame_id=costmap.frame_id, position=[point.x, point.y, 0.0]))
+        return Path(frame_id=costmap.frame_id, poses=poses)
 
     def handle_goal_request(self, goal: PoseStamped, *, control_generation: int | None = None) -> bool:
         # Serialize accepted identity with cancellation/publication. The native
@@ -76,7 +234,13 @@ class ARGlobalPlanner(GlobalPlanner):  # type: ignore[misc]
     def cancel_goal(self, *, but_will_try_again: bool = False, arrived: bool = False) -> None:
         with self._lock:
             goal = self._current_goal
+            self._replan_reason = None
+            self._replan_event.clear()
+            if goal is not None:
+                self._ar_cmd_vel.on_next(Twist.zero())
             super().cancel_goal(but_will_try_again=but_will_try_again, arrived=arrived)
+            if but_will_try_again and self._local_planner._thread is not None:
+                self._ar_replace_worker()
             if goal is not None and not but_will_try_again:
                 self._ar_emit_status(float(goal.ts), "succeeded" if arrived else "failed")
 

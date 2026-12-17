@@ -8,18 +8,27 @@ import type { Vec3 } from "../ClientContracts";
 export const WORLD_DASH_STYLE = { widthM: 0.00275, dashM: 0.012, gapM: 0.01, nearWidthScale: 0.75 } as const;
 
 export const FLOOR_MARKER_STYLE = {
-  strokeM: 0.008, radiusM: 0.2144, idleOpacity: 0.35,
-  selectedOpacity: 0.6, dragOpacity: 0.85,
+  strokeM: 0.008, radiusM: 0.2144, idleOpacity: 0.45,
+  selectedOpacity: 0.7, dragOpacity: 0.95,
 } as const;
 
 export const ROBOT_LINE_STYLE = {
   hoverWidthM: 0.00092, selectedWidthM: WORLD_DASH_STYLE.widthM * 0.9,
-  hoverOpacity: 0.45, selectedOpacity: 0.8, dashM: WORLD_DASH_STYLE.dashM, gapM: WORLD_DASH_STYLE.gapM,
+  hoverOpacity: 0.55, selectedOpacity: 0.9, dashM: WORLD_DASH_STYLE.dashM, gapM: WORLD_DASH_STYLE.gapM,
 } as const;
 
+export const ROBOT_CORRECTION_STYLE = { markerOpacity: 0.4, connectorOpacity: 0.34 } as const;
+
 export const ROUTE_STYLE = {
-  strokeM: WORLD_DASH_STYLE.widthM, dashM: WORLD_DASH_STYLE.dashM, gapM: WORLD_DASH_STYLE.gapM, ribbonWidthM: 0.008,
-  previewOpacity: 0.6, confirmedOpacity: 0.85,
+  strokeM: WORLD_DASH_STYLE.widthM * 1.2, dashM: WORLD_DASH_STYLE.dashM, gapM: WORLD_DASH_STYLE.gapM, ribbonWidthM: 0.0096,
+  confirmedOpacity: 0.95,
+} as const;
+
+export const NAVIGATION_MAP_MARKER_STYLE = {
+  routeWidthM: 0.0018, headingHeightM: 0.006, targetHeightM: 0.0045,
+  // +X points forward. The shaft and head share edges without overlapping.
+  arrow: [[1, 0], [0.2, 0.5], [0.2, 0.19], [-0.65, 0.19], [-0.65, -0.19], [0.2, -0.19], [0.2, -0.5]],
+  arrowIndices: [0, 1, 2, 0, 2, 5, 0, 5, 6, 2, 3, 4, 2, 4, 5],
 } as const;
 
 /** Connected circle segments keep dash distances physical as the marker radius changes. */
@@ -59,7 +68,8 @@ export const ROBOT_LABEL_STYLE = {
   widthM: 0.24, paddingM: 0.014, offsetYM: 0.075,
   title: { emM: 0.02, xM: 0.008, yM: 0.09, widthM: 0.196 },
   activity: { emM: 0.028, yM: 0.064, widthM: 0.212 },
-  detail: { emM: 0.013, yM: 0.026, widthM: 0.212 },
+  agent: { emM: 0.016, yM: 0.026, widthM: 0.212 },
+  detail: { emM: 0.013, yM: 0.026, agentYM: 0.004, widthM: 0.212 },
   dot: { radiusM: 0.0045, yM: 0.079, gapM: 0.016 },
 } as const;
 export const SETUP_SUCCESS_STYLE = {
@@ -92,6 +102,7 @@ export const VIEWER_NOTIFICATION_STYLE = { upwardTiltRad: Math.PI / 15 } as cons
 export const NAVIGATION_CANCEL_STYLE = {
   revealS: 0.28, heightM: 0.38, connectorClearanceM: 0.105,
   diameterM: 0.12, glyphLengthM: 0.044, glyphWidthM: 0.0065,
+  connectorWidthM: WORLD_DASH_STYLE.widthM * 1.2, connectorOpacity: 0.7,
 } as const;
 
 /** Cancel rises and grows together; its connector ends below the scaled label. */
@@ -166,3 +177,10 @@ export class MarkerCorrectionTrail {
 
   reset(): void { this.origin = null; this.previous = this.start = this.displayedPosition = null; this.scale = 1; }
 }
+export const SPEAKER_SEGMENTS = [
+  [-1.4, -0.5, -0.8, -0.5], [-0.8, -0.5, 0, -1.2], [0, -1.2, 0, 1.2],
+  [0, 1.2, -0.8, 0.5], [-0.8, 0.5, -1.4, 0.5], [-1.4, 0.5, -1.4, -0.5],
+] as const;
+export const SPEAKER_WAVE_SEGMENTS = [
+  [0.5, -0.7, 0.9, 0], [0.9, 0, 0.5, 0.7], [1, -1.2, 1.6, 0], [1.6, 0, 1, 1.2],
+] as const;

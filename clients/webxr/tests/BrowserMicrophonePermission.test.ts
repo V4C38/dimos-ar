@@ -51,3 +51,14 @@ it("lets the user retry after denial even without the permissions query", async 
   await vi.waitFor(() => expect(microphone.state).toBe("granted"));
   expect(microphone.error).toBeNull();
 });
+
+it("restores the request state and offers device guidance when capture throws synchronously", () => {
+  const getUserMedia = vi.fn(() => {
+    throw new DOMException("Device unavailable", "NotReadableError");
+  });
+  vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+  const microphone = new BrowserMicrophonePermission(vi.fn());
+  microphone.request();
+  expect(microphone.state).toBe("needed");
+  expect(microphone.error).toContain("close other apps using it");
+});

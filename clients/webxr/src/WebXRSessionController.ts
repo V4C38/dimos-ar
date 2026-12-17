@@ -1,4 +1,5 @@
 import { reportDiagnostic } from "./diagnostics/Diagnostics";
+import { TrackingLossReview } from "@dimos-ar-client/presentation/ControlPanelPresentation";
 
 export interface WebXRSessionPorts {
   renderer(): { getReferenceSpace(): XRReferenceSpace | null; setReferenceSpace(reference: XRReferenceSpace): void };
@@ -19,7 +20,8 @@ export class WebXRSessionController {
   private sessionValue: XRSession | null = null;
   private reference: XRReferenceSpace | null = null;
   private trackingValue = false;
-  private pendingReview: string | null = null;
+  private readonly trackingLossReview = new TrackingLossReview();
+  private recoveringReference = false;
   private lastFrameTime: number | null = null;
 
   constructor(private readonly ports: WebXRSessionPorts) {}
@@ -56,16 +58,18 @@ export class WebXRSessionController {
     // A renderer wrapper change is not a tracking reset within the same session.
     if (renderer.getReferenceSpace() !== reference) renderer.setReferenceSpace(reference);
     const viewer = frame.getViewerPose(reference);
+    const tracking = !!viewer && !viewer.emulatedPosition;
+    const review = this.trackingLossReview.observe(tracking, this.recoveringReference || this.ports.localized(), time / 1000);
     if (!viewer || viewer.emulatedPosition) {
       if (this.trackingValue) this.suspend();
       return null;
     }
     if (!this.trackingValue) {
-      if (this.pendingReview && this.ports.setupCompleted()) {
-        reportDiagnostic("alignment-review", { reason: this.pendingReview });
-        this.ports.reviewAlignment(this.pendingReview);
+      if (review && this.ports.setupCompleted()) {
+        reportDiagnostic("alignment-review", { reason: "tracking-loss" });
+        this.ports.reviewAlignment("tracking-loss");
       }
-      this.pendingReview = null;
+      this.recoveringReference = false;
       this.trackingValue = true;
       this.ports.resume();
     }
@@ -76,6 +80,8 @@ export class WebXRSessionController {
 
   detach(): void {
     this.ports.detach();
+    this.trackingLossReview.clear();
+    this.recoveringReference = false;
     this.lastFrameTime = null;
     this.trackingValue = false;
     this.sessionValue?.removeEventListener("visibilitychange", this.onVisibility);
@@ -93,7 +99,8 @@ export class WebXRSessionController {
   }
 
   private reset(): void {
-    this.pendingReview = null;
+    this.trackingLossReview.clear();
+    this.recoveringReference = false;
     this.lastFrameTime = null;
     this.trackingValue = false;
     this.ports.reset();
@@ -101,15 +108,18 @@ export class WebXRSessionController {
 
   private readonly onInputChange = () => this.ports.inputSourcesChanged();
   private readonly onVisibility = () => {
-    if (this.sessionValue?.visibilityState !== "visible") this.suspend();
+    if (this.sessionValue?.visibilityState !== "visible") {
+      this.trackingLossReview.clear();
+      this.suspend();
+    }
   };
   private readonly onReset = (event: Event) => {
     const transform = (event as XRReferenceSpaceEvent).transform;
     reportDiagnostic("reference-space-reset", { compensated: Boolean(transform) });
     if (!transform || !this.reference) {
-      if (this.pendingReview !== null) return;
+      if (this.recoveringReference) return;
       if (this.ports.localized()) {
-        this.pendingReview = "reference-reset";
+        this.recoveringReference = true;
         this.suspend();
         this.ports.recoverUnknownReset();
       } else this.reset();

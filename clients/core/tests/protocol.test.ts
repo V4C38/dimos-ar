@@ -26,14 +26,14 @@ function decodeNavigation(value: Record<string, unknown>) {
   const snapshot = navigationSnapshot(null, value as unknown as import("../src/ClientContracts").NavGoal);
   const decoded = decodeOutbound(JSON.stringify(snapshot));
   if (decoded.type !== "interaction_state") throw new Error("Missing navigation snapshot");
-  return (value.preview ? decoded.preview : decoded.active_goal)!;
+  return decoded.active_goal!;
 }
 
 const HELLO_FIXTURE = { ...helloAt(1234.567), time_sync: { ts_client: 1234.567, ts_server: 5678.901 } };
 
-it("preserves actionable local-dictation availability and bounds its setup reason", () => {
+it("preserves actionable server dictation availability and bounds its setup reason", () => {
   const unavailable = { ...HELLO_FIXTURE, speech_transcription: false,
-    speech_transcription_reason: "Install the speech extra in the selected dimOS environment." };
+    speech_transcription_reason: "Set OPENAI_API_KEY on the server and reconnect to use dictation." };
   expect(decodeOutbound(JSON.stringify(unavailable))).toMatchObject({
     speech_transcription: false, speech_transcription_reason: unavailable.speech_transcription_reason,
   });
@@ -161,7 +161,7 @@ describe("decodeOutbound fixtures", () => {
 
   it("decodes hello from PROTOCOL.md", () => {
     const hello = decodeOutbound(JSON.stringify(HELLO_FIXTURE));
-    expect(hello).toEqual({ ...HELLO_FIXTURE, capabilities: { ...HELLO_FIXTURE.capabilities, navigation: { ...HELLO_FIXTURE.capabilities.navigation, nav_goal: { ...HELLO_FIXTURE.capabilities.navigation.nav_goal, preview: false } } } });
+    expect(hello).toEqual(HELLO_FIXTURE);
   });
 
   it("decodes state from PROTOCOL.md", () => {
@@ -630,27 +630,6 @@ describe("localization_observations binary", () => {
   });
 });
 
-it("decodes explicit preview support and ordinary goals", () => {
-  const hello = structuredClone(HELLO_FIXTURE);
-  Object.assign(hello.capabilities.navigation.nav_goal, { preview: true });
-  const decoded = decodeOutbound(JSON.stringify(hello));
-  expect(decoded.type === "hello" && decoded.capabilities.navigation.nav_goal.preview).toBe(true);
-  expect(JSON.parse(encodeNavGoalRequest({ epoch: "test", lease_id: "test", sequence: 1, position: [1, 2, 0], orientation: [0, 0, 0, 1], preview: true })).preview).toBe(true);
-  expect(JSON.parse(encodeNavGoalRequest({ epoch: "test", lease_id: "test", sequence: 1, position: [1, 2, 0], orientation: [0, 0, 0, 1] })).preview).toBeUndefined();
-  expect(decodeNavigation({ type: "nav_goal", preview: true, path_poses: [], ts: 1 })).toEqual({ type: "nav_goal", preview: true, pose: null, path_poses: [], ts: 1 });
-  expect(() => decodeNavigation({ type: "nav_goal", preview: "true", path_poses: [], ts: 1 })).toThrow(/boolean/);
-});
-
-it("preserves preview correlation and rejects malformed identities without changing normal goals", () => {
-  const pose = { position: [1, 2, 0] as [number, number, number], orientation: [0, 0, 0, 1] as [number, number, number, number] };
-  const request = JSON.parse(encodeNavGoalRequest({ epoch: "test", lease_id: "test", sequence: 1, ...pose, preview: true, preview_id: "aim-1" }));
-  expect(request.preview_id).toBe("aim-1");
-  expect(decodeNavigation({ type: "nav_goal", preview: true, preview_id: "aim-1", path_poses: [], ts: 1 })).toMatchObject({ preview_id: "aim-1", preview: true });
-  expect(() => encodeNavGoalRequest({ epoch: "test", lease_id: "test", sequence: 1, ...pose, preview_id: "aim-1" })).toThrow(/requires preview/);
-  expect(() => encodeNavGoalRequest({ epoch: "test", lease_id: "test", sequence: 1, ...pose, preview: true, preview_id: "" })).toThrow(/preview_id/);
-  expect(() => decodeNavigation({ type: "nav_goal", preview: true, preview_id: 7, path_poses: [], ts: 1 })).toThrow(/preview_id/);
-});
-
 it("decodes optional server display metadata", () => {
   const old = decodeOutbound(JSON.stringify(HELLO_FIXTURE));
   expect(old.type === "hello" && old.server_info).toBeUndefined();
@@ -722,7 +701,7 @@ it("preserves the validated finishing tail in native and shared interaction snap
     targets: [],
     motion_busy: false,
     type: "interaction_state", shared_frame_id: "fixture-map", epoch: "robot", revision: 5, mode: "manual",
-    authority: null, target: null, preview: null, active_goal: null, following_tail: tail };
+    authority: null, target: null, active_goal: null, following_tail: tail };
   for (const snapshot of [native, shared]) {
     expect((decodeOutbound(JSON.stringify(snapshot)) as any).following_tail).toEqual(tail);
     for (const invalid of [{generation: -1}, {group_id: ""}, {target_revision: 1.2},
@@ -745,7 +724,7 @@ it("validates revision-bound observational arm evaluations", () => {
 
 it.each([
   "localization", "resume_token", "odom_reference_id", "shared_frame_id",
-  "capabilities.manipulation", "capabilities.object_detection", "capabilities.navigation.nav_goal.preview",
+  "capabilities.manipulation", "capabilities.object_detection",
 ])("requires current hello metadata: %s", field => {
   const hello = structuredClone(HELLO_FIXTURE) as any;
   const path = field.split(".");
@@ -776,7 +755,7 @@ it("requires a shared frame identity for every localization status", () => {
 it("decodes Go2 replay map capability independently of motion navigation", () => {
   const disabled = { available: false, reason: "Recording playback is read-only" };
   const message = { ...HELLO_FIXTURE, capabilities: { ...HELLO_FIXTURE.capabilities, navigation: {
-    ...disabled, nav_goal: { ...disabled, preview: false }, nav_joystick: disabled,
+    ...disabled, nav_goal: disabled, nav_joystick: disabled,
     nav_map: { available: true, reason: null },
   } } };
   expect(decodeOutbound(JSON.stringify(message))).toMatchObject({

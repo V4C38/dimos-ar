@@ -23,6 +23,7 @@ from dimos.ar.navigation.types import (
     NavOutcome,
     NavState,
 )
+from dimos.ar.numeric import quaternion_yaw
 from dimos.ar.spatial import FrameSnapshot, RobotMovementProjection, transform_pose
 from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
 from dimos.msgs.geometry_msgs.Twist import Twist
@@ -115,8 +116,15 @@ class NavigationControlService:
                 )
             except Exception:
                 logger.exception("Native navigation goal outcome unknown")
-                accepted = False
-                self._fault = True  # Withhold heartbeats: native watchdog stops motion.
+                if generation != self._generation or self._closed:
+                    return
+                # A newer drag target may already own the published goal. Retire
+                # it too, then wait for native stop acknowledgement before reuse.
+                latest = self._pending[0] if self._pending else goal
+                self._fault = True
+                self.cancel()
+                self._on_failure(float(latest.ts))
+                return
             if generation == self._generation and not accepted:
                 self._on_failure(float(goal.ts))
 
@@ -207,12 +215,13 @@ class NavGoalCoordinator:
             return NavState(state="idle", outcome=None)
 
     def native_geometry(self) -> tuple[
-        tuple[float, float] | None, tuple[tuple[float, float], ...]
+        tuple[float, float, float] | None, tuple[tuple[float, float], ...]
     ]:
         with self._lock:
             path = tuple((pose[0], pose[1]) for pose in self._native_path.poses) if self._native_path else ()
-            goal = self._native_goal_pose
-            return (path[-1] if path else (goal[0], goal[1]) if goal else None), path
+            goal = self._native_path.poses[-1] if self._native_path and path else self._native_goal_pose
+            target = (goal[0], goal[1], quaternion_yaw(goal[3:])) if goal else None
+            return target, path
 
     def prepare_shared_goal(self, msg: NavGoalRequest) -> PoseStamped:
         snapshot = self._frames()

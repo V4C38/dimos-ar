@@ -30,5 +30,5 @@ test("cancels navigation without latching E-stop and permits the next goal", asy
   });
   await expect.poll(async () => (await inspect()).stopped).toBe(true);
   expect(runtime.commands.filter(command => command.type === "estop_request")).toHaveLength(1);
-  runtime.close();
+  await runtime.close();
 });

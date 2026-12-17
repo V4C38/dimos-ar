@@ -958,6 +958,7 @@ class ProcessManager:
         replay: str | None = None,
         replay_streams: dict[str, str] | None = None,
         takeover_pids: list[int] | None = None,
+        map_save_path: str | None = None,
     ) -> None:
         await self.runtime.start_armodule(
             blueprint=blueprint,
@@ -968,6 +969,7 @@ class ProcessManager:
             replay=replay,
             replay_streams=replay_streams,
             takeover_pids=takeover_pids,
+            map_save_path=map_save_path,
         )
 
     async def start_webxr(
@@ -1138,6 +1140,14 @@ class RuntimeProcesses:
         ):
             self.backend.startup_error = plain.split("/start:", 1)[1].strip()
             self.update_status(error=self.backend.startup_error)
+        blueprint = self.host.status.blueprint
+        if (
+            "Blueprint started" in plain
+            and blueprint
+            and blueprint_definition(blueprint).map_recording
+            and not self.backend.startup_error
+        ):
+            self.update_status(phase=Phase.RUNNING, error=None)
         if "Manipulation runtime ready" in plain:
             self.backend.manipulation_ready = True
             self._update_runtime_readiness()
@@ -1247,6 +1257,7 @@ class RuntimeProcesses:
         replay: str | None = None,
         replay_streams: dict[str, str] | None = None,
         takeover_pids: list[int] | None = None,
+        map_save_path: str | None = None,
     ) -> None:
         if blueprint not in BLUEPRINTS:
             raise ValueError(f"blueprint must be one of {', '.join(BLUEPRINTS)}")
@@ -1262,7 +1273,10 @@ class RuntimeProcesses:
                     "Dependencies are not installed — use Install dependencies first"
                 )
 
-            if blueprint_definition(blueprint).manipulation:
+            definition = blueprint_definition(blueprint)
+            if definition.map_recording and (robot_ip == "simulated" or replay or simulation):
+                raise ValueError("LiDAR map recording requires a live Go2")
+            if definition.manipulation:
                 planner = await self.host.planner_status(force=True)
                 if not planner["ready"]:
                     raise ValueError(planner["message"])
@@ -1294,6 +1308,9 @@ class RuntimeProcesses:
                 if stored.get(key):
                     env[key] = stored[key]
             env["DIMOS_LOG_LEVEL"] = normalize_log_level(stored.get("DIMOS_LOG_LEVEL"))
+            if definition.map_recording and env["DIMOS_LOG_LEVEL"] not in {"DEBUG", "INFO"}:
+                # The native mapper reports readiness and completed saves at INFO.
+                env["DIMOS_LOG_LEVEL"] = "INFO"
 
             host_ip = detect_lan_ip()
             for key in tuple(env):
@@ -1318,12 +1335,16 @@ class RuntimeProcesses:
                 env["DIMOS_AR_REPLAY_STREAMS"] = json.dumps(replay_streams or {})
             if simulation:
                 env["DIMOS_AR_SIMULATION"] = "1"
-            config, warning = _usable_localization(armodule_config or {}, env)
+            config, warning = (
+                ({}, None) if definition.map_recording
+                else _usable_localization(armodule_config or {}, env)
+            )
             self.backend = ProcessSession()
             self.backend.config_path = write_runtime_config(
                 config,
+                map_save_path=(map_save_path or "") if definition.map_recording else None,
                 use_go2_localization=(
-                    blueprint_definition(blueprint).robot == "unitree_go2"
+                    definition.robot == "unitree_go2"
                     and pinned_ip != "simulated" and not replay
                 ),
             )
@@ -1377,7 +1398,8 @@ class RuntimeProcesses:
                 )
                 raise
             if (
-                self.backend.process is not None
+                not definition.map_recording
+                and self.backend.process is not None
                 and self.webxr.process is None
                 and self.pending_webxr_start is None
             ):
@@ -1426,6 +1448,13 @@ class RuntimeProcesses:
                 raise RuntimeError("WebXR is already running or starting")
             if self.host.dependency_running or self.host.can_setup_running:
                 raise RuntimeError("Wait for dimOS setup to finish before starting WebXR")
+            blueprint = self.host.status.blueprint
+            if (
+                self.backend.process is not None
+                and blueprint
+                and blueprint_definition(blueprint).map_recording
+            ):
+                raise RuntimeError("WebXR is unavailable while recording a LiDAR map")
             paired_backend = self.backend.process if scheduled else None
             self.pending_webxr_start = asyncio.current_task()
             self.update_status(webxr_phase="starting", webxr_error=None)

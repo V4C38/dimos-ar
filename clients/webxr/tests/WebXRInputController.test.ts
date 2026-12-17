@@ -4,7 +4,7 @@ import "./fixtures/xrEnvironment";
 
 import * as THREE from "three";
 import * as xb from "xrblocks";
-import { WebXRInputController } from "../src/input/WebXRInputController";
+import { PanelInputPresenter, WebXRInputController } from "../src/input/WebXRInputController";
 
 function fixture() {
   const client = { manipulation: { end: vi.fn(), interrupt: vi.fn(), action: vi.fn() }, loseInput: vi.fn(), emergencyStop: vi.fn() };
@@ -17,17 +17,143 @@ function fixture() {
   return { controller, internal, client };
 }
 
+function mapFixture(direct = false) {
+  const f = fixture();
+  const hand = (id: number, handedness: XRHandedness) => Object.assign(new THREE.Group(), {
+    userData: { id }, inputSource: { hand: {}, handedness } as XRInputSource, visible: true,
+  });
+  const left = hand(1, "left"), right = hand(2, "right");
+  const object = new THREE.Mesh(), point = new THREE.Vector3();
+  const map = {
+    owns: (target: THREE.Object3D) => target === object, canInteract: () => true,
+    isPokeControl: () => false, begin: vi.fn(() => true), beginScale: vi.fn(() => true),
+    complete: vi.fn(), abort: vi.fn(), activateControl: vi.fn(), dispose() {},
+  };
+  Object.assign(f.client, {
+    navigation: { marker: { object: new THREE.Group() } },
+    robot: { markerCollider: new THREE.Mesh() },
+    joystick: { loseInput: vi.fn() },
+    ui: { menuOpen: true },
+  });
+  f.internal.trackingState.session = () => ({ visibilityState: "visible", inputSources: [left.inputSource, right.inputSource] });
+  f.internal.mainMenu.isEmergencyTarget = () => false;
+  f.internal.mainMenu.ownsTarget = () => false;
+  Object.assign(f.internal.interaction.direct, { isDirect: () => direct, capture: vi.fn() });
+  f.internal.interaction.capture = vi.fn();
+  f.internal.interaction.hit.mockReturnValue({ object, point });
+  f.internal.mapRay = () => ({ origin: [0, 1, 0], direction: [0, -1, 0] });
+  f.internal.map = map;
+  const attach = (source: typeof left) => {
+    f.controller.anchor.attach(source.inputSource, point, new THREE.Vector3(0, 1.6, 0), new THREE.Quaternion(), f.internal.mainMenu.panel);
+  };
+  return { ...f, left, right, object, point, map, attach };
+}
+
+it.each([false, true])("blocks the attached hand as primary and secondary map input (direct %s)", direct => {
+  const f = mapFixture(direct);
+  f.attach(f.left);
+  f.controller.onSelectStart({ target: f.left });
+  expect(f.map.begin).not.toHaveBeenCalled();
+  f.controller.onSelectEnd({ target: f.left });
+  f.controller.onSelectStart({ target: f.right });
+  expect(f.map.begin).toHaveBeenCalledOnce();
+  f.controller.onSelectStart({ target: f.left });
+  expect(f.map.beginScale).not.toHaveBeenCalled();
+
+  f.controller.panels.detachAnchor();
+  f.controller.onSelectStart({ target: f.left });
+  expect(f.map.beginScale).not.toHaveBeenCalled();
+  f.controller.onSelectEnd({ target: f.left });
+  f.controller.onSelectStart({ target: f.left });
+  expect(f.map.beginScale).toHaveBeenCalledOnce();
+
+  f.attach(f.left);
+  f.controller.onSelect({ target: f.right });
+  f.controller.onSelectEnd({ target: f.left });
+  f.controller.onSelectEnd({ target: f.right });
+  expect(f.map.abort).toHaveBeenCalledWith(true);
+  expect(f.map.complete).not.toHaveBeenCalled();
+  expect(f.controller.gestures.navigationMapHold).toBeNull();
+  f.controller.dispose();
+});
+
+it("cancels a primary map capture before its newly attached wrist can complete it", () => {
+  const f = mapFixture();
+  f.controller.onSelectStart({ target: f.left });
+  expect(f.map.begin).toHaveBeenCalledOnce();
+  f.attach(f.left);
+  f.controller.onSelect({ target: f.left });
+  expect(f.map.complete).not.toHaveBeenCalled();
+  expect(f.map.abort).toHaveBeenCalledWith(true);
+  expect(f.controller.gestures.owner).toBeNull();
+  f.controller.dispose();
+});
+
+it("blocks the attached wrist's map pokes and cancels a held control when ownership changes", () => {
+  const f = mapFixture();
+  f.map.isPokeControl = () => true;
+  const contact = { object: f.object, point: f.point, distance: 0 };
+  f.attach(f.left);
+  f.internal.dispatchTouch(f.left, contact, true, false);
+  f.internal.dispatchTouch(f.left, contact, false, false);
+  expect(f.map.activateControl).not.toHaveBeenCalled();
+  f.internal.dispatchTouch(f.right, contact, true, false);
+  expect(f.controller.gestures.mapControlHold).toBe(f.right);
+  f.attach(f.right);
+  f.internal.dispatchTouch(f.right, contact, false, false);
+  expect(f.controller.gestures.mapControlHold).toBeNull();
+  expect(f.map.activateControl).not.toHaveBeenCalled();
+  f.controller.panels.detachAnchor();
+  f.internal.dispatchTouch(f.right, contact, true, false);
+  f.internal.dispatchTouch(f.right, contact, false, false);
+  expect(f.map.activateControl).toHaveBeenCalledOnce();
+  f.controller.dispose();
+});
+
+it("smoothly follows the wrist each frame during the other hand's map capture", () => {
+  const f = mapFixture();
+  f.controller.onSelectStart({ target: f.right });
+  const panel = new THREE.Group(), ui = {
+    menuOpen: true, setupCompleted: true, snapshot: () => ({ menuOpen: true, setupCompleted: true }),
+  };
+  const presenter = new PanelInputPresenter(ui as never, () => ({ panel }) as never,
+    () => false, () => f.controller.gestures.navigationMapHold !== null);
+  const source = { handedness: "left", hand: new Map([["wrist", {}]]) } as unknown as XRInputSource;
+  const wrist = new THREE.Vector3(0, 1, -0.5), eye = new THREE.Vector3(0, 1.6, 0), orientation = new THREE.Quaternion();
+  const session = { inputSources: [source] } as unknown as XRSession;
+  const frame = { getJointPose: () => ({ transform: { position: wrist, orientation } }) } as unknown as XRFrame;
+  presenter.menuAnchor.attach(source, wrist, eye, orientation, panel);
+  const tick = (dt: number) => presenter.update(session, frame, {} as XRReferenceSpace,
+    eye as unknown as DOMPointReadOnly, orientation as unknown as DOMPointReadOnly, dt);
+  tick(1);
+  expect(panel.position.y).toBeCloseTo(1.09);
+  for (let i = 0; i < 30; i++) {
+    const previousY = panel.position.y;
+    wrist.y += 0.002;
+    tick(1 / 60);
+    expect(panel.position.y).toBeGreaterThan(previousY);
+    expect(panel.position.y).toBeLessThan(wrist.y + 0.09);
+    expect(f.controller.gestures.navigationMapHold?.source).toBe(f.right);
+  }
+  presenter.detachAnchor();
+  const pinned = panel.position.clone();
+  wrist.y += 0.1;
+  tick(1 / 60);
+  expect(panel.position).toEqual(pinned);
+  f.controller.dispose();
+});
+
 it("interrupts another source's capture with one emergency stop on press", () => {
   const f = fixture();
   const left = new THREE.Group(), right = new THREE.Group();
   left.userData.id = 1; right.userData.id = 2;
   f.controller.gestures.authorize(left, {});
-  f.controller.gestures.begin({ kind: "navigation", source: left, fromMarker: true });
+  f.controller.gestures.begin({ kind: "navigation", source: left });
   f.internal.interaction.hit.mockReturnValue({ object: new THREE.Mesh(), point: new THREE.Vector3() });
   f.controller.onSelectStart({ target: right });
   expect(f.controller.gestures.owner).toBeNull();
   expect(f.controller.gestures.worldHold).toBeNull();
-  expect(f.client.loseInput.mock.invocationCallOrder[0]).toBeLessThan(f.client.emergencyStop.mock.invocationCallOrder[0]);
+  expect(f.client.emergencyStop.mock.invocationCallOrder[0]).toBeLessThan(f.client.loseInput.mock.invocationCallOrder[0]);
   f.controller.onSelectEnd({ target: right });
   expect(f.client.emergencyStop).toHaveBeenCalledOnce();
   f.controller.dispose();
@@ -56,7 +182,6 @@ it("preserves native touch release ordering and retires authorization before a c
     expect(f.client.loseInput).toHaveBeenCalled();
   } finally { start.mockRestore(); end.mockRestore(); f.controller.dispose(); }
 });
-
 
 it("lets Stop interrupt a different hand capture before dispatching the stop action", () => {
   const f = fixture();
@@ -100,7 +225,7 @@ it("retires semantic capture on suspend without suspending domain owners twice",
   const f = fixture();
   const owner = new THREE.Group();
   f.controller.gestures.authorize(owner, {});
-  f.controller.gestures.begin({ kind: "navigation", source: owner, fromMarker: true });
+  f.controller.gestures.begin({ kind: "navigation", source: owner });
   f.controller.gestures.finish("suspend", { releaseMechanisms: vi.fn(), notifyDomain: f.client.loseInput });
   expect(f.controller.gestures.owner).toBeNull();
   expect(f.controller.holdingWorld).toBeNull();
@@ -122,39 +247,37 @@ it("rejects starting a semantic gesture for another input owner's authorization"
   const f = fixture();
   const owner = new THREE.Group(), other = new THREE.Group();
   f.controller.gestures.authorize(owner, {});
-  expect(f.controller.gestures.begin({ kind: "navigation", source: other, fromMarker: false })).toBe(false);
+  expect(f.controller.gestures.begin({ kind: "navigation", source: other })).toBe(false);
   expect(f.controller.holdingWorld).toBeNull();
   expect(f.controller.gestures.owner).toBe(owner);
   f.controller.dispose();
 });
 
 it("disposes safely before SDK initialization and releases resources only once", () => {
-  const client = { loseInput: vi.fn() };
+  const client = { loseInput: vi.fn(), speech: { setAudioEnabled: vi.fn() } };
   const controller = new WebXRInputController(client as never, new THREE.Group(), {
     tracking: () => false, session: () => null,
   });
-  const geometry = vi.spyOn(controller.floor.geometry, "dispose");
-  const material = vi.spyOn(controller.floor.material as THREE.Material, "dispose");
+
   expect(() => { controller.dispose(); controller.dispose(); }).not.toThrow();
   expect(client.loseInput).toHaveBeenCalledOnce();
-  expect(geometry).toHaveBeenCalledOnce();
-  expect(material).toHaveBeenCalledOnce();
+
 });
 
 it("restores SDK hooks after initialization fails and keeps teardown idempotent", () => {
   const originalRaycast = vi.fn();
   const input = { performRaycastOnScene: originalRaycast, raycaster: new THREE.Raycaster() };
-  const client = { loseInput: vi.fn() };
+  const client = { loseInput: vi.fn(), speech: { setAudioEnabled: vi.fn() } };
   const controller = new WebXRInputController(client as never, {
     add: () => { throw new Error("scene unavailable"); },
   } as never, { tracking: () => false, session: () => null });
-  const geometry = vi.spyOn(controller.floor.geometry, "dispose");
+
   expect(() => controller.init({ input: input as never })).toThrow("scene unavailable");
   expect(input.performRaycastOnScene).not.toBe(originalRaycast);
   expect(() => { controller.dispose(); controller.dispose(); }).not.toThrow();
   expect(input.performRaycastOnScene).toBe(originalRaycast);
   expect(client.loseInput).toHaveBeenCalledOnce();
-  expect(geometry).toHaveBeenCalledOnce();
+
 });
 
 it("admits an Agent-mode marker takeover while keeping floor placement and arm controls disabled", () => {
@@ -165,7 +288,7 @@ it("admits an Agent-mode marker takeover while keeping floor placement and arm c
   client.navigationControlsEnabled = () => false;
   client.navigationMarkerEnabled = () => true;
   client.originStore = { hasTrackingOrigin: true };
-  client.navigation = { marker: { object: marker }, interaction: { ownsDraft: () => false }, clearAim: vi.fn() };
+  client.navigation = { marker: { object: marker } };
   client.robot = { ownsTarget: () => false, floorWorldY: () => 0 };
   client.ui = { setupCompleted: true, snapshot: () => ({ robotSelectable: true }) };
   client.manipulation.owns = () => false;
@@ -177,12 +300,59 @@ it("admits an Agent-mode marker takeover while keeping floor placement and arm c
   f.internal.gestureRay = () => ({ origin: [0,0,0], direction: [0,0,-1] });
   f.internal.navigationFloorPlanes = () => [];
   expect(f.internal.canInteract(source, sphere, new THREE.Vector3(0,0,-1))).toBe(true);
-  expect(f.internal.canInteract(source, f.controller.floor, new THREE.Vector3(0,0,-1))).toBe(false);
+
   expect(f.internal.canInteract(source, new THREE.Mesh(), new THREE.Vector3(0,0,-1))).toBe(false);
   f.controller.onSelectStart({ target: source });
   expect(f.controller.gestures.worldHold).toBe(source);
-  expect(client.holdNavigation).toHaveBeenCalledWith([0,0,0], [0,0,-1], [], true, expect.any(String));
+  expect(client.holdNavigation).toHaveBeenCalledWith([0,0,0], [0,0,-1], [], expect.any(String));
   client.navigationMarkerEnabled = () => false;
   expect(f.internal.canInteract(source, sphere, new THREE.Vector3(0,0,-1))).toBe(false);
   f.controller.dispose();
+});
+
+it.each([false, true])("uses physical hand translation for the odometry sphere (direct %s)", direct => {
+  const f = mapFixture(direct);
+  const markerCollider = new THREE.Mesh();
+  const beginSphere = vi.fn(() => true);
+  const toggleRobotSelection = vi.fn();
+  const hit = new THREE.Vector3(0, 1, -2);
+  f.left.position.set(0, 1, 0);
+  const wrist = new THREE.Group();
+  wrist.position.set(0, 1, -0.3);
+  f.internal.input = { hands: { 1: { visible: true, joints: { wrist } } } };
+  Object.assign(f.client, {
+    robot: { markerCollider, floorWorldY: () => 0, ownsTarget: () => true },
+    joystick: { sphereAvailable: true, beginSphere },
+    navigationMarkerEnabled: () => true, toggleRobotSelection,
+  });
+  Object.assign(f.client.manipulation, { owns: () => false });
+  f.internal.interaction.hit.mockReturnValue({ object: markerCollider, point: hit });
+  f.internal.interaction.captureSphere = vi.fn();
+  f.internal.detectedSurfaces = [];
+  f.controller.onSelectStart({ target: f.left });
+  expect(beginSphere).not.toHaveBeenCalled();
+  expect(f.internal.gestures.sphereHold.pending).toBe(true);
+  expect(f.internal.spherePoint(f.left, null)).toEqual([0.3, 0, 1]);
+  expect(toggleRobotSelection).not.toHaveBeenCalled();
+  if (!direct) expect(f.internal.interaction.captureSphere).toHaveBeenCalledWith(f.left, markerCollider);
+  markerCollider.position.set(1, 2, 3);
+  expect(f.internal.gestures.sphereHold.reach).toBeNull();
+  wrist.position.x += 0.04;
+  expect(f.internal.spherePoint(f.left, null)).toEqual([0.3, -0.04, 1]);
+  wrist.visible = false;
+  expect(f.internal.spherePoint(f.left, null)).toBeNull();
+  f.controller.onSelectEnd({ target: f.right });
+  expect(f.client.loseInput).not.toHaveBeenCalled();
+  f.controller.onSelectEnd({ target: f.left });
+  expect(f.client.loseInput).toHaveBeenCalledWith(true);
+  expect(f.internal.gestures.sphereHold).toBeNull();
+});
+
+it("samples an indirect controller at a fixed reach along the raw ray", () => {
+  const f = mapFixture();
+  const source = Object.assign(f.left, { inputSource: { handedness: "left" } });
+  f.internal.interaction.ray = vi.fn(() => ({ origin: [0, 1, 0], direction: [0, 0, -1] }));
+  f.internal.interaction.smoothedRay = vi.fn(() => ({ origin: [0, 1, 0], direction: [1, 0, 0] }));
+  expect(f.internal.spherePoint(source, 2)).toEqual([2, 0, 1]);
+  expect(f.internal.interaction.smoothedRay).not.toHaveBeenCalled();
 });

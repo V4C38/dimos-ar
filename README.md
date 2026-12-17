@@ -47,7 +47,7 @@
       <img src="https://raw.githubusercontent.com/dimensionalOS/dimos/main/assets/readme/tier-experimental.svg" width="14" height="14" alt="experimental">&nbsp;SPECS&nbsp;·
       <img src="https://raw.githubusercontent.com/dimensionalOS/dimos/main/assets/readme/tier-stable.svg" width="14" height="14" alt="stable">&nbsp;Meta&nbsp;Quest&nbsp;3&nbsp;·
       <img src="https://raw.githubusercontent.com/dimensionalOS/dimos/main/assets/readme/tier-beta.svg" width="14" height="14" alt="beta">&nbsp;Meta&nbsp;Quest&nbsp;3S&nbsp;·
-      <img src="https://raw.githubusercontent.com/dimensionalOS/dimos/main/assets/readme/tier-stable.svg" width="14" height="14" alt="stable">&nbsp;Spectacles&nbsp;24
+      <img src="https://raw.githubusercontent.com/dimensionalOS/dimos/main/assets/readme/tier-stable.svg" width="14" height="14" alt="stable">&nbsp;Specs&nbsp;24
     </td>
   </tr>
 </table>
@@ -80,8 +80,8 @@ Install Git, Git LFS, Python 3.12 and Node 22. Install Git LFS before cloning so
 
 ```sh
 git lfs install
-git clone https://github.com/V4C38/spectacles-dimensional-os.git
-cd spectacles-dimensional-os
+git clone https://github.com/V4C38/spectacles-dimensional-os.git specs-dimensional-os
+cd specs-dimensional-os
 git lfs pull
 ```
 
@@ -98,28 +98,34 @@ A **capability** is a function the running stack exposes. ARModule reports the s
 | Capability | Description | Quadruped | Arm |
 | --- | --- | :---: | :---: |
 | **Localization** | Aligns headset and robot in one shared space | ✓ | ✓ |
-| **Navigation** | Place goals, set heading, preview routes, joystick | ✓ | |
+| **Navigation** | Drag a live goal, set a destination on the map, or drive with the joystick | ✓ | |
 | **Manipulation** | Move the arm target, preview IK, execute checked plans, gripper | | ✓ |
 | **LiDAR** | Live LiDAR in the room | ✓ | |
-| **Agentic I/O** | Talk or type to the agent, hear and read its replies, see its actions in space | ✓ | |
-| **Emergency Stop** | Stops the robot, always reachable | ✓ | ✓ |
+| **Agentic I/O** | Talk to the agent, hear and read its replies, see its actions in space | ✓ | |
+| **Emergency Stop** | Request a robot stop from the headset when available | ✓ | ✓ |
 
 You switch between **Manual** (spatial controls) and **Agent** mode in the main menu.
+
+In Agent mode, deselect the robot to hold the prompt field and dictate a draft. Release, review the text, and send it explicitly. Select the robot to listen continuously and submit spoken prompts automatically after one second of silence. Ask a question such as “What are you doing?” or describe a destination or task supported by the active blueprint. The Agent menu shows animated “Thinking…” while you wait for a reply. In Agent mode, a separate line on the Go2 or arm marker shows Agent idle, Agent listening, Agent thinking, or Agent responding. Robot activity remains Idle, Planning, Executing, or Stopped.
+
+For a named destination, position Go2 at a safe stopping point and say “Tag the robot’s current location as Front Door.” After confirmation, say “Navigate to the tagged location Front Door.” Tags use the current session’s odometry. Recreate them after restarting the agent.
+
+Both clients can request Emergency Stop when active transcription recognizes the word “stop.” This depends on microphone capture, the network, transcription and the robot connection. Use the on-screen Emergency Stop when available and keep the physical stop controls accessible. See the [client controls](docs/clients.md#navigation-and-agent-controls) and [physical checks](docs/physical-testing.md#agent-voice-and-stop-checks).
 
 <details>
 <summary><strong>Provided Blueprints</strong></summary>
 
 <br>
 
-A blueprint is a dimOS composition of robot, planning and ARModule.
+An AR blueprint combines robot control and planning with ARModule.
 
-Run one with `dimos run dimos-ar.<name>`, or pick it in the launcher.
+Run an AR blueprint with `dimos run dimos-ar.<name>`, or pick it in the launcher.
 
 | Blueprint | Robot | What it runs |
 | --- | --- | --- |
 | `unitree-go2-ar` | Unitree Go2 | Navigation, LiDAR and localization |
 | `unitree-go2-ar-agentic` | Unitree Go2 | Same, plus the LLM agent |
-| `openyam-ar-planner` | OpenYAM | Planning, execution and gripper |
+| `openyam-ar-teleop` | OpenYAM | Direct following, motion planning, execution and gripper control |
 
 </details>
 
@@ -143,11 +149,11 @@ On macOS, double-click [`Start Launcher.command`](launcher/Start%20Launcher.comm
 ```
 
 1. Open [the launcher](http://127.0.0.1:8790). Under **dimOS install**, choose **Download from GitHub** and click **Install**, or select your existing dimOS folder.
-2. Under **dimOS setup**, pick a blueprint. Under **Robot source**, select your device.
-3. For a live robot, open **Localization** and choose how the headset should align with the robot. Use a **printed AprilTag on the robot**, a previously scanned room with VPS, or both. See the [localization guide](#localization-alignment). If you chose the agent blueprint, enter your OpenAI API key under **Agent**.
-4. Click **Run blueprint**. On a headset connected to the same network, open the displayed **WebXR URL** or enter the host IP and PIN in the Spectacles Lens.
+2. Under **dimOS setup**, pick a blueprint. Under **Robot source**, select your device. For `unitree-go2-map`, skip steps 3 and 4. Choose **Save map to** under **LiDAR map settings**, run the blueprint with a live Go2, then stop it to finish saving.
+3. For a live robot, open **Localization** and choose how the headset should align with the robot. Use a **printed AprilTag on the robot**, a previously scanned room with VPS, or both. See the [localization guide](#localization-alignment). If you chose the agent blueprint, configure the OpenAI API key under **Agent**. Specs and WebXR dictation and AI reply audio share that server-side `OPENAI_API_KEY` and require server network access to OpenAI. Dictation uses `gpt-live-transcribe` and AI reply audio uses `gpt-realtime-2.1-mini`.
+4. Click **Run blueprint**. On a headset connected to the same network, open the displayed **WebXR URL** or enter the host IP and PIN in the Specs Lens.
 
-> ⓘ **Try it without a robot.** Select **Simulated Hardware** under **Robot source** to use the Go2 demo recording or the OpenYAM simulator.
+> ⓘ **Try it without a robot.** Select **Simulated Hardware** under **Robot source** to play the Go2 demo or select an OpenYAM `.db` recording. For the OpenYAM simulator, use the [mock commands](dimos-ar/dimos/ar/manipulation/README.md#runtime-and-setup).
 
 </details>
 
@@ -226,7 +232,11 @@ Set them in the launcher, or as `armodule.fiducial_marker_mounts` in `~/.config/
 
 **VPS registers camera observations against a scanned visual map**. Its first connected registration can adopt that map as the shared reference; existing content stays in place physically. Later fixes update alignment beneath that reference.
 
+To record a Go2 LiDAR map from the launcher, select **unitree-go2-map**, open **LiDAR map settings**, and choose a **Save map to** path. Start with a live Go2, drive it through the area, then stop the blueprint to finish saving the `.map.db` file. An existing map at that path is extended. Agent and AR controls are unavailable during recording.
+
 For a saved dimOS LiDAR map on Go2, set **dimOS saved map** under Localization. Enter a dimOS keyframe map name or browse to a `.map.db` file. Enable Fiducial marker or VPS for headset localization. The launcher configures `armodule.localization.native_map_file` and `pgovoxelmapper.map_file` together. Set both when using the CLI. For a legacy `.pc2.lcm` point cloud, record a keyframe map with the native `unitree-go2-map` blueprint or clear **dimOS saved map** to start with live mapping. dimOS registers odometry in the saved map and ARModule connects that reference to the shared map. LiDAR and VPS maps have separate origins until registered.
+
+For live Go2 runs with a saved map, the launcher defaults to 15,000 recent LiDAR points before attempting a global match. An explicit `pgovoxelmapper.reloc_min_points` takes precedence. dimOS checks local matches as the robot moves and keeps its native global recheck interval after settling.
 
 | Provider | Status |
 | --- | --- |
@@ -270,12 +280,12 @@ The package lives in [`dimos-ar/dimos/ar/`](dimos-ar/dimos/ar/). After the modul
 | `websocket/` | Client sessions, control and bulk transport |
 | `replication/` | Shared state across clients and who holds editing control |
 | `localization/` | Shared-map alignment: AprilTag, VPS and native-map registration |
-| `navigation/` | Goals, route previews, joystick |
+| `navigation/` | Live goals, active paths, joystick |
 | `manipulation/` | Arm planning and execution |
 | `sensors/` | LiDAR and sensor presentation |
 | `robot/` | Robot state, agent mode, Emergency Stop |
 
-The protocol uses two WebSocket lanes: **control** for state, editing control and commands, and **bulk** for LiDAR, navigation maps, images, models and trajectories. The map is streamed only while a client has it open; unchanged grid data is reused after acknowledgement while pose and route updates continue.
+The protocol uses two WebSocket lanes: **control** for state, editing control and commands, and **bulk** for LiDAR, navigation maps, images, models, trajectories and two-way audio. The map is streamed only while a client has it open; unchanged grid data is reused after acknowledgement while pose and route updates continue.
 
 </details>
 
@@ -294,16 +304,16 @@ ARModule uses this protocol to communicate with its clients. The SPECS and WebXR
 
 <br>
 
-SPECS is a **native Spectacles Lens written in TypeScript** as a Lens Studio project. It uses [ClientCore](clients/core/src/) for communication with ARModule and shared robot controls. The Spectacles Interaction Kit (SIK) handles hand input, and the Spectacles UI Kit supplies the panels and controls.
+SPECS is a **native Specs Lens written in TypeScript** as a Lens Studio project. It uses [ClientCore](clients/core/src/) for communication with ARModule and shared robot controls. The Spectacles Interaction Kit (SIK) handles hand input, and the Spectacles UI Kit supplies the panels and controls.
 
-> ⓘ **Rendering on Spectacles.** The Lens has lower visual fidelity than WebXR and displays up to 1,000 LiDAR points. Lower the point limit in **Capabilities** to reduce rendering load.
+> ⓘ **Rendering on Specs.** The Lens has lower visual fidelity than WebXR and displays up to 1,000 LiDAR points. Lower the point limit in **Capabilities** to reduce rendering load.
 
 <p align="center">
   <img src="assets/specs_golden_menu.png" alt="SPECS main menu in Agent mode" width="48%" />
   <img src="assets/specs_golden_nav.png" alt="SPECS arm planning preview with the OpenYAM robot" width="48%" />
 </p>
 
-After fetching the project files with Git LFS, open the [Lens Studio project](clients/specs/spectacles-dimensional-os.esproj) in **Lens Studio 5.15.4**. Send the Lens to your Spectacles, then connect using the host IP and PIN shown in the launcher.
+After fetching the project files with Git LFS, open the [Lens Studio project](clients/specs/specs-dimos-ar.esproj) in **Lens Studio 5.15.4**. Send the Lens to your Specs, then connect using the host IP and PIN shown in the launcher.
 
 </details>
 
@@ -312,7 +322,7 @@ After fetching the project files with Git LFS, open the [Lens Studio project](cl
 
 <br>
 
-WebXR is the browser client for **Meta Quest 3 and Quest 3S**. It uses Three.js for 3D rendering, XR Blocks for spatial input and UI, and ClientCore for shared robot controls. You can use **hand tracking or Touch controllers** to operate the panels, place robot goals, and interact with the map. The Quest headsets have more rendering headroom than Spectacles, so this client can draw denser LiDAR and more detailed overlays. [XR Blocks](https://github.com/google/xrblocks) · [ClientCore](clients/core/src/)
+WebXR is the browser client for **Meta Quest 3 and Quest 3S**. It uses Three.js for 3D rendering, XR Blocks for spatial input and UI, and ClientCore for shared robot controls. You can use **hand tracking or Touch controllers** to operate the panels, place robot goals, and interact with the map. The Quest headsets have more rendering headroom than Specs, so this client can draw denser LiDAR and more detailed overlays. [XR Blocks](https://github.com/google/xrblocks) · [ClientCore](clients/core/src/)
 
 > ⓘ **Adding a headset.** For a headset with compatible WebXR and camera access, add a profile with measured camera intrinsics so ARModule can localize from its camera images. [Headset calibration guide](clients/webxr/CALIBRATION.md)
 

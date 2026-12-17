@@ -1,13 +1,13 @@
 import * as THREE from "three";
 import * as xb from "xrblocks";
-import { ButtonFootprint, glassMaterial, buttonSurfaceBacking, tintButtonBacking } from "./SurfaceMaterials";
+import { ButtonFootprint, buttonMaterial, buttonSurfaceBacking, tintButtonBacking } from "./SurfaceMaterials";
 
 
 import { DIMOS_AR_DESIGN } from "./DimOSARDesign";
 import { registerRayTarget, UI_CONTROL_RAY_PRIORITY } from "../input/WebXRInteraction";
 const C = DIMOS_AR_DESIGN.colors;
 const HEIGHT = DIMOS_AR_DESIGN.panel.height;
-export type ButtonVariant = "default" | "primary" | "danger" | "resume" | "field" | "tab";
+export type ButtonVariant = "secondary" | "default" | "primary" | "danger" | "resume" | "field" | "tab" | "toggle";
 
 export class SurfaceButton extends xb.TextButton {
   private disposed = false;
@@ -48,8 +48,7 @@ export class SurfaceButton extends xb.TextButton {
     (mesh.material as THREE.Material).dispose();
     mesh.geometry.dispose();
     mesh.geometry = new THREE.PlaneGeometry(this.rangeX, this.rangeY);
-    mesh.material = glassMaterial({ width: this.rangeX, height: this.rangeY, radius, tint: C.control, alpha: 1, rim: 0.08, rimWidth: 0.002 / HEIGHT });
-    mesh.material.depthWrite = false;
+    mesh.material = buttonMaterial(this.rangeX, this.rangeY, radius, 1 / HEIGHT);
     mesh.renderOrder = this.renderOrder;
     mesh.name = `Button: ${this.text}`;
     mesh.userData.rayPriority = UI_CONTROL_RAY_PRIORITY;
@@ -154,7 +153,8 @@ export class SurfaceButton extends xb.TextButton {
   private restyle(): void {
     const uniforms = (this.mesh?.material as THREE.ShaderMaterial | undefined)?.uniforms;
     const primary = this.variant === "primary" || this.variant === "resume" || this.active && this.variant !== "field";
-    const surface = !this.enabled ? C.fill : this.variant === "danger" ? C.danger : this.variant === "resume" ? "#ffcc00" :
+    const yellow = this.variant === "resume" || (this.variant === "toggle" && this.active);
+    const surface = this.variant === "secondary" ? C.secondary : !this.enabled ? C.fill : this.variant === "danger" ? C.danger : yellow ? C.toggleActive :
       this.variant === "field" ? C.field : primary ? C.primary : C.secondary;
     if (uniforms?.uTint) {
       this.targetTint.set(surface);

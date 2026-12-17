@@ -143,6 +143,235 @@ async def test_tag_result_echoes_batch_timestamp_when_newest_frame_misses(setup)
     assert f.client.alignment.ts == 100.0
 
 
+def report_capture(f, episode, phase, ts=None):
+    f.service.progress(
+        LocalizationCaptureProgress(episode.id, phase, 0.0, capture_ts=ts),
+        "client",
+        TimeSync(ts_client=0.0, ts_server=0.0),
+    )
+
+
+async def test_bulk_before_submitted_is_consumed_once(setup):
+    f = setup
+    episode = f.service._request("client", f.client, "robot")
+    first = (_observation(100.0),)
+    f.service.observations(first, "client")
+    f.service.observations((_observation(100.1),), "client")
+    assert not f.service._tag_jobs
+    report_capture(f, episode, "capturing")
+    report_capture(f, episode, "waiting")
+    assert episode.phase == "capturing"
+
+    report_capture(f, episode, "submitted", 100.0)
+    deadline = episode.deadline
+    report_capture(f, episode, "submitted", 100.1)
+    report_capture(f, episode, "unavailable")
+    f.service.observations(first, "client")
+    assert episode.phase == "processing"
+    assert episode.deadline == deadline
+    assert episode.early_batch is None
+    assert len(f.service._tag_jobs) == 1
+
+    await asyncio.gather(*f.service._tag_jobs)
+    assert [result["ts"] for result in results(f)] == [100.0]
+
+
+async def test_early_batch_freshness_is_checked_when_submitted_arrives(setup):
+    f = setup
+    episode = f.service._request("client", f.client, "robot")
+    f.service.observations((_observation(100.0),), "client")
+    f.service._wall_clock = lambda: 102.01
+
+    report_capture(f, episode, "submitted", 100.0)
+
+    assert not f.service._tag_jobs
+    assert f.client.episode is None
+    assert f.messages[-1][1]["reason"] == "fresh_capture_required"
+
+
+async def test_mismatched_submission_discards_early_batch_and_ignores_duplicate(setup):
+    f = setup
+    episode = f.service._request("client", f.client, "robot")
+    f.service.observations((_observation(100.0),), "client")
+    report_capture(f, episode, "submitted", 100.1)
+    deadline = episode.deadline
+    f.service._clock = lambda: 10.01
+    report_capture(f, episode, "submitted", 100.0)
+    f.service.observations((_observation(100.0),), "client")
+
+    assert episode.early_batch is None
+    assert episode.deadline == deadline
+    assert not f.service._tag_jobs
+    f.service.observations((_observation(100.1),), "client")
+    await asyncio.gather(*f.service._tag_jobs)
+    assert [result["ts"] for result in results(f)] == [100.1]
+
+
+@pytest.mark.parametrize("retire", ["timeout", "replacement", "tracking", "manual"])
+async def test_early_batch_cannot_cross_episode_boundary(setup, retire):
+    f = setup
+    episode = f.service._request("client", f.client, "robot")
+    report_capture(f, episode, "capturing")
+    f.service.observations((_observation(100.0),), "client")
+    if retire == "timeout":
+        f.service._clock = lambda: 10.1
+        report_capture(f, episode, "submitted", 100.0)
+        assert f.messages[-1][1]["reason"] == "capture_timeout"
+    elif retire == "tracking":
+        f.service.progress(LocalizationTracking("tracking2", 0.0, True), "client", TimeSync(0, 0))
+    elif retire == "manual":
+        f.service.manual("client")
+
+    if retire != "manual":
+        f.service._request("client", f.client, "robot")
+    replacement = f.client.episode
+    assert replacement is not episode
+    report_capture(f, episode, "submitted", 100.0)
+    report_capture(f, replacement, "submitted", 100.0)
+
+    assert replacement.phase == "submitted"
+    assert not f.service._tag_jobs
+
+
+async def test_tag_result_after_capture_deadline_expires_before_poll(setup):
+    f = setup
+    episode = f.service._request("client", f.client, "robot")
+    report_capture(f, episode, "submitted", 100.0)
+    f.service.observations((_observation(100.0),), "client")
+    f.service._clock = lambda: 10.1
+
+    await asyncio.gather(*f.service._tag_jobs)
+
+    assert not results(f)
+    assert f.client.episode is None
+    assert f.messages[-1][1]["reason"] == "capture_timeout"
+
+
+async def test_manual_replaces_processing_episode_without_applying_its_result(setup):
+    f = setup
+    f.service.manual("client")
+    prior = f.client.episode
+    report_capture(f, prior, "submitted", 100.0)
+    f.service.observations((_observation(100.0),), "client")
+
+    f.service.manual("client")
+    replacement = f.client.episode
+    await asyncio.gather(*f.service._tag_jobs)
+
+    assert not results(f)
+    assert replacement is not prior and replacement.ungated
+    assert f.client.episode is replacement
+
+
+async def test_restoring_origin_retires_manual_scan_but_tracking_heartbeat_does_not(setup):
+    f = setup
+    await tag(f)
+    acknowledge(f)
+    f.service.manual("client")
+    acknowledge(f)
+    assert f.client.manual
+    f.service.progress(
+        LocalizationTracking(tracking_reference_id="tracking1", travel_m=0.0, active=True),
+        "client",
+        TimeSync(ts_client=0.0, ts_server=0.0),
+    )
+    acknowledge(f)
+    assert not f.client.manual
+    assert f.client.episode is None
+    assert not f.service._headset_due(f.client)
+
+
+async def test_skip_restores_issued_origin_after_reconnect_during_manual_capture(setup):
+    f = setup
+    await tag(f)
+    acknowledge(f)
+    baseline = f.client.alignment
+    f.service.disconnect("client")
+    f.service.connect("client")
+    f.service.progress(
+        LocalizationTracking(tracking_reference_id="tracking1", travel_m=0.0, active=True),
+        "client",
+        TimeSync(ts_client=0.0, ts_server=0.0),
+    )
+    f.service.manual("client")
+    acknowledge(f)
+    current = f.service._clients["client"]
+    assert current.alignment is baseline
+    assert not current.manual
+    assert current.episode is None
+
+
+async def test_manual_retires_pending_alignment_and_ignores_its_ack(setup):
+    f = setup
+    await tag(f)
+    acknowledge(f)
+    accepted = f.client.alignment
+    await tag(f)
+
+    f.service.manual("client")
+    episode = f.client.episode
+    acknowledge(f)
+
+    assert f.client.pending_alignment is None
+    assert f.client.alignment is accepted
+    assert f.client.manual
+    assert f.client.episode is episode and episode.ungated
+
+
+async def test_partial_tag_schedules_one_fast_ungated_followup_before_cloud_fallback(setup):
+    f = setup
+    await tag(f)
+    acknowledge(f)
+    f.local.localize_tag = lambda _: TagResult(
+        None, None, TagSighting(matrix_to_pose(transform(2, 3)), 100.0),
+        sighting_has_reference=True,
+    )
+    await tag(f)
+
+    assert len(results(f)) == 1
+    assert f.messages[-1][1]["reason"] == "tag_unavailable"
+    assert f.messages[-1][1]["retry_after_s"] == 0.5
+    assert f.client.retry_at == 10.5
+    f.service._clock = lambda: 10.49
+    f.service._tick()
+    assert f.client.episode is None
+
+    f.service._clock = lambda: 10.5
+    f.service._tick()
+    followup = f.client.episode
+    assert followup is not None and followup.ungated
+    followup.capture_ts = 100.0
+    await f.service._tag("client", f.client, followup, (_observation(100.0),))
+
+    assert len(results(f)) == 1
+    assert f.messages[-1][1]["retry_after_s"] == 2.0
+    assert f.client.retry_at == 12.5
+    assert f.client.fallback == "robot"
+
+
+@pytest.mark.parametrize(
+    ("aligned", "manual", "marker_only", "delay"),
+    [(False, False, True, 0.5), (False, False, False, 2.0), (True, False, True, 2.0),
+     (True, True, False, 0.5)],
+)
+async def test_tag_miss_reports_actual_retry_cooldown(setup, aligned, manual, marker_only, delay):
+    f = setup
+    if aligned:
+        await tag(f)
+        acknowledge(f)
+    if marker_only:
+        f.service._vps = None
+    if manual:
+        f.service.manual("client")
+    f.local.localize_tag = lambda _: TagResult(None, None, None)
+
+    await tag(f)
+
+    assert f.messages[-1][1]["reason"] == "tag_unavailable"
+    assert f.messages[-1][1]["retry_after_s"] == delay
+    assert f.client.retry_at == 10.0 + delay
+
+
 async def test_native_insertion_preserves_pose_then_updates_only_lower_edge(setup):
     f = setup
     upper = transform(4, 5, 0.2)
@@ -529,6 +758,26 @@ async def test_randomized_native_vps_composition_roundtrips(setup):
         np.testing.assert_allclose(
             f.service.frames.T_odom_map @ f.service.frames.T_map_odom @ point, point, atol=1e-12
         )
+
+
+@pytest.mark.parametrize("setup", [True], indirect=True)
+async def test_go2_native_correction_reanchors_scaled_motion_without_moving_headset(setup):
+    service = setup.service
+    history = setup.odometry.history
+    service.predicted_position(history.at_server_ts(100.0))
+    pose = history.push(PoseStamped(ts=100.2, position=[0.8, 0, 0]))
+    assert service.predicted_position(pose) == pytest.approx((1, 0, 0))
+    assert service.on_native_reference(transform(10, 0), ts_server=100.2, native_map_id="room")
+    np.testing.assert_allclose(service.frames.T_map_odom, np.eye(4))
+    assert service.predicted_position(pose) == pytest.approx((1, 0, 0))
+
+    assert service.on_native_reference(transform(10.3, 0), ts_server=100.21, native_map_id="room")
+    edge = service.frames.T_map_odom
+    assert transform_point(edge, service.predicted_position(pose)) == pytest.approx((1.1, 0, 0))
+    later = history.push(PoseStamped(ts=100.3, position=[1.2, 0, 0]))
+    assert transform_point(edge, service.predicted_position(later)) == pytest.approx((1.6, 0, 0))
+    assert later.position == pytest.approx((1.2, 0, 0))
+    assert all(rebase is None for _, rebase in setup.changes)
 
 
 @pytest.mark.parametrize("setup", [True], indirect=True)

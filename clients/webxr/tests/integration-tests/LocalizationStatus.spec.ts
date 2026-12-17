@@ -24,6 +24,6 @@ for (const capture of [true, false]) {
     }, { capture, message })).toBe(true);
     await frameMenu(page, true);
     await page.screenshot({ path: testInfo.outputPath("localization-status.png") });
-    runtime.close();
+    await runtime.close();
   });
 }

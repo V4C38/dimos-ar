@@ -61,7 +61,7 @@ def test_arm_simulator_ignores_old_recording_selection():
     source = resolve_robot_source("openyam", SourceBody(mode="simulated", playback="simulator", replay="/old.db"))
     assert source.simulation
     assert source.replay is None
-    assert source.cli_arguments("openyam_ar_planner") == ("--simulation=mock", "run", "dimos-ar.openyam-ar-planner")
+    assert source.cli_arguments("openyam_ar_teleop") == ("--simulation=mock", "run", "dimos-ar.openyam-ar-teleop")
 
 
 def test_recording_selection_resolves_without_modifying_request(tmp_path):
@@ -70,7 +70,7 @@ def test_recording_selection_resolves_without_modifying_request(tmp_path):
     request = SourceBody(mode="simulated", playback="recording", replay=str(recording))
     source = resolve_robot_source("openyam", request)
     assert source.replay == str(recording.resolve())
-    assert source.cli_arguments("openyam_ar_planner") == ("run", "dimos-ar.openyam-ar-replay")
+    assert source.cli_arguments("openyam_ar_teleop") == ("run", "dimos-ar.openyam-ar-replay")
     assert request.streams == {}
 
 
@@ -78,7 +78,7 @@ def test_recording_selection_resolves_without_modifying_request(tmp_path):
     ("unitree_go2_ar", ResolvedRobotSource(robot_ip="192.168.1.4"), ("run", "dimos-ar.unitree-go2-ar")),
     ("unitree_go2_ar_agentic", ResolvedRobotSource(), ("run", "dimos-ar.unitree-go2-ar-agentic")),
     ("unitree_go2_ar_agentic", ResolvedRobotSource(robot_ip="simulated"), ("run", "dimos-ar.unitree-go2-ar-replay")),
-    ("openyam_ar_planner", ResolvedRobotSource(can_port="can0"), ("run", "dimos-ar.openyam-ar-planner")),
+    ("openyam_ar_teleop", ResolvedRobotSource(can_port="can0"), ("run", "dimos-ar.openyam-ar-teleop")),
 ])
 def test_runtime_arguments_preserve_supported_cli_modes(blueprint, source, expected):
     assert source.cli_arguments(blueprint) == expected
@@ -88,10 +88,10 @@ def test_start_script_uses_the_same_resolution_as_the_api(monkeypatch):
     monkeypatch.delenv("REPLAY_DB", raising=False)
     monkeypatch.setenv("DIMOS_AR_SIMULATION", "1")
     script = Path(__file__).parents[1] / "robot_sources.py"
-    completed = subprocess.run([sys.executable, str(script), "openyam_ar_planner", "0"],
+    completed = subprocess.run([sys.executable, str(script), "openyam_ar_teleop", "0"],
                                check=True, text=True, capture_output=True, env=os.environ.copy())
     source = resolve_robot_source("openyam", SourceBody(mode="simulated"))
-    assert completed.stdout.splitlines() == list(source.cli_arguments("openyam_ar_planner"))
+    assert completed.stdout.splitlines() == list(source.cli_arguments("openyam_ar_teleop"))
 
 
 def test_openyam_auto_selects_first_discovered_interface():

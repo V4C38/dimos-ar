@@ -42,7 +42,7 @@ export class MenuAnchorController {
   attach(source: XRInputSource, position: THREE.Vector3, eye: THREE.Vector3, sourceRotation: THREE.Quaternion, panel: THREE.Object3D): void {
     this.anchor = source;
     this.adjustment.set(0, 0, 0);
-    this.offset.set(source.handedness === "right" ? -0.24 : 0.24, 0.04, -0.18);
+    this.offset.set(source.handedness === "right" ? -0.24 : 0.24, source.hand ? 0.09 : 0.04, -0.18);
     this.update(position, eye, panel, 1 / 60, sourceRotation);
   }
 
@@ -59,7 +59,8 @@ export class MenuAnchorController {
       const yaw = new THREE.Euler().setFromQuaternion(sourceRotation, "YXZ").y;
       offset.applyAxisAngle(new THREE.Vector3(0, 1, 0), yaw);
     }
-    panel.position.lerp(position.clone().add(offset).add(this.adjustment), alpha);
+    const target = position.clone().add(offset).add(this.adjustment);
+    panel.position.lerp(panel.parent ? panel.parent.worldToLocal(target) : target, alpha);
     this.faceViewer(eye, panel, alpha);
   }
 
@@ -68,12 +69,14 @@ export class MenuAnchorController {
   detach(): void { this.anchor = null; }
 
   faceViewer(eye: THREE.Vector3, panel: THREE.Object3D, alpha: number): void {
-    if (panel.position.distanceToSquared(eye) < 1e-8) return;
-    const rotation = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().lookAt(eye, panel.position, new THREE.Vector3(0, 1, 0)));
-    panel.quaternion.slerp(rotation, alpha);
-    const angles = new THREE.Euler().setFromQuaternion(panel.quaternion, "YXZ");
+    const position = panel.getWorldPosition(new THREE.Vector3());
+    if (position.distanceToSquared(eye) < 1e-8) return;
+    const rotation = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().lookAt(eye, position, new THREE.Vector3(0, 1, 0)));
+    const orientation = panel.getWorldQuaternion(new THREE.Quaternion()).slerp(rotation, alpha);
+    const angles = new THREE.Euler().setFromQuaternion(orientation, "YXZ");
     angles.z = 0;
-    panel.quaternion.setFromEuler(angles);
+    orientation.setFromEuler(angles);
+    panel.quaternion.copy(panel.parent ? panel.parent.getWorldQuaternion(rotation).invert().multiply(orientation) : orientation);
   }
 }
 

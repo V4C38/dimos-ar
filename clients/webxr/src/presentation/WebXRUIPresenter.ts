@@ -1,6 +1,6 @@
 import { getRobotActivityState, type RobotActivityState, type RobotSelection } from "@dimos-ar-client/robot/RobotPresentation";
 
-import { OperatingModeController, availableFeatures, localizationGuidance, localizationProviderLabel, localizationKind, localizationCaptureStatus, deriveSessionLinkPhase, robotConnectionLabel, sessionLinkStatus, sessionLinkTransitionLog, type SessionLinkPhase, type StatusTone } from "@dimos-ar-client/presentation/ControlPanelPresentation";
+import { isAgentEnabled, OperatingModeController, availableFeatures, localizationGuidance, localizationProviderLabel, localizationKind, localizationCaptureStatus, deriveSessionLinkPhase, robotConnectionLabel, sessionLinkStatus, sessionLinkTransitionLog, type SessionLinkPhase, type StatusTone } from "@dimos-ar-client/presentation/ControlPanelPresentation";
 export { availableFeatures } from "@dimos-ar-client/presentation/ControlPanelPresentation";
 import { SetupFlow, type SetupStep } from "@dimos-ar-client/presentation/SetupFlow";
 import { LidarDisplayController, type LidarDisplayPreferences, type LidarDisplayMode } from "@dimos-ar-client/sensors/LidarDisplay";
@@ -12,7 +12,7 @@ import type { ARModuleSession, ARModuleSessionState } from "@dimos-ar-client/web
 
 import { requestUserMessage } from "@dimos-ar-client/agent/AgentTransport";
 
-export type OperatingMode = "manual" | "agent";
+export type OperatingMode = import("@dimos-ar-client/presentation/ControlPanelPresentation").OperatingMode;
 
 export type WizardStep = SetupStep;
 
@@ -60,6 +60,7 @@ export interface WebXRUISnapshot {
   estopPressed?: boolean;
   alignmentReview?: { reason: string; pending: boolean } | null;
   agentAvailable: boolean;
+  agentInputEnabled: boolean;
   resumeOperation?: boolean;
   estopAvailable: boolean;
   estopReason: string | null;
@@ -74,7 +75,7 @@ export class WebXRUIPresenter {
   readonly sensors: LidarDisplayController;
   get wizardStep(): WizardStep { return this.flow.step; }
   debugEnabled = false;
-  navMapEnabled = true;
+  navMapEnabled = false;
   navMapClickToWalk = true;
   manipulationDiagnostics: () => string = () => "—";
   private get openedFromRuntime(): boolean { return this.flow.openedFromRuntime; }
@@ -106,7 +107,6 @@ export class WebXRUIPresenter {
   private hudText: string | null = null;
   private hudTone: StatusTone | null = null;
   private hudUntil = 0;
-  private nowS = 0;
   private lastRobotName = "Robot";
   private successElapsedS: number | null = null;
   private lastVisibleTickAt: number | null = null;
@@ -124,7 +124,7 @@ export class WebXRUIPresenter {
   }
 
   onSessionView(view: ARModuleSessionState, prev: ARModuleSessionState | null, now: number): void {
-    this.nowS = now;
+    this.modeController.observe(view);
     if (view.connection !== "ready") {
       this.successElapsedS = null;
     }
@@ -150,7 +150,6 @@ export class WebXRUIPresenter {
     const visibleDeltaS = this.lastVisibleTickAt === null ? 0 : Math.min(0.1, Math.max(0, now - this.lastVisibleTickAt));
     this.lastVisibleTickAt = now;
     if (this.successElapsedS !== null) this.successElapsedS += visibleDeltaS;
-    this.nowS = now;
     if (this.hudText && now >= this.hudUntil) {
       this.hudText = null;
       this.hudTone = null;
@@ -169,7 +168,7 @@ export class WebXRUIPresenter {
     const selection = this.robotSelection();
     const link = sessionLinkStatus(view, view.hello?.robot.display_name);
     const episode = this.episode.view();
-    const capture = localizationCaptureStatus(view, episode, this.nowS);
+    const capture = localizationCaptureStatus(view, episode);
     const kind = localizationKind(view);
     const descriptions = {
       connect: "",
@@ -180,7 +179,7 @@ export class WebXRUIPresenter {
     const card = this.wizardStep === "connect"
       ? { title: view.connection === "ready" ? "Connected to dimOS ARModule" : "Connecting", body: view.connection === "ready" ? `Robot: ${view.hello?.robot.display_name ?? "Unavailable"}\n${availableFeatures(view.capabilities)}` : "Waiting for the launcher." }
       : issue ? { title: episode.phase === "failed" ? "Capture failed" : "Camera unavailable", body: issue }
-        : { title: kind === "unavailable" ? "Localization unavailable" : capture.text.split("\n")[0] || "Preparing camera…", body: guidance };
+        : { title: kind === "unavailable" ? "Localization unavailable" : capture.text, body: guidance };
     return {
       connectComplete: view.connection === "ready",
       localizationKind: kind,
@@ -208,7 +207,7 @@ export class WebXRUIPresenter {
       connectionTone: link.color,
       captureText: this.localizationError ?? capture.text,
       captureTone: issue ? "warn" : capture.color,
-      operatingMode: this.operatingMode,
+      operatingMode: this.modeController.displayed(view),
       lidarMode: this.lidarMode,
       lidarPreferences: { ...this.lidarPreferences },
       lidarReceived: this.lidarMode === "off" ? 0 : view.lidar?.points.length ?? 0,
@@ -217,11 +216,12 @@ export class WebXRUIPresenter {
       localizationAvailable: view.capabilities?.localization.available === true,
       manipulationAvailable: view.capabilities?.manipulation?.available === true,
       lidarAvailable: view.capabilities?.lidar.available === true,
-      navMapAvailable: view.capabilities?.navigation.nav_map.available === true,
+      navMapAvailable: view.connection === "ready" && view.capabilities?.navigation.nav_map.available === true,
       navMapEnabled: this.navMapEnabled,
       navMapClickToWalk: this.navMapClickToWalk,
       navMapCanWalk: view.capabilities?.navigation.nav_goal.available === true,
       agentAvailable: view.capabilities?.agent.available === true,
+      agentInputEnabled: isAgentEnabled(view, this.setupCompleted, this.operatingMode),
       resumeOperation: view.state?.safety?.stopped === true,
       estopAvailable: view.state?.safety?.stopped ? view.state.safety.can_resume : view.capabilities?.estop.available === true,
       estopReason: view.capabilities?.estop.reason ?? null,
@@ -272,12 +272,12 @@ export class WebXRUIPresenter {
     this.session.start();
   }
 
-  restartSetup(): void {
+  restartSetup(preserveMode = false): void {
     this.flow.clearAlignmentReview();
     this.successElapsedS = null;
     this.flow.restart(this.setupCompleted);
     this.localizationError = null;
-    this.modeController.reset(this.session.view());
+    if (!preserveMode) this.modeController.reset(this.session.view());
     this.sensors.resetSetup();
     this.menuOpen = true;
     this.hudText = null;
@@ -318,7 +318,7 @@ export class WebXRUIPresenter {
 
   sendAgentText(text: string): void {
     if (!this.setupCompleted || this.operatingMode !== "agent") throw new Error("Select Agent mode to send a message");
-    if (!this.robotSelection().selected) throw new Error("Select the robot to send a message");
+    if (this.session.view().state?.safety?.stopped) throw new Error("Robot is stopped");
     requestUserMessage(this.session, text);
   }
 

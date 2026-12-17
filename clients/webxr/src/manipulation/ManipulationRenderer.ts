@@ -212,6 +212,7 @@ export class ManipulationRenderer {
       intent,
     } = input;
     const fresh = intent.fresh;
+    const speed = `Movement speed ${Math.round(input.speedScale * 100)}%`;
     const recorded = state?.read_only === true;
     this.modelRenderer.tick(now, (fresh || recorded) && !!state?.available && !!origin);
     if (intent.retainingFeedback && origin && !recorded) {
@@ -223,7 +224,7 @@ export class ManipulationRenderer {
       this.statusView.update(this.handle.object.position, now, { blocked: false, fresh: false,
         stopped: intent.stopped, moving: false, rejection: null });
       this.statusView.faceViewer(this.viewerPosition);
-      this.controlsView.baseLabel.setFeedback(robotTitle,"No feedback",`Movement speed ${Math.round(input.speedScale*100)}%`,0xff9f0a);
+      this.controlsView.baseLabel.setFeedback(robotTitle, intent.activity, `${speed}\nNo feedback`, 0xff9f0a);
       return;
     }
     this.object.visible = !!origin && (!!state?.available || this.modelRenderer.model !== null);
@@ -237,7 +238,7 @@ export class ManipulationRenderer {
       this.gripperMenu.visible = this.previewMenu.visible = this.path.visible = false;
       for (const node of this.modelRenderer.previewMeshes.values()) node.visible = false;
       for (const node of this.modelRenderer.ghosts.values()) node.visible = false;
-      this.controlsView.baseLabel.setFeedback(robotTitle, "No feedback", `Movement speed ${Math.round(input.speedScale * 100)}%`, 0xff9f0a);
+      this.controlsView.baseLabel.setFeedback(robotTitle, intent.activity, `${speed}\nNo feedback`, 0xff9f0a);
       for (const [key, button] of this.controlsView.buttons) button.setEnabled(key === "estop" ? intent.canStop || intent.canResume : key === "stop" && intent.canStop);
       this.speedSlider.hit.userData.interactionEnabled = false;
       this.statusView.update(this.handle.object.position, now, { blocked: false, fresh: false,
@@ -264,7 +265,7 @@ export class ManipulationRenderer {
     this.basePosition.fromArray(base.position);
     this.baseMarker.position.copy(this.basePosition);
     this.controlsView.baseLabel.setFeedback(robotTitle, intent.activity,
-      `Movement speed ${Math.round(input.speedScale * 100)}%`,
+      [speed, !fresh && !recorded ? "No feedback" : "", this.modelRenderer.assetMessage.trim()].filter(Boolean).join("\n"),
       !fresh ? 0xff9f0a : state.stopped ? 0xff453a : 0x30d158);
     const dtOutline = Math.max(0, Math.min(0.1, now - this.lastFrameTime));
     this.lastFrameTime = now;

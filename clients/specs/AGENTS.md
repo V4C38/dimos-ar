@@ -4,7 +4,7 @@ Read the [root guidelines](../../AGENTS.md). Keep tests outside `Assets/`. Comma
 
 ## Specs Core package updates
 
-`clients/core/src/` is the only authored Core source. WebXR imports it directly; Specs uses `clients/specs/Packages/DimOSARClient.lspkg`. After Core changes, agents must run `python3 clients/specs/tools/core_package.py sync` before Specs validation. The command uses Lens Studio 5.15 MCP and an external disposable authoring project under `~/Library/Caches/dimos-clientcore-package/`. Never commit that project or edit the installed archive as a second source tree. Preserve package and asset identities. `python3 clients/specs/tools/core_package.py check` is read-only and needs no editor. Only Specs tests check package freshness; Core/WebXR test raw source independently. Tests must not silently rebuild packages. Exclude tests, fixtures, SDK dependencies, and host code from the archive. Wait for native import/compile readiness and publish atomically after checking actual archive contents. Retain the previous archive and diagnostics after failure. Follow queued-work guards, focus limits and production handoff rules below. Synchronization does not authorize a commit or push.
+`clients/core/src/` is the only authored Core source. WebXR imports it directly; Specs uses `clients/specs/Packages/DimOSARClient.lspkg`. After Core changes, agents must run `python3 clients/specs/tools/core_package.py sync` before Specs validation. Sync uses Lens Studio 5.15 MCP in the production project. Only package membership or asset ID changes require `sync --author-package` for native metadata authoring. Never use the package authoring workspace for tests or edit the installed archive as a second source tree. Preserve package and asset identities. `python3 clients/specs/tools/core_package.py check` is read-only and needs no editor. Only Specs tests check package freshness; Core/WebXR test raw source independently. Tests must not silently rebuild packages. Exclude tests, fixtures, SDK dependencies, and host code from the archive. Wait for native import/compile readiness and publish atomically after checking actual archive contents. Retain the previous archive and diagnostics after failure. Follow queued-work guards, focus limits and production handoff rules below. Synchronization does not authorize a commit or push.
 
 ## Lens Studio queued work and automatic screen locking
 
@@ -65,16 +65,17 @@ a new budget only after that explicit user authorization.
 The production scene contains a scene object named **Integration Test Harness**
 with the **Integration Test Harness** script component. Its **Auto Run** (`autoRun`)
 boolean defaults to **false** and must remain false for normal use and device builds.
-The component also forces Auto Run off on Spectacles. Every test scenario checks
+The component also forces Auto Run off on Specs. Every test scenario checks
 both this switch and `global.deviceInfoSystem.isEditor()` before registering events
 or replacing dependencies: tests cannot run on the device even if the switch was
 saved on accidentally.
 
-Integration tests run only when explicitly requested. Prefer the already-open production
-project using `review.py --production-project` to avoid repeated cold imports. The runner
+Integration tests run only when explicitly requested. Always use the production
+project `clients/specs/specs-dimos-ar.esproj` with `python3 clients/specs/tools/review.py`.
+Never create or open a project copy for tests, retries or probes. The runner
 attaches scenarios through Lens Studio MCP, enables **Auto Run** for the test, and
 restores the authored harness and removes `Assets/Review` on exit. Never deploy while
-the review is running. Use a disposable project when isolation is specifically needed.
+the review is running.
 On a focus-limit abort, follow the authorization rule above before source restoration.
 
 Before handing the lens back for device testing, verify the production project is

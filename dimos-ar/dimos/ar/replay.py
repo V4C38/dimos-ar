@@ -288,7 +288,7 @@ class RecordedARModule(ARModule):
         self._recording_anchor = 0.0
         self._recording_generation = 0
         self._recorded_navigation_geometry: tuple[
-            tuple[float, float] | None, tuple[tuple[float, float], ...]
+            tuple[float, float, float] | None, tuple[tuple[float, float], ...]
         ] = None, ()
         self._pending_seek: tuple[float, str] | None = None
         self._advance_cancel = Event()
@@ -600,14 +600,15 @@ class RecordedARModule(ARModule):
                 path = tuple((pose.x, pose.y) for pose in msg.poses)
                 if not all(math.isfinite(x) and math.isfinite(y) for x, y in path):
                     return
-                if not path:
-                    target = None
+                target = (*path[-1], msg.poses[-1].yaw) if path else None
+                if target and not math.isfinite(target[2]):
+                    return
             else:
-                target = (msg.x, msg.y)
+                target = (msg.x, msg.y, msg.yaw)
                 if not all(map(math.isfinite, target)):
                     return
                 path = ()
-            self._recorded_navigation_geometry = target or (path[-1] if path else None), path
+            self._recorded_navigation_geometry = target, path
             return
         msg.ts = float(sample.ts) + self._recording_epoch
         if role == "joints":

@@ -22,14 +22,14 @@ it("pumps real queued control and reconnect work once per update without a viewe
     expect(tick).toHaveBeenCalledOnce(); expect(pose).not.toHaveBeenCalled();
     const collaboration = client.session.collaboration;
     const shared = { type: "interaction_state" as const, epoch: "robot", revision: 0, mode: "manual" as const,
-      authority: null, targets: [], motion_busy: false, following_tail: null, preview: null, active_goal: null };
+      authority: null, targets: [], motion_busy: false, following_tail: null, active_goal: null };
     collaboration.apply(shared);
-    collaboration.begin("navigation_planning", "test", { position: [0,0,0], orientation: [0,0,0,1] });
+    collaboration.begin("live", "test", { position: [0,0,0], orientation: [0,0,0,1] });
     const acquire = JSON.parse(transport.texts.at(-1)!);
     collaboration.accept({ type: "interaction_result", epoch: "robot", revision: 1, request_id: acquire.request_id,
       status: "accepted", code: "acquired", lease_id: "lease" });
     collaboration.apply({ ...shared, revision: 1, authority: { client_id: helloAt(0).client_id,
-      source_id: "test", acquisition_id: acquire.acquisition_id, lease_id: "lease", kind: "navigation_planning",
+      source_id: "test", acquisition_id: acquire.acquisition_id, lease_id: "lease", kind: "live",
       held: true, expires_at: 101, sequence: -1 } });
     clock.nowS = .2; app.update(200);
     expect(transport.texts.map(text => JSON.parse(text).action)).toContain("renew");

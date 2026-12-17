@@ -381,7 +381,7 @@ async def test_shutdown_retires_connections_before_stopping_runtime():
         def ar_manipulation_disconnect(self, client_id):
             events.append(("disconnect", client_id))
 
-        def ar_manipulation_stop(self):
+        def ar_manipulation_controlled_stop(self):
             events.append(("stop", None))
 
     service = ManipulationService(Runtime(), lambda *args: None, lambda _: None)
@@ -403,7 +403,7 @@ async def test_readiness_is_emitted_once_and_polling_retires_before_stop():
             observations.append("snapshot")
             return snapshots.pop(0) if snapshots else {"available": True}
 
-        def ar_manipulation_stop(self):
+        def ar_manipulation_controlled_stop(self):
             assert service._poll is None
             observations.append("stop")
 
@@ -481,7 +481,7 @@ async def test_only_explicit_quiescence_suppresses_teardown_stop(result, quiesce
     from unittest.mock import Mock
 
     runtime = Mock(
-        spec=["ar_manipulation_command", "ar_manipulation_stop", "ar_manipulation_disconnect"]
+        spec=["ar_manipulation_command", "ar_manipulation_controlled_stop", "ar_manipulation_disconnect"]
     )
     if isinstance(result, Exception):
         runtime.ar_manipulation_command.side_effect = result
@@ -494,7 +494,7 @@ async def test_only_explicit_quiescence_suppresses_teardown_stop(result, quiesce
     )
     assert service._quiescent is quiescent
     await service.close()
-    assert runtime.ar_manipulation_stop.call_count == (0 if quiescent else 1)
+    assert runtime.ar_manipulation_controlled_stop.call_count == (0 if quiescent else 1)
 
 
 @pytest.mark.asyncio
@@ -605,7 +605,7 @@ async def test_close_tombstone_blocks_delayed_resume_from_before_close():
             finally:
                 finished.set()
 
-        def ar_manipulation_stop(self, epoch, revision):
+        def ar_manipulation_controlled_stop(self, epoch, revision):
             fence.stop(epoch, revision)
             stops.append((epoch, revision))
             release.set()

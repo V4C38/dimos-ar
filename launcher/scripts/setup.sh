@@ -149,6 +149,7 @@ run_check() {
   local dimos_py=""
   local dimos_status="not found"
   local ar_status="not installed"
+  local ar_code=""
   local check_ok=0
   local dimos_version=""
   local dimos_ref=""
@@ -166,7 +167,7 @@ run_check() {
       esac
     done < <("${dimos_py}" "${ROOT}/launcher/app/dimos_installation.py" --metadata 2>/dev/null)
     if python_is_312 "${dimos_py}"; then
-      ar_code="$(python_dimos_ar_status "${dimos_py}" || true)"
+      ar_code="$(python_dimos_ar_status "${dimos_py}" "${DIMOS_AR_ROOT}" || true)"
     else
       ar_code="unsupported_python"
     fi
@@ -179,7 +180,7 @@ run_check() {
         check_ok=1
         ;;
       stale)
-        ar_status="stale install (blueprints not registered)"
+        ar_status="stale install (expected this checkout's version, editable source, and blueprints)"
         ;;
       *)
         ar_status="not installed"
@@ -214,6 +215,9 @@ run_check() {
   if [[ "${check_ok}" -eq 1 ]]; then
     print_color 1 32 "Setup check successful"
     exit 0
+  fi
+  if [[ "${ar_code}" == "missing" || "${ar_code}" == "stale" ]]; then
+    print_dimos_ar_install_help "${dimos_py}" "${DIMOS_AR_ROOT}"
   fi
   print_color 1 31 "Setup check failed"
   exit 1
@@ -401,9 +405,9 @@ echo "Installing dimos-ar into that environment..."
   fi
 )
 
-if ! python_has_dimos_ar "${DIMOS_ENV_PYTHON}"; then
-  echo "dimOS at ${DIMOS_ENV_PYTHON} cannot run dimos-ar blueprints after install." >&2
-  echo "Need import dimos.ar and dimos.blueprints entry points unitree-go2-ar / unitree-go2-ar-agentic." >&2
+if ! python_has_dimos_ar "${DIMOS_ENV_PYTHON}" "${DIMOS_AR_ROOT}"; then
+  echo "Could not verify the current dimos-ar checkout and its blueprints in ${DIMOS_ENV_PYTHON}." >&2
+  print_dimos_ar_install_help "${DIMOS_ENV_PYTHON}" "${DIMOS_AR_ROOT}"
   exit 1
 fi
 

@@ -1,12 +1,12 @@
 import type { PresencePanel } from "@dimos-ar-client/ClientContracts";
 import { webxrToClientTrackingPose } from "../utilities/WebXRCoordinates";
-import { label, button, place, rect, surface, setText, clip, cameraIcon, gearIcon, layoutText, iconClose, scrollLabel, messageField, tabs, sectionHeading } from "./PanelWidgets";
-import { panelChrome, panelIcon } from "./RobotPanelFrame";
+import { label, button, IconLabelButton, makeButton, place, rect, surface, setText, clip, cameraIcon, gearIcon, layoutText, iconClose, scrollLabel, messageField, tabs, sectionHeading, agentActionButton } from "./PanelWidgets";
+import { panelChrome, panelIcon, panelStrokeIcon } from "./RobotPanelFrame";
 import { updatePanelGesture, type PanelGesture } from "./PanelInteraction";
-import { PanelPageTransitions, PANEL_TOP, RUNTIME_LAYOUTS, SETUP_LAYOUTS, panelFooterY, capabilityProfile, type PanelProfile } from "./PanelPresentation";
+import { AGENT_CONTROLS, PanelPageTransitions, PANEL_TOP, RUNTIME_LAYOUTS, SETUP_LAYOUTS, panelFooterY, capabilityProfile, type PanelProfile } from "./PanelPresentation";
 import { SpeedSlider } from "./SpeedSlider";
-import { SETUP_SUCCESS_STYLE, strokeJoints2D, STROKE_JOIN_SEGMENTS } from "@dimos-ar-client/presentation/WorldPresentation";
-import { CONTROL_PANEL_COPY as COPY, CONTROL_PANEL_LAYOUT, CONTROL_PANEL_SCALE, robotBadgeText, sensorStatusText, PanelHeightAnimation } from "@dimos-ar-client/presentation/ControlPanelPresentation";
+import { SETUP_SUCCESS_STYLE, SPEAKER_SEGMENTS, SPEAKER_WAVE_SEGMENTS, strokeJoints2D, STROKE_JOIN_SEGMENTS } from "@dimos-ar-client/presentation/WorldPresentation";
+import { CONTROL_PANEL_COPY as COPY, HEADER_ICON_STEP, PANEL_MAP_SEGMENTS, CONTROL_PANEL_LAYOUT, CONTROL_PANEL_SCALE, robotBadgeText, sensorStatusText, PanelHeightAnimation } from "@dimos-ar-client/presentation/ControlPanelPresentation";
 import * as THREE from "three";
 import type { LidarDisplayMode } from "@dimos-ar-client/sensors/LidarDisplay";
 import * as xb from "xrblocks";
@@ -16,7 +16,6 @@ import { ScrollableTextView } from "./TextViews";
 import { SurfaceButton } from "./SurfaceButton";
 import { DIMOS_AR_DESIGN, toneCss } from "./DimOSARDesign";
 import { GlassSurface } from "./SurfaceMaterials";
-
 
 import type { AgentDraftSnapshot } from "@dimos-ar-client/agent/AgentDraftSession";
 import type { BrowserMicrophonePermission } from "../agent/BrowserMicrophonePermission";
@@ -68,8 +67,9 @@ const HALF_WIDTH = (CONTENT - GAP) / 2;
 const THIRD_WIDTH = (CONTENT - GAP * 2) / 3;
 const HEADER_Y = 0.286;
 const CLOSE_X = CONTENT / 2 - ICON_SIZE / 2;
-const SETTINGS_X = CLOSE_X - ICON_SIZE - GAP;
-const SENSORS_X = SETTINGS_X - ICON_SIZE - GAP;
+const SETTINGS_X = CLOSE_X - HEADER_ICON_STEP;
+const SENSORS_X = SETTINGS_X - HEADER_ICON_STEP;
+const MAP_X = SENSORS_X - HEADER_ICON_STEP;
 
 export class MainMenuView {
   private readonly pageViews: {
@@ -180,8 +180,7 @@ export class MainMenuView {
     });
     this.pageViews.runtime.agent.parent!.userData.panelRow = "reply";
     this.pageViews.runtime.inputLabel.parent!.userData.panelRow = "draft";
-    for (const action of [this.pageViews.runtime.type, this.pageViews.runtime.clear]) action.userData.panelRow = "actions";
-    this.pageViews.settings.debugToggle.userData.panelRow = "debug"; this.pageViews.settings.soundToggle.userData.panelRow = "debug";
+    this.pageViews.settings.debugToggle.userData.panelRow = "debug";
     this.pageViews.diagnostics.debug.userData.panelRow = "logs"; this.pageViews.sensors.sensorStatus.userData.panelRow = "statistics";
     this.pageViews.sensors.rangeLabel.userData.panelRow = this.pageViews.sensors.rangeValue.userData.panelRow = "range";
     this.pageViews.sensors.pointsValue.userData.panelRow = "range";
@@ -260,25 +259,35 @@ export class MainMenuView {
     const sensorButton = button(this.console, "", SENSORS_X, HEADER_Y, ICON_SIZE, ICON_SIZE, () => { this.page = "sensors"; });
     sensorButton.name = "Capabilities button";
     cameraIcon(this.console, SENSORS_X, HEADER_Y, sensorButton);
+    const mapToggle = button(this.console, "", MAP_X, HEADER_Y, ICON_SIZE, ICON_SIZE, () => handlers.onMapToggle?.(), "toggle");
+    mapToggle.name = "Navigation map";
+    const mapIcon = panelIcon(PANEL_MAP_SEGMENTS);
+    mapIcon.name = "Folded map icon";
+    mapIcon.userData.followSurface = mapToggle;
+    place(this.console, mapIcon, MAP_X, HEADER_Y, DIMOS_AR_DESIGN.depth.text);
     iconClose(this.console, "Close", handlers.onMenu);
     const [mode, agentMode] = tabs(this.console, [COPY.manual, COPY.agent] as const, 0.198, [() => handlers.onMode("manual"), () => handlers.onMode("agent")]);
-    const agentField = messageField(this.chat, COPY.agent, 0.052, true);
+    const agentField = messageField(this.chat, "Agent · AI-generated voice", 0.052, true);
     const agent = agentField.content;
     const humanField = messageField(this.chat, COPY.yourMessage, -0.088, false);
     const inputField = humanField.surface;
     inputField.name = "Agent dictation field";
     const inputLabel = humanField.content;
-    const type = button(this.chat, COPY.send, (HALF_WIDTH + GAP) / 2, -0.196, HALF_WIDTH, ACTION_HEIGHT, () => {
+    const { clearWidth, sendExtraWidth, actionHeight, soundWidth, soundHeight } = AGENT_CONTROLS;
+    const sendWidth = clearWidth + sendExtraWidth;
+    const type = agentActionButton(this.chat, COPY.send, CONTENT / 2 - sendWidth / 2, sendWidth, actionHeight, () => {
       if (this.agentEnabled && handlers.onAgentText(this.draft)) this.setDraft("");
-    }, "primary");
-    const clear = button(this.chat, COPY.clear, -(HALF_WIDTH + GAP) / 2, -0.196, HALF_WIDTH, ACTION_HEIGHT, () => this.setDraft(""));
+    }, "send");
+    const clear = agentActionButton(this.chat, COPY.clear, CONTENT / 2 - sendWidth - GAP - clearWidth / 2,
+      clearWidth, actionHeight, () => this.setDraft(""), "clear");
+    const sound = this.buildSoundToggle(this.chat, "sound", soundWidth, soundHeight, handlers);
     surface(this.manualHelp, 0, 0, CONTENT, 0.10, 0.024, C.fill);
-    label(this.manualHelp, "Unselected: drag the robot to reposition.\nSelected: aim, preview, then confirm.", 0, 0, CONTENT - 0.056, 0.07, 23, C.muted);
+    label(this.manualHelp, COPY.manualGuidance, 0, 0, CONTENT - 0.056, 0.07, 23, C.muted);
     const hud = label(this.console, "", 0, -0.251, CONTENT, 0.018, 13, C.muted);
     // Keep the last row above the bottom corner curve.
     const estop = button(this.runtimeFooter, COPY.stop, 0, -0.298, CONTENT, ACTION_HEIGHT, handlers.onEstop, "danger");
 
-    return { robotButton, robotDot, robotName, mode, agentMode, agent, inputField, inputLabel, type, clear, hud, estop };
+    return { robotButton, robotDot, robotName, mapToggle, mode, agentMode, agent, inputField, inputLabel, type, clear, hud, estop, sound };
   }
 
   private buildSettingsPage(handlers: MainMenuCallbacks) {
@@ -293,7 +302,6 @@ export class MainMenuView {
     this.speedGroup.position.set(0, 0.025 / HEIGHT, 0);
     this.sensorsPage.add(this.speedGroup);
     this.speedSlider.position.set(0, -0.025 / HEIGHT, 0);
-    this.speedSlider.scale.y = 2;
     this.speedSlider.userData.depthM = DIMOS_AR_DESIGN.depth.controlOverlap * 2;
     this.speedGroup.add(this.speedSlider);
     sectionHeading(this.speedGroup, "Movement speed", 0.03);
@@ -302,23 +310,34 @@ export class MainMenuView {
     const soundWidth = 0.075, buttonWidth = (CONTENT - soundWidth - 2 * GAP) / 2;
     const debugToggle = button(this.settingsPage, "Debug · Off", -CONTENT / 2 + buttonWidth / 2, -0.084, buttonWidth, ACTION_HEIGHT, handlers.onDebug);
     button(this.settingsPage, COPY.diagnostics, -CONTENT / 2 + buttonWidth * 1.5 + GAP, -0.084, buttonWidth, ACTION_HEIGHT, () => { this.page = "diagnostics"; }).userData.panelRow = "debug";
-    const soundX = CONTENT / 2 - soundWidth / 2;
-    const soundToggle = button(this.settingsPage, "", soundX, -0.084, soundWidth, ACTION_HEIGHT, () => handlers.onSound?.());
+    const sound = this.buildSoundToggle(this.settingsPage, "debug", soundWidth, ACTION_HEIGHT, handlers);
+    return { localize, speedValue, debugToggle, ...sound };
+  }
+
+  private buildSoundToggle(parent: THREE.Group, row: string, width: number, height: number, handlers: MainMenuCallbacks) {
+    const soundX = CONTENT / 2 - width / 2;
+    const agent = parent === this.chat;
+    const soundToggle = agent
+      ? makeButton(IconLabelButton, parent, "Agent voice", soundX, 0, width, height, () => handlers.onSound?.(), "default")
+      : button(parent, "", soundX, 0, width, height, () => handlers.onSound?.());
     soundToggle.name = "Toggle sound";
-    const speaker = [[-.014,-.005],[-.008,-.005],[-.008,-.005],[0,-.012],[0,-.012],[0,.012],[0,.012],[-.008,.005],[-.008,.005],[-.014,.005],[-.014,.005],[-.014,-.005]] as const;
-    const onIcon = panelIcon([...speaker,[.005,-.007],[.009,0],[.009,0],[.005,.007],[.010,-.012],[.016,0],[.016,0],[.010,.012]]);
-    const offIcon = panelIcon([...speaker,[.005,-.008],[.015,.008],[.005,.008],[.015,-.008]]);
-    for (const icon of [onIcon, offIcon]) { icon.userData.panelRow = "debug"; icon.userData.followSurface = soundToggle; place(this.settingsPage, icon, soundX, -0.084, DIMOS_AR_DESIGN.depth.text); }
+    soundToggle.userData.panelRow = row;
+    const onIcon = panelStrokeIcon([...SPEAKER_SEGMENTS, ...SPEAKER_WAVE_SEGMENTS], 0.01);
+    const offIcon = panelStrokeIcon([...SPEAKER_SEGMENTS, [0.5, -0.8, 1.5, 0.8], [0.5, 0.8, 1.5, -0.8]], 0.01);
+    for (const icon of [onIcon, offIcon]) {
+      icon.userData.panelRow = row;
+      icon.userData.followSurface = soundToggle;
+      place(parent, icon, agent ? soundX - 0.085 : soundX, 0, DIMOS_AR_DESIGN.depth.text);
+    }
     onIcon.name = "Sound on icon"; offIcon.name = "Sound off icon";
-    return { localize, speedValue, debugToggle, soundToggle, onIcon, offIcon };
+    return { soundToggle, onIcon, offIcon };
   }
 
   private buildSensorsPage(handlers: MainMenuCallbacks) {
     label(this.sensorsPage, COPY.sensors, LEFT + 0.29, HEADER_Y, 0.56, 0.04, 28, C.ink, "left", "semibold");
     iconClose(this.sensorsPage, "Back from Sensors", () => { this.page = "main"; });
     sectionHeading(this.navMapGroup, "Navigation", 0.055);
-    const mapToggle = button(this.navMapGroup, "Map · On", -0.23, 0, 0.33, ACTION_HEIGHT, () => handlers.onMapToggle?.());
-    const clickToggle = button(this.navMapGroup, "Navigation via map · On", 0.17, 0, 0.46, ACTION_HEIGHT, () => handlers.onMapClickToggle?.());
+    const clickToggle = button(this.navMapGroup, "Navigation via map · On", 0, 0, CONTENT, ACTION_HEIGHT, () => handlers.onMapClickToggle?.());
     sectionHeading(this.lidarGroup, "LiDAR", 0).userData.panelRow = "lidar";
     this.lidarTabs.push(...tabs(this.lidarGroup, ["Off", "Obstacles", "Full"], 0.17,
       [() => handlers.onLidarMode?.("off"), () => handlers.onLidarMode?.("obstacles"), () => handlers.onLidarMode?.("full")]));
@@ -333,7 +352,7 @@ export class MainMenuView {
       }
     }
     const sensorStatus = label(this.details, "", 0, -0.15, CONTENT, 0.1, 17, C.muted);
-    return { rangeLabel, rangeValue, pointsValue, sensorStatus, mapToggle, clickToggle };
+    return { rangeLabel, rangeValue, pointsValue, sensorStatus, clickToggle };
   }
 
   private buildRecoveryPage(handlers: MainMenuCallbacks) {
@@ -404,7 +423,7 @@ export class MainMenuView {
     this.speedGroup.traverse(node => {if(node instanceof THREE.Mesh){node.renderOrder = node === this.speedSlider.thumb ? 83 : node.parent === this.speedSlider.thumb ? 82 : 80;for(const m of Array.isArray(node.material)?node.material:[node.material])m.depthTest=m.depthWrite=false;}});
     setText(this.pageViews.settings.speedValue, `${Math.round(speed * 100)}%`);
     this.lastStep = snap.wizardStep;
-    this.agentEnabled = snap.setupCompleted && snap.operatingMode === "agent" && snap.agentAvailable && snap.robotSelected;
+    this.agentEnabled = snap.agentInputEnabled;
     this.panelShown = snap.menuOpen || !snap.setupCompleted || snap.setupCelebrating === true || snap.alignmentReview?.pending === true;
     this.panel.visible = this.panelShown || this.panelProgress > 0;
     this.panel.userData.rayDisabled = !this.panelShown;
@@ -433,9 +452,12 @@ export class MainMenuView {
     setText(this.pageViews.runtime.robotButton, robotBadgeText(snap.robotName, snap.robotConnectionText ?? "Disconnected", snap.robotSelected ?? false, snap.activity ?? "Idle"));
     this.pageViews.runtime.robotButton.setEnabled(snap.robotSelectable);
     this.pageViews.runtime.robotButton.setActive(snap.robotSelected);
-    this.pageViews.settings.onIcon.visible = this.soundEnabled();
-    this.pageViews.settings.offIcon.visible = !this.soundEnabled();
-    this.pageViews.settings.soundToggle.userData.accessibilityLabel = this.soundEnabled() ? "Mute sound" : "Enable sound";
+    const soundEnabled = this.soundEnabled();
+    for (const { onIcon, offIcon, soundToggle } of [this.pageViews.settings, this.pageViews.runtime.sound]) {
+      onIcon.visible = soundEnabled;
+      offIcon.visible = !soundEnabled;
+      soundToggle.userData.accessibilityLabel = soundEnabled ? "Mute sound" : "Enable sound";
+    }
     this.pageViews.runtime.robotDot.material.color.set(toneCss(snap.connectionTone));
     setText(this.pageViews.settings.debugToggle, `Debug · ${snap.debugEnabled ? "On" : "Off"}`);
     this.pageViews.settings.debugToggle.setActive(snap.debugEnabled);
@@ -462,24 +484,32 @@ export class MainMenuView {
     this.chat.visible = snap.operatingMode === "agent";
     this.manualHelp.visible = snap.operatingMode === "manual";
     this.draft = speech?.prompt ?? this.draft;
-    const inputLabel = speech?.recognitionAvailable === false ? COPY.microphoneUnavailable
+    const captureStatus = speech?.captureStatus ?? speech?.status;
+    const recording = captureStatus === "Listening" || captureStatus === "Starting microphone…";
+    const transcribing = captureStatus === "Transcribing…";
+    const inputLabel = speech?.recognitionAvailable === false || microphone?.state === "unsupported" ? COPY.microphoneUnavailable
+      : recording || transcribing ? this.draft || captureStatus || ""
       : microphone?.state === "needed" ? "Enable microphone"
       : microphone?.state === "requesting" ? "Allow microphone access…"
-      : this.draft || (speech?.status === "Listening" ? "Listening…" : COPY.hold);
-    this.pageViews.runtime.inputLabel.setContent(inputLabel, speech?.status === "Listening");
-    this.pageViews.runtime.inputField.setEnabled(snap.agentAvailable && speech?.recognitionAvailable === true &&
-      speech.status !== "Transcribing…" && microphone?.state !== "requesting");
-    this.pageViews.runtime.inputField.setActive(speech?.status === "Listening" || speech?.status === "Starting microphone…" || microphone?.state === "requesting");
-    this.pageViews.runtime.type.setEnabled(this.agentEnabled && !!this.draft.trim() && speech?.status !== "Listening" && speech?.status !== "Starting microphone…" && speech?.status !== "Transcribing…");
-    this.pageViews.runtime.clear.setEnabled(!!this.draft && speech?.status !== "Listening" && speech?.status !== "Starting microphone…" && speech?.status !== "Transcribing…");
-    this.pageViews.runtime.agent.setContent(speech?.response || snap.agentMessage || "", false, true);
-    this.pageViews.runtime.agent.color(toneCss(speech?.severity === "error" ? "error" : speech?.severity === "warn" ? "warn" : "neutral"));
+      : this.draft || (snap.robotSelected ? (speech?.retryMicrophone ? "Retry microphone" : "Talk to the selected robot") : COPY.hold);
+    this.pageViews.runtime.inputLabel.setContent(inputLabel, captureStatus === "Listening");
+    this.pageViews.runtime.inputField.setEnabled(this.agentEnabled &&
+      (!snap.robotSelected || (!recording && (speech?.retryMicrophone === true || microphone?.state === "needed"))) &&
+      speech?.recognitionAvailable === true && !transcribing &&
+      microphone?.state !== "requesting" && microphone?.state !== "unsupported");
+    this.pageViews.runtime.inputField.setActive(recording || microphone?.state === "requesting");
+    const hasDraft = !!this.draft.trim();
+    this.pageViews.runtime.type.setVariant(hasDraft ? "primary" : "secondary");
+    this.pageViews.runtime.type.setEnabled(this.agentEnabled && hasDraft && !recording && !transcribing);
+    this.pageViews.runtime.clear.setEnabled(!!this.draft && !recording && !transcribing);
+    this.pageViews.runtime.agent.setContent(speech?.pendingOutput ?? (speech?.response || snap.agentMessage || ""), false, true);
+    this.pageViews.runtime.agent.color(toneCss(speech?.pendingOutput ? "neutral" : speech?.severity === "error" ? "error" : speech?.severity === "warn" ? "warn" : "neutral"));
     const prefs = snap.lidarPreferences ?? { pointLimit: 4000, obstacleRangeM: 0.6, fullRangeM: 5 };
-    setText(this.pageViews.sensors.mapToggle, `Map · ${snap.navMapEnabled ? "On" : "Off"}`);
     setText(this.pageViews.sensors.clickToggle, `Navigation via map · ${snap.navMapClickToWalk ? "On" : "Off"}`);
-    this.pageViews.sensors.mapToggle.setActive(snap.navMapEnabled === true);
     this.pageViews.sensors.clickToggle.setActive(snap.navMapClickToWalk === true);
-    this.pageViews.sensors.clickToggle.setEnabled(snap.navMapEnabled === true && snap.navMapCanWalk === true);
+    this.pageViews.sensors.clickToggle.setEnabled(snap.navMapCanWalk === true);
+    const { mapToggle } = this.pageViews.runtime;
+    mapToggle.setActive(snap.navMapEnabled === true);
     this.lidarTabs.forEach((tab, i) => { tab.setActive(i === ["off", "obstacles", "full"].indexOf(snap.lidarMode)); tab.setEnabled(snap.lidarAvailable); });
     this.sensorControls.forEach(control => control.setEnabled(snap.lidarAvailable && snap.lidarMode !== "off"));
     setText(this.pageViews.sensors.rangeLabel, snap.lidarMode === "obstacles" ? "Clearance" : "Range");
@@ -586,7 +616,7 @@ export class MainMenuView {
   navigationMapDock(): { lowerEdge: THREE.Vector3; yaw: number } {
     this.appearanceRoot.updateWorldMatrix(true, false);
     const lowerEdge = this.appearanceRoot.localToWorld(
-      new THREE.Vector3(0, (PANEL_TOP - this.heightController.height) / HEIGHT, 0));
+      new THREE.Vector3(0, (PANEL_TOP - RUNTIME_LAYOUTS.agent.height) / HEIGHT, 0));
     const facing = new THREE.Vector3(0, 0, 1).applyQuaternion(this.panel.getWorldQuaternion(new THREE.Quaternion()));
     return { lowerEdge, yaw: Math.atan2(facing.x, facing.z) };
   }

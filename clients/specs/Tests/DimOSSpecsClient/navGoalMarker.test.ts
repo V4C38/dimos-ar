@@ -125,7 +125,7 @@ it("centers a four-centimetre hit cylinder on the filled circle with an edge mar
     dragCollider: { shape: { radius: 40, length: 5 } },
     dragObject: { getTransform: () => ({ getWorldScale: () => new vec3(0.4, 0.4, 0.4), getWorldPosition: () => vec3.zero(), getWorldRotation: () => quat.quatIdentity(), setWorldScale, setWorldPosition, setWorldRotation }) },
   });
-  marker.applyWorldStyle({ selected: true, dragging: false, following: false, aiming: false,
+  marker.applyWorldStyle({ dragging: true, following: false,
     flash: null, feedbackProgress: 0 }, 1 / 60, 1024);
   expect(setWorldScale).toHaveBeenCalledWith(new vec3(0.7, 0.4, 0.7));
   expect(setWorldPosition).toHaveBeenCalledWith(new vec3(10, 1.5, -20));
@@ -139,7 +139,7 @@ it("rises and grows the authored cancel button with its connector without restar
   const marker = Object.assign(new NavGoalMarker(), { root: {}, worldVisuals, cancelBaseScale: new vec3(2.49, 2.49, 2.49),
     cancelObject: { enabled: false, getTransform: () => ({ setLocalPosition: (p: vec3) => { position = p; }, setLocalScale: (s: vec3) => { scale = s; } }) },
     cancelButton: { enabled: false, inactive: false }, interactionsBound: true });
-  const style = { selected: false, dragging: false, following: true, aiming: false, cancelVisible: true, flash: null, feedbackProgress: 0 };
+  const style = { dragging: false, following: true, cancelVisible: true, flash: null, feedbackProgress: 0 };
   marker.setCancelVisible(true);
   expect(position.y).toBeCloseTo(1.5); expect(scale.x).toBe(0);
   marker.applyWorldStyle(style, 0.14, 1024);

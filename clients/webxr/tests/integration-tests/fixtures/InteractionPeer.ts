@@ -1,13 +1,9 @@
-import { previewAimChanged } from "./AdvisoryPreview";
-
 /** Golden-flow acknowledgments only; Python contract tests prove lease expiry and fencing. */
 export class InteractionPeer {
   revision = 0;
   mode = "manual";
   authority: any = null;
   target: any = null;
-  preview: any = null;
-  previewAim: { position: number[]; orientation: number[] } | null = null;
   activeGoal: any = null;
   joystickStops = 0;
 
@@ -21,7 +17,7 @@ export class InteractionPeer {
       type: "interaction_state", shared_frame_id: this.sharedFrameId,
       epoch: this.epoch, revision: ++this.revision,
       mode: this.mode, authority: this.authority,
-      targets: this.target ? [this.target] : [], preview: this.preview,
+      targets: this.target ? [this.target] : [],
       active_goal: this.activeGoal, ...extra };
   }
 
@@ -36,7 +32,6 @@ export class InteractionPeer {
           acquisition_id: command.acquisition_id, lease_id: `${this.epoch}-lease-${this.revision}`,
           kind: command.kind, ...(command.group_id ? { group_id: command.group_id } : {}),
           held: true, expires_at: 1e9, sequence: -1 };
-        this.preview = this.previewAim = null;
         acquired = true;
       }
     } else if (command.action === "cancel_navigation") {
@@ -46,7 +41,7 @@ export class InteractionPeer {
         status = "busy"; code = "robot_busy";
       } else {
         code = "navigation_cancelled";
-        this.activeGoal = this.preview = this.previewAim = null;
+        this.activeGoal = null;
         this.authority = null;
         if (this.target?.domain === "navigation") this.target = null;
       }
@@ -56,7 +51,7 @@ export class InteractionPeer {
     } else if (command.action === "cancel" || command.action === "cancel_acquire") {
       if (this.authority?.kind === "joystick") this.joystickStops++;
       if (this.authority?.kind === "navigation_planning") this.target = null;
-      this.authority = null; this.preview = this.previewAim = null;
+      this.authority = null;
     } else if (command.action !== "snapshot" && (!this.authority || command.epoch !== this.epoch || command.lease_id !== this.authority.lease_id)) {
       status = "stale"; code = "not_owner";
     }
@@ -75,16 +70,12 @@ export class InteractionPeer {
         phase: String(this.authority?.kind).endsWith("planning") ? "draft" : "live",
         sample_ts: performance.now() / 1000, sequence: command.sequence ?? -1 };
       if (this.authority) this.authority.sequence = command.sequence ?? -1;
-      if (previewAimChanged(this.previewAim, this.target)) this.preview = this.previewAim = null;
     }
     if (status === "accepted" && (command.action === "release" || command.action === "confirm")) {
-      if (command.action === "release" && this.authority?.kind === "navigation_planning") this.authority.held = false;
-      else {
-        released = { kind: this.authority?.kind, target: this.target };
-        if (released.kind === "joystick") this.joystickStops++;
-        if (this.target && released.kind !== "joystick") this.target.phase = "committed";
-        this.authority = null; this.preview = this.previewAim = null;
-      }
+      released = { kind: this.authority?.kind, target: this.target };
+      if (released.kind === "joystick") this.joystickStops++;
+      if (this.target && released.kind !== "joystick") this.target.phase = "committed";
+      this.authority = null;
     }
     return { status, code, acquired, released };
   }

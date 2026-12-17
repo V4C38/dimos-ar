@@ -1,7 +1,3 @@
-import type { ARModuleSessionState } from "../websocket/ARModuleSession";
-import type { ReadonlyFacts, Vec3 } from "../ClientContracts";
-import { mapToClientTrackingPose, type ClientTrackingOrigin } from "../localization/ClientTracking";
-
 export type ClientNotification = {
   key?: string;
   text: string; tone?: "neutral" | "danger" | "success" | "warning";
@@ -61,43 +57,4 @@ export function notificationGlyph(glyph: ClientNotification["glyph"], elapsed: n
     return result;
   };
   return [...draw(outline, elapsed / 0.25), ...draw(symbol, (elapsed - (outline.length ? 0.25 : 0)) / 0.15)];
-}
-
-/** Warning eligibility only. Never changes localization, authority, or input state. */
-export class AlignmentWarning {
-  private failed = false;
-  private pending = false;
-  private shown = false;
-  observe(message: import("../ClientContracts").Outbound): void {
-    if (message.type === "localization_context") { this.failed = this.pending = false; }
-    if (message.type === "localization_observations_request") { this.pending = true; this.failed = false; }
-    if (message.type === "localization_result") { this.failed = this.pending = false; }
-    if (message.type === "localization_status") {
-      if (message.status === "failed") { this.failed = true; this.pending = false; }
-      if (message.status === "deferred") this.pending = false;
-      if (message.status === "succeeded") this.failed = this.pending = false;
-    }
-  }
-  update(distanceM: number | null, vps: boolean, phase: string,
-    presenter: { show(value: ClientNotification): void; clear(key: string): void }): void {
-    const pending = phase !== "failed" && (this.pending || phase === "capturing" || phase === "awaiting_result");
-    const eligible = distanceM !== null && distanceM > 5 && (!vps || !pending && (this.failed || phase === "failed"));
-    if (!eligible) { presenter.clear("alignment:weak"); this.shown = false; return; }
-    if (this.shown) return;
-    presenter.show({ key: "alignment:weak", text: "Weak alignment", tone: "warning", glyph: "warning", durationS: 2.5, priority: 50 });
-    this.shown = true;
-  }
-}
-
-
-/** The host supplies a current tracking position, using the same reference as the origin. */
-export function alignmentDistance(
-  view: ARModuleSessionState,
-  origin: ReadonlyFacts<ClientTrackingOrigin> | null,
-  viewer: Readonly<Vec3> | null,
-): number | null {
-  const pose = view.pose ?? view.manipulation?.root_pose;
-  if (!origin || !pose || !viewer || !view.hasTrackingOrigin) return null;
-  const robot = mapToClientTrackingPose(pose, origin).position;
-  return Math.hypot(robot[0] - viewer[0], robot[1] - viewer[1], robot[2] - viewer[2]);
 }

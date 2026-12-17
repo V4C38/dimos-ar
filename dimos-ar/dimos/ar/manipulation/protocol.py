@@ -157,7 +157,9 @@ class ARManipulationSpec(Spec, Protocol):  # type: ignore[misc]
         self, epoch: str | None = None, revision: int | None = None
     ) -> None: ...
 
-    def ar_manipulation_controlled_stop(self, epoch: str, revision: int) -> dict[str, Any]: ...
+    def ar_manipulation_controlled_stop(
+        self, epoch: str | None = None, revision: int | None = None
+    ) -> dict[str, Any]: ...
 
     def ar_manipulation_revoke(
         self, epoch: str, lease_id: str, revision: int, reason: str = "released"

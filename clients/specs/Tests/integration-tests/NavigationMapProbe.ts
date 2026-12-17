@@ -17,7 +17,8 @@ export class ReviewScenario extends BaseScriptComponent {
   private sent: any[] = [];
   private pendingCommands: any[] = [];
   private elapsed = 0;
-  private phase = -1;
+  private phase = -2;
+  private buttonPosition = vec3.zero();
   private failed = false;
   private mapRequest: any = null;
   private receivedGoal: any = null;
@@ -59,7 +60,7 @@ export class ReviewScenario extends BaseScriptComponent {
       client_id: "native-map", odom_reference_id: "native-map-odom", resume_token: "fixture-resume",
       localization: { providers: ["fiducial_marker"] }, time_sync: { ts_client: request.ts_client, ts_server: getTime() },
       robot: CATALOG.fixtures.robot, capabilities: { manipulation: no, object_detection: no, lidar: yes, localization: yes, estop: yes, agent: yes,
-        navigation: { ...yes, nav_goal: { ...yes, preview: true }, nav_joystick: no, nav_map: yes } } });
+        navigation: { ...yes, nav_goal: { ...yes }, nav_joystick: no, nav_map: yes } } });
     this.peer.reset();
     this.wire({ type: "state", server: { connected_clients: 1 }, lidar: { enabled: false, min_height_m: -10, max_height_m: 10, max_range_m: 5 },
       nav: { state: "idle", outcome: null }, agent: { idle: true } });
@@ -70,8 +71,7 @@ export class ReviewScenario extends BaseScriptComponent {
     this.wire({ type: "pose", position: CATALOG.fixtures.pose, orientation: [0, 0, 0, 1], ts: getTime() });
     root.uiPresenter.setupWizardController.flow.finish(); root.uiPresenter.setupWizardController.hide(); root.uiPresenter.finishWizard();
     root.syncSelectionEligibility();
-    root.selection.setSelected(true);
-    root.uiPresenter.mainMenuView.showPage("sensors");
+    root.uiPresenter.mainMenuView.showPage("main");
     this.input = new IntegrationInput(InteractorInputType.LeftHand); this.input.active = true;
     this.input.triggerType = InteractorTriggerType.Poke; this.input.targetingMode = TargetingMode.Poke;
   }
@@ -81,16 +81,31 @@ export class ReviewScenario extends BaseScriptComponent {
     for (const message of this.pendingCommands.splice(0)) this.peer.command(message);
     this.elapsed += Math.min(0.1, getDeltaTime());
     if (!this.root) { if (this.elapsed >= this.startDelayS) { this.prepare(); this.elapsed = 0; } return; }
-    if (this.elapsed < (this.phase === 2 || this.phase === 4 ? 0.1 : 2)) return;
+    if (this.elapsed < (this.phase === 2 || this.phase === 4 ? 0.1 : this.phase >= 7 ? 0.5 : 2)) return;
     this.elapsed = 0; this.phase++;
     const ui = this.root.uiPresenter, map = ui.navigationMap, view = ui.navigationMapView, input = this.input!;
-    if (this.phase === 0) {
+    if (this.phase === -1) {
+      this.check("map-hidden-by-default", !ui.navMapEnabled && !this.mapRequest && !view?.root.enabled);
+      input.press(ui.mainMenuView.mapToggle.button);
+      ui.mainMenuView.showPage("sensors");
+    } else if (this.phase === 0) {
       this.check("map-subscribed", !!this.mapRequest);
       this.check("map-snapshot-decoded", !!this.root.session.view().navigationMap);
       this.check("map-rendered", !!view && view.root.enabled && view.disc.object.enabled && !!view.texture);
-      this.check("map-controls-visible", ui.mainMenuView.navMapRoot.enabled && ui.mainMenuView.mapToggle.labelText.text === "Map · On");
+      const menu = ui.mainMenuView;
+      const mapToggle = menu.mapToggle.button.getSceneObject();
+      const header: SceneObject[] = ["Navigation map", "Capabilities button", "Global settings", "Close"]
+        .map(name => menu.buttons.find((button: { getSceneObject(): SceneObject }) => button.getSceneObject().name === name).getSceneObject());
+      const positions = header.map(object => object.getTransform().getLocalPosition());
+      this.check("map-header-layout", header.every(object => object.getParent() === mapToggle.getParent()) &&
+        positions.every((position, index) => position.y === positions[0].y &&
+          (index === 0 || Math.abs(position.x - positions[index - 1].x - 8.2) < 0.01)));
+      this.check("map-controls-visible", menu.navMapRoot.isEnabledInHierarchy &&
+        menu.mapClickToggle.labelText.text === "Navigation via map · On" && !mapToggle.isEnabledInHierarchy);
+      this.check("map-visible-unselected", !this.root.selection.isSelected() && view.root.enabled);
       this.emit({ type: "scene", name: "navigation-map-capabilities", videoOnly: false });
     } else if (this.phase === 1) {
+      this.root.selection.setSelected(true);
       ui.mainMenuView.showPage("main");
     } else if (this.phase === 2) {
       this.emit({ type: "scene", name: "navigation-map-main", videoOnly: false });
@@ -112,11 +127,42 @@ export class ReviewScenario extends BaseScriptComponent {
     } else if (this.phase === 6) {
       this.check("map-goal-authority", this.sent.filter(row => row.type === "interaction_request" && row.action === "confirm" && !!row.map_target).length === 2);
       this.check("map-goal-arrived", !!this.receivedGoal);
-      ui.mainMenuView.showPage("sensors");
+      this.root.selection.setSelected(false);
     } else if (this.phase === 7) {
+      this.check("map-stays-open-deselected", !!this.mapRequest && view.root.enabled);
+      input.unhover();
+      const target = ui.navigationMapInput.targets.find((item: any) => item.object.name === "NavigationMapResizeRightHit").object;
+      const point = target.getTransform().getWorldPosition();
+      input.triggerType = InteractorTriggerType.Pinch; input.targetingMode = TargetingMode.Indirect;
+      input.ray(point.add(new vec3(0, 20, 0)), point, target.getComponent(Interactable.getTypeName()));
+      input.start();
+    } else if (this.phase === 8 || this.phase === 9) {
+      if (this.phase === 9) this.check("single-grip-maximum", Math.abs(map.gesture.diameterM - .42) < .001);
+      const point = view.root.getTransform().getWorldTransform().multiplyPoint(new vec3(this.phase === 8 ? 26 : 24, 0, 0));
+      input.ray(point.add(new vec3(0, 20, 0)), point, input.target);
+    } else if (this.phase === 10) {
+      this.check("single-grip-reverse", Math.abs(map.gesture.diameterM - .38) < .001);
+      input.end(); input.unhover();
+    } else if (this.phase >= 11 && this.phase <= 16) {
+      const control = this.phase < 14 ? view.compass : view.follow;
+      const transform = control.sceneObject.getTransform();
+      const step = (this.phase - 11) % 3;
+      if (step === 0) {
+        this.buttonPosition = transform.getLocalPosition();
+        const point = transform.getWorldPosition();
+        input.ray(point.add(new vec3(0, 20, 0)), point, control.button.interactable);
+        input.hover(control.button.interactable); input.start();
+      } else {
+        this.check(control.sceneObject.name + (step === 1 ? "-pressed" : "-released"),
+          transform.getLocalPosition().distance(this.buttonPosition) < .001);
+        if (step === 1) input.end(); else input.unhover();
+      }
+    } else if (this.phase === 17) {
+      this.check("map-controls-toggled", !map.gesture.compassEnabled && !map.gesture.viewport.followingRobot);
+      this.check("resize-and-controls-no-goals", this.sent.filter(row => row.action === "confirm" && row.map_target).length === 2);
       input.press(ui.mainMenuView.mapToggle.button);
       this.check("native-map-toggle", ui.navMapEnabled === false);
-    } else if (this.phase === 8) {
+    } else if (this.phase === 18) {
       this.check("map-unsubscribed-on-hide", this.mapRequest === null && !view.root.enabled);
       input.restore(); this.emit({ type: "complete", passed: !this.failed }); this.enabled = false;
     }

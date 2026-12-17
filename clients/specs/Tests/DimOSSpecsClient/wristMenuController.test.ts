@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { setMockTime } from "../setup/lens-globals";
 import { setMockHand, setMockHands } from "../mocks/HandInputData";
+import { SpecsMapGesture } from "../../Assets/Scripts/DimOSSpecsClient/navigation/SpecsMapGesture";
 import { WristMenuController } from "../../Assets/Scripts/DimOSSpecsClient/presentation/WristMenuController";
 
 function sceneObject(): SceneObject {
@@ -92,6 +93,65 @@ describe("WristMenuController", () => {
     expect(panel.getTransform().getWorldPosition()).toEqual(new vec3(9, 8, 7));
   });
 
+  it.each(["left", "right"] as const)("recalls the pinned panel on a fresh %s palm gesture without replaying show", side => {
+    const up = { left: true, right: false };
+    const wrist = { left: new vec3(10, 0, -50), right: new vec3(20, 0, -60) };
+    const makeHand = (hand: "left" | "right") => ({
+      isTracked: () => true,
+      getPalmPitchAngle: () => up[hand] ? 45 : -80,
+      isFacingCamera: () => up[hand],
+      wrist: { position: wrist[hand] },
+    });
+    setMockHands({ left: makeHand("left"), right: makeHand("right") });
+    let dragging = false, capturingMap = false;
+    const panel = sceneObject(), show = vi.fn(), hide = vi.fn(), recall = vi.fn();
+    const controller = new WristMenuController({
+      panel, anchorRoot: sceneObject(),
+      canRecall: () => !dragging, keepOpen: () => capturingMap,
+      onMenuShow: show, onMenuHide: hide, onRecall: recall,
+    });
+    const tick = (time: number) => { setMockTime(time); controller.tick(0); };
+    const other = side === "left" ? "right" : "left";
+
+    tick(0); tick(0.3);
+    expect(controller.sourceHand()).toBe("left");
+    controller.shiftPlacement(new vec3(0, 0, 7));
+    dragging = true;
+    controller.pin();
+    const pinned = new vec3(9, 8, 7);
+    panel.getTransform().setWorldPosition(pinned);
+    up.left = false; tick(0.4); tick(0.5);
+    expect(controller.isPinned()).toBe(true);
+
+    up[side] = true; tick(1); tick(1.3);
+    dragging = false; tick(1.4);
+    expect(controller.isPinned()).toBe(true);
+    up[side] = false; tick(1.5); tick(1.6);
+
+    capturingMap = true;
+    up[side] = true; tick(2); tick(2.3);
+    capturingMap = false; tick(2.4);
+    expect(controller.isPinned()).toBe(true);
+    expect(panel.getTransform().getWorldPosition()).toEqual(pinned);
+    expect(hide).toHaveBeenCalledOnce();
+
+    up[side] = false; tick(3); tick(3.1);
+    up[side] = true; tick(4); tick(4.3);
+    expect(controller.sourceHand()).toBe(side);
+    expect(panel.getTransform().getWorldPosition()).toEqual(wrist[side].add(new vec3(0, 25, 0)));
+    expect(show).toHaveBeenCalledOnce();
+    expect(recall).toHaveBeenCalledOnce();
+
+    up[other] = true; tick(5); tick(5.3);
+    up[other] = false; tick(6); tick(6.1);
+    expect(controller.sourceHand()).toBe(side);
+    expect(hide).toHaveBeenCalledOnce();
+    up[side] = false; tick(7); tick(7.1);
+    expect(controller.sourceHand()).toBeNull();
+    expect(controller.isPinned()).toBe(false);
+    expect(hide).toHaveBeenCalledTimes(2);
+  });
+
   it("keeps a grabbed panel pinned when the source palm turns away", () => {
     let facing = true;
     setMockHands({ left: { isTracked: () => true, getPalmPitchAngle: () => facing ? 45 : -80, isFacingCamera: () => facing } });
@@ -117,7 +177,7 @@ it.each([15, 30, 60])("smoothly follows only the summoning wrist at %s fps", fps
   for (let i = 0; i < fps / 3; i++) controller.tick(1 / fps);
   expect(panel.getTransform().getWorldPosition().x).toBeGreaterThan(9.8);
   expect(panel.getTransform().getWorldPosition().x).toBeLessThan(10);
-  expect(panel.getTransform().getWorldPosition().y).toBe(20);
+  expect(panel.getTransform().getWorldPosition().y).toBe(25);
   controller.pin(); wrist.x = 100;
   const pinned = panel.getTransform().getWorldPosition().x;
   controller.tick(1 / fps);
@@ -134,11 +194,11 @@ it("freezes the summon offset so head motion only changes its billboard", () => 
     const panel = sceneObject(), camera = sceneObject();
     const controller = new WristMenuController({ panel, anchorRoot: sceneObject(), cameraObject: camera, onMenuShow() {}, onMenuHide() {} });
     controller.tick(.016); setMockTime(.3); controller.tick(.016);
-    expect(panel.getTransform().getWorldPosition()).toEqual(new vec3(0, 20, -93));
+    expect(panel.getTransform().getWorldPosition()).toEqual(new vec3(0, 25, -93));
     camera.getTransform().setWorldPosition(new vec3(30, 0, 0));
     camera.getTransform().setWorldRotation(new quat(Math.SQRT1_2, 0, Math.SQRT1_2, 0));
     controller.tick(.1);
-    expect(panel.getTransform().getWorldPosition()).toEqual(new vec3(0, 20, -93));
+    expect(panel.getTransform().getWorldPosition()).toEqual(new vec3(0, 25, -93));
     expect((quat as any).lookAt).toHaveBeenCalled();
   } finally { (quat as any).lookAt = nativeLookAt; }
 });
@@ -168,10 +228,10 @@ it.each(["left", "right"] as const)("places the wrist panel 33cm toward the %s f
   const controller = new WristMenuController({ panel, anchorRoot: sceneObject(), onMenuShow() {}, onMenuHide() {} });
   controller.tick(.016); setMockTime(.3); controller.tick(.016);
   expect(controller.sourceHand()).toBe(side);
-  expect(panel.getTransform().getWorldPosition()).toEqual(new vec3(37,27,-60));
+  expect(panel.getTransform().getWorldPosition()).toEqual(new vec3(37, 32, -60));
   middle.x = wrist.x; // Partial tracking retains the last valid hand direction.
   controller.tick(.1);
-  expect(panel.getTransform().getWorldPosition()).toEqual(new vec3(37,27,-60));
+  expect(panel.getTransform().getWorldPosition()).toEqual(new vec3(37, 32, -60));
 });
 
 it("keeps the wrist panel open during a map capture and closes after release", () => {
@@ -200,19 +260,23 @@ it("retains a map-resize offset while following a summoning wrist", () => {
   expect(panel.getTransform().getWorldPosition().z).toBeCloseTo(initial - 4, 1);
 });
 
-it("holds the panel still during map input, then resumes wrist following", () => {
+it("smoothly follows the wrist every frame during the other hand's map input", () => {
   setMockTime(0);
   const wrist = { x: 0, y: 0, z: -60 };
-  let captured = false;
+  const gesture = new SpecsMapGesture({ viewport() {}, submit() {}, cancelPending() {} });
   setMockHands({ left: { isTracked: () => true, getPalmPitchAngle: () => 45, isFacingCamera: () => true, wrist: { position: wrist } } });
   const panel = sceneObject();
-  const controller = new WristMenuController({ panel, anchorRoot: sceneObject(), keepOpen: () => captured,
+  const controller = new WristMenuController({ panel, anchorRoot: sceneObject(), keepOpen: () => gesture.active,
     onMenuShow() {}, onMenuHide() {} });
   controller.tick(.016); setMockTime(.3); controller.tick(.016);
-  captured = true; wrist.x = 10;
-  for (let i = 0; i < 30; i++) controller.tick(1 / 60);
-  expect(panel.getTransform().getWorldPosition().x).toBe(0);
-  captured = false;
-  for (let i = 0; i < 30; i++) controller.tick(1 / 60);
-  expect(panel.getTransform().getWorldPosition().x).toBeGreaterThan(9.9);
+  expect(gesture.begin("right", "face", [0, 0], 0.3, 0)).toBe(true);
+  for (let i = 1; i <= 30; i++) {
+    const previousX = panel.getTransform().getWorldPosition().x;
+    wrist.x = i;
+    controller.tick(1 / 60);
+    const nextX = panel.getTransform().getWorldPosition().x;
+    expect(nextX).toBeGreaterThan(previousX);
+    expect(nextX).toBeLessThan(wrist.x);
+  }
+  expect(gesture.active).toBe(true);
 });

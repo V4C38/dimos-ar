@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Record a native Lens Studio review using an isolated copy of the Specs project.
-
-Run with a Python environment containing the official MCP SDK. The production
-scene is copied verbatim; all harness attachment happens through Lens Studio MCP.
-"""
+"""Record and restore the production Specs project through Lens Studio MCP."""
 
 from __future__ import annotations
 
@@ -48,7 +44,6 @@ class ReviewOptions:
     suite: str = "all"
     app: Path = DEFAULT_CLAD / "LS 5.15 CLAD.app"
     mcp_config: Path | None = DEFAULT_CLAD / "ls515-clad/state/mcp.json"
-    work_root: Path = REVIEW_DATA_ROOT / "specs-work"
     output_root: Path = REVIEW_DATA_ROOT / "specs"
     duration: float = 600
     start_delay: float = 5
@@ -56,10 +51,6 @@ class ReviewOptions:
     recorder_cache: Path = Path.home() / "Library/Caches/dimos-specs-review"
     focus_budget: Path | None = None
     extra_media: bool = False
-    prepare_only: bool = False
-    keep_open: bool = False
-    production_project: bool = False
-    prepared_project: Path | None = None
 
 
 @dataclass
@@ -79,10 +70,10 @@ class ReviewContext:
         if self.provenance is None:
             self.provenance = native_provenance.begin(self.options.source, self.workspace, SPECS_ROOT)
 
-    def for_pass(self, profile: str, harness: Path, project: Path, output: Path) -> ReviewContext:
+    def for_pass(self, profile: str, harness: Path, output: Path) -> ReviewContext:
         if self.provenance is None:
             raise ReviewError("Review passes require the shared production provenance manifest")
-        return replace(self, options=replace(self.options, harness=harness, prepared_project=project),
+        return replace(self, options=replace(self.options, harness=harness),
                        profile=profile, output=output)
 
 def native_log_file() -> Path:
@@ -158,35 +149,6 @@ def extract_images(value: Any, destination: Path, stem: str) -> list[Path]:
     return saved
 
 
-def copy_project(source: Path, destination: Path, harness: Path) -> Path:
-    if destination.exists():
-        raise ReviewError(f"Disposable workspace already exists: {destination}")
-    projects = list(source.glob("*.esproj"))
-    if len(projects) != 1:
-        raise ReviewError(f"Expected exactly one .esproj in {source}")
-    if not harness.is_file():
-        raise ReviewError(f"Review harness is missing: {harness}")
-    destination.mkdir(parents=True)
-    for name in ("Assets", "Packages", "Support"):
-        directory = source / name
-        if directory.is_dir():
-            shutil.copytree(
-                directory, destination / name,
-                ignore=shutil.ignore_patterns(".DS_Store"), symlinks=True,
-            )
-    for file in [projects[0], source / "jsconfig.json", source / "tsconfig.json"]:
-        if file.is_file():
-            shutil.copy2(file, destination / file.name)
-    write_json(destination / ".specs-review.json", {
-        "kind": "dimos-specs-review", "source": str(source.resolve()), "project": projects[0].name,
-        "productionFiles": native_provenance.project_files(source),
-    })
-    prepare_harness(destination, harness)
-    return destination / projects[0].name
-
-
-
-
 class LensMcp:
     def __init__(self, config_path: Path, artifacts: Path):
         config = json.loads(config_path.read_text(encoding="utf-8"))
@@ -241,29 +203,36 @@ class LensMcp:
         return await self.call("ExecuteEditorCode", {"code": code, "timeoutMs": 60000})
 
 
-def script_attach_code(workspace: Path, start_delay: float, profile: str = "probe") -> str:
+def harness_code(workspace: Path) -> str:
+    # Validate the entire dedicated host before mutating it. Only the exact
+    # temporary script added by this runner may occupy the second slot.
     return f"""
-const model = pluginSystem.findInterface(Editor.Model.IModel);
-if (model.project.projectDirectory.toString() !== {json.dumps(str(workspace))}) {{
-  throw new Error("Review attachment requires the disposable project");
+const project = pluginSystem.findInterface(Editor.Model.IModel).project;
+if (project.projectDirectory.toString() !== {json.dumps(str(workspace))}) {{
+  throw new Error("Review project changed");
 }}
-const project = model.project;
-const script = project.assetManager.assets.find(a => a.name === "ReviewScenario" && a.getTypeName() === "TypeScriptAsset");
+const hosts = project.scene.rootSceneObjects.filter(o => o.name === "Integration Test Harness");
+if (hosts.length !== 1) throw new Error("Expected one authored integration harness");
+const host = hosts[0];
+const components = host.getComponents("ScriptComponent") as any[];
+const scenarioPath = "Review/ReviewScenario.ts";
+if (components.length < 1 || components.length > 2 ||
+    components[0].scriptAsset?.fileMeta.sourcePath.toString() !== "Scripts/Integration Test Harness.ts" ||
+    !components[0].inputNames.includes("autoRun") ||
+    (components.length === 2 && components[1].scriptAsset?.fileMeta.sourcePath.toString() !== scenarioPath)) {{
+  throw new Error("Unexpected integration harness components");
+}}
+const gate = components[0];
+"""
+
+
+def script_attach_code(workspace: Path, start_delay: float, profile: str = "probe") -> str:
+    return harness_code(workspace) + f"""
+const script = project.assetManager.assets.find(a => a.getTypeName() === "TypeScriptAsset" &&
+  a.fileMeta.sourcePath.toString() === scenarioPath);
 if (!script) throw new Error("ReviewScenario has not imported/compiled");
-for (const object of project.scene.rootSceneObjects) {{
-  if (["ReviewScenarioHost", "InterFontProbeHost", "ColorProbeHost"].includes(object.name)) object.destroy();
-}}
-const gateAsset = project.assetManager.assets.find(a => a.name === "Integration Test Harness" && a.getTypeName() === "TypeScriptAsset");
-if (!gateAsset) throw new Error("Integration Test Harness component has not imported");
-let host = project.scene.rootSceneObjects.find(o => o.name === "Integration Test Harness");
-if (!host) host = project.scene.createSceneObject("Integration Test Harness");
-const components = host.getComponents("ScriptComponent");
-for (let i = components.length - 1; i >= 0; i--) {{
-  if (!(components[i] as any).inputNames.includes("autoRun")) host.removeComponentAt(i);
-}}
-let gate:any = host.getComponents("ScriptComponent").find((c:any)=>c.inputNames.includes("autoRun"));
-if (!gate) {{ gate=host.addComponent("ScriptComponent"); gate.scriptAsset=gateAsset as Editor.Assets.ScriptAsset; }}
-(gate as any).autoRun = true;
+if (components.length === 2) host.removeComponentAt(host.indexOfComponent(components[1]));
+gate.autoRun = true;
 const component = host.addComponent("ScriptComponent") as Editor.Components.ScriptComponent;
 component.scriptAsset = script as Editor.Assets.ScriptAsset;
 (component as any).startDelayS = {start_delay};
@@ -281,7 +250,7 @@ async def attach_scenario(mcp: LensMcp, workspace: Path, start_delay: float, pro
             await mcp.editor(
                 "const model = pluginSystem.findInterface(Editor.Model.IModel);"
                 f"if (model.project.projectDirectory.toString() !== {json.dumps(str(workspace))}) "
-                'throw new Error("Review save requires the disposable project");'
+                'throw new Error("Review save requires the production Specs project");'
                 "model.project.save(); return {saved: true};"
             )
             return
@@ -419,24 +388,13 @@ def recorder_binary(destination: Path, override: Path | None) -> Path:
 
 async def run_pass(context: ReviewContext) -> dict[str, Any]:
     args, output, workspace = context.options, context.output, context.workspace
-    if getattr(args, "production_project", False):
-        project = next(args.source.glob("*.esproj"))
-        prepare_harness(workspace, args.harness)
-    elif args.prepared_project:
-        marker = workspace / ".specs-review.json"
-        if not marker.is_file() or json.loads(marker.read_text()).get("kind") != "dimos-specs-review":
-            raise ReviewError("--prepared-project requires a disposable workspace created by this runner")
-        if workspace.resolve() == args.source.resolve():
-            raise ReviewError("Refusing to attach a review harness to the production project")
-        project = args.prepared_project
-        prepare_harness(workspace, args.harness)
-    else:
-        project = copy_project(args.source, workspace, args.harness)
+    project = args.source / "specs-dimos-ar.esproj"
+    prepare_harness(workspace, args.harness)
     context.begin_provenance()
     with (args.app / "Contents" / "Info.plist").open("rb") as stream:
         version = plistlib.load(stream).get("CFBundleShortVersionString", "")
     if not version.startswith("5.15."):
-        raise ReviewError(f"Spectacles 2024 review requires Lens Studio 5.15.x, found {version}")
+        raise ReviewError(f"Specs 2024 review requires Lens Studio 5.15.x, found {version}")
     profile = context.profile
     pid = app_pid(args.app)
     recording_dir = output / "diagnostics"
@@ -452,7 +410,7 @@ async def run_pass(context: ReviewContext) -> dict[str, Any]:
     started = time.monotonic()
     try:
         async with LensMcp(args.mcp_config, output) as mcp:
-            print(f"Opening test project: {project}", flush=True)
+            print(f"Using production project: {project}", flush=True)
             await mcp.editor(
                 "const model = pluginSystem.findInterface(Editor.Model.IModel);"
                 f"if (model.project.projectDirectory.toString() !== {json.dumps(str(workspace))}) "
@@ -467,7 +425,7 @@ async def run_pass(context: ReviewContext) -> dict[str, Any]:
                     break
                 await asyncio.sleep(1)
             else:
-                raise ReviewError("Lens Studio did not open the disposable project")
+                raise ReviewError("Lens Studio did not open the production Specs project")
             print("Waiting for native TypeScript compilation", flush=True)
             await compile_project(mcp, output, workspace)
             print("Attaching review scenario through the editor API", flush=True)
@@ -601,7 +559,7 @@ async def run_pass(context: ReviewContext) -> dict[str, Any]:
         "sceneCount": len(manifest["scenes"]), "nativeLog": str(logfile) if logfile else None,
         "videoDurationS": video_duration,
         "recordingScope": "Native Preview viewport only; live AX resize measurement; aspect-preserving content crop",
-        "reusedWorkspace": args.prepared_project is not None,
+        "reusedWorkspace": True,
         "runtimeErrors": runtime_errors,
     }
     write_json(output / "results.json", result)
@@ -621,15 +579,13 @@ async def run_review(context: ReviewContext) -> dict[str, Any]:
     if args.harness is not None:
         return await run_pass(context)
     harnesses = SPECS_ROOT / "Tests/integration-tests"
-    project = (next(args.source.glob("*.esproj")) if getattr(args, "production_project", False) else
-               args.prepared_project or copy_project(args.source, workspace, harnesses / "IntegrationScenario.ts"))
     context.begin_provenance()
     suites = ["golden", "regression"] if args.suite == "all" else [args.suite]
     passes = []
     for profile in suites:
         directory = output / profile
         directory.mkdir()
-        child = context.for_pass(profile, harnesses / "IntegrationScenario.ts", project, directory)
+        child = context.for_pass(profile, harnesses / "IntegrationScenario.ts", directory)
         result = await run_pass(child)
         result["checks"].append({"caseId": "setup_entry" if profile == "golden" else "setup_navigation",
                                  "name": "native_pass_integrity", "passed": result["passed"]})
@@ -640,16 +596,13 @@ async def run_review(context: ReviewContext) -> dict[str, Any]:
                               ("presence", "PresenceProbe.ts"), ("navigation-map", "NavigationMapProbe.ts")):
             directory = output / name
             directory.mkdir()
-            child = context.for_pass("probe", harnesses / harness, project, directory)
+            child = context.for_pass("probe", harnesses / harness, directory)
             probe_result = await run_pass(child)
             write_json(directory / "results.json", probe_result)
             passes.append(probe_result)
     passed = all(row["passed"] for row in passes)
-    if getattr(args, "production_project", False):
-        # Source identity includes the production scene. Finalize only after the
-        # editor has removed the authorized harness overlay and temporary assets.
-        return {"passed": passed, "checks": []}
-    return finalize_review(context, passed)
+    # Finalize only after the editor has removed the harness overlay and temporary assets.
+    return {"passed": passed, "checks": []}
 
 
 def finalize_review(context: ReviewContext, scenarios_passed: bool) -> dict[str, Any]:
@@ -708,44 +661,49 @@ async def restore_source_project(context: ReviewContext) -> None:
         raise ReviewError("Lens Studio did not restore the source project after review")
 
 
-async def review_and_restore(context: ReviewContext) -> dict[str, Any]:
+async def restore_harness(context: ReviewContext) -> None:
     args, output, workspace = context.options, context.output, context.workspace
+    if not args.mcp_config:
+        raise ReviewError("Cannot verify production harness without MCP")
+    try:
+        if context.provenance is not None:
+            native_provenance.before_scene_overlay(context.provenance)
+        async with LensMcp(args.mcp_config, output / "disable-harness") as mcp:
+            disabled = await mcp.editor(harness_code(workspace) + """
+gate.autoRun = false;
+if (components.length === 2) host.removeComponentAt(host.indexOfComponent(components[1]));
+if (host.getComponents("ScriptComponent").length !== 1 || gate.autoRun !== false ||
+(project as any).save() === false) return {changed:false};
+return {autoRun:false};
+""")
+            if disabled.get("autoRun") is not False:
+                raise ReviewError("Could not verify the saved production harness")
+            write_json(output / "harness-disabled.json", disabled)
+            if context.provenance is not None:
+                native_provenance.record_scene_overlay(context.provenance)
+    except Exception as error:
+        write_json(output / "harness-disabled.json", {"disabled": False, "error": str(error)})
+        raise ReviewError("Harness restoration failed; retained review fixtures") from error
+    if (workspace / "Assets/Review").exists():
+        shutil.rmtree(workspace / "Assets/Review")
+    (workspace / "Assets/Review.meta").unlink(missing_ok=True)
+    # All overlays are now recorded; remove the temporary marker before
+    # source identity checks and golden publication.
+    (workspace / ".specs-review.json").unlink(missing_ok=True)
+
+
+async def review_and_restore(context: ReviewContext) -> dict[str, Any]:
+    args, output = context.options, context.output
     failure: BaseException | None = None
     context.focus_budget.parent.mkdir(parents=True, exist_ok=True)
     try:
         result = await run_review(context)
-        if not args.keep_open:
-            mark_source_pending(output, result)
+        mark_source_pending(output, result)
         return result
     except BaseException as error:
         failure = error
         raise
     finally:
-        if getattr(args, "mcp_config", None):
-            try:
-                if context.provenance is not None:
-                    native_provenance.before_scene_overlay(context.provenance)
-                async with LensMcp(args.mcp_config, output / "disable-harness") as mcp:
-                    disabled = await mcp.editor(
-                        'const p=pluginSystem.findInterface(Editor.Model.IModel).project;'
-                        f'if(p.projectDirectory.toString()!=={json.dumps(str(workspace))})return {{changed:false}};'
-                        'const h=p.scene.rootSceneObjects.find(o=>o.name==="Integration Test Harness");'
-                        'if(h)for(const raw of h.getComponents("ScriptComponent")){const c:any=raw;'
-                        'if(c.inputNames.includes("autoRun"))(c as any).autoRun=false;else c.enabled=false;}'
-                        'if(h){const cs=h.getComponents("ScriptComponent");for(let i=cs.length-1;i>=0;i--)if(!(cs[i] as any).inputNames.includes("autoRun"))h.removeComponentAt(i);}p.save();return {autoRun:false};'
-                    )
-                    write_json(output / "harness-disabled.json", disabled)
-                    if context.provenance is not None:
-                        native_provenance.record_scene_overlay(context.provenance)
-            except Exception as error:
-                write_json(output / "harness-disabled.json", {"disabled": False, "error": str(error)})
-                print(f"Could not verify harness disabled: {error}", file=sys.stderr)
-        if getattr(args, "production_project", False):
-            shutil.rmtree(workspace / "Assets/Review", ignore_errors=True)
-            (workspace / "Assets/Review.meta").unlink(missing_ok=True)
-            # All overlays are now recorded; remove the temporary marker before
-            # source identity checks and golden publication.
-            (workspace / ".specs-review.json").unlink(missing_ok=True)
         if context.focus_budget.with_suffix(".aborted").exists():
             message = "Native test aborted after focus loss. Explicit user authorization is required before any retry or source restoration."
             print(message, file=sys.stderr, flush=True)
@@ -756,7 +714,8 @@ async def review_and_restore(context: ReviewContext) -> dict[str, Any]:
                     await mcp.editor('const p:any=pluginSystem.findInterface(Editor.Dock.IDockManager).panels.find(p=>p.id.toString().includes("Snap.Plugin.Gui.PreviewPanel"));if(p)p.pause("focus-limit");return {paused:true};')
             if failure is None:
                 raise ReviewError(message)
-        elif not args.keep_open:
+        else:
+            await restore_harness(context)
             try:
                 await restore_source_project(context)
             except Exception as error:
@@ -843,12 +802,10 @@ def prune_success_recordings(output: Path) -> None:
 
 def arguments() -> ReviewOptions:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source", type=Path, default=SPECS_ROOT)
     parser.add_argument("--harness", type=Path, help="Optional standalone regression harness")
     parser.add_argument("--suite", choices=("all", "golden", "regression"), default="all")
     parser.add_argument("--app", type=Path, default=DEFAULT_CLAD / "LS 5.15 CLAD.app")
     parser.add_argument("--mcp-config", type=Path, default=DEFAULT_CLAD / "ls515-clad/state/mcp.json")
-    parser.add_argument("--work-root", type=Path, default=REVIEW_DATA_ROOT / "specs-work")
     parser.add_argument("--output-root", type=Path, default=REVIEW_DATA_ROOT / "specs")
     parser.add_argument("--duration", type=float, default=600, help="Continuous recording duration in seconds")
     parser.add_argument("--start-delay", type=float, default=5)
@@ -857,47 +814,27 @@ def arguments() -> ReviewOptions:
     parser.add_argument("--focus-budget", type=Path,
                         help="Reuse the same focus policy across retries; an aborted budget still refuses to resume")
     parser.add_argument("--extra-media", action="store_true", help="Also assemble edited diagnostic/probe videos; golden video is always produced")
-    parser.add_argument("--prepare-only", action="store_true", help="Copy project/harness without using Lens Studio")
-    parser.add_argument("--production-project", action="store_true", help="Explicitly test the production project, restoring its harness and removing fixtures on exit")
-    parser.add_argument("--keep-open", action="store_true", help="Leave the disposable fixture project open for debugging")
-    parser.add_argument("--prepared-project", type=Path, help="Retry an existing runner-created disposable .esproj")
     args = parser.parse_args()
-    if getattr(args, "production_project", False) and (args.keep_open or args.prepare_only or args.prepared_project):
-        parser.error("--production-project cannot leave fixtures open or reuse a disposable project")
     if args.duration <= args.start_delay + 5 or args.start_delay < 0:
         parser.error("duration must leave at least five seconds after the nonnegative start delay")
-    for name in ("source", "harness", "app", "mcp_config", "work_root", "output_root", "recorder_cache", "focus_budget"):
+    for name in ("harness", "app", "mcp_config", "output_root", "recorder_cache", "focus_budget"):
         value = getattr(args, name)
         if value is not None: setattr(args, name, value.expanduser().resolve())
-    if args.prepared_project:
-        args.prepared_project = args.prepared_project.expanduser().resolve()
-        if args.prepare_only or not args.prepared_project.is_file():
-            parser.error("--prepared-project must name an existing disposable .esproj")
     return ReviewOptions(**vars(args))
 
 
 def _run(args: ReviewOptions) -> int:
     run_id = "SpecsReview-" + time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}"
-    workspace = args.source if getattr(args, "production_project", False) else args.prepared_project.parent if args.prepared_project else args.work_root / run_id
+    workspace = args.source
     output = args.output_root / run_id
     output.mkdir(parents=True)
     context = ReviewContext.create(args, output, workspace)
     identity = native_provenance.source_identity()
     write_json(output / "run.json", {"client": "specs", "source": identity,
                                     "startedAt": time.time()})
-    production_prepared = False
     try:
-        if getattr(args, "production_project", False):
-            if (workspace / "Assets/Review").exists() or (workspace / ".specs-review.json").exists():
-                raise ReviewError("Production project already contains review fixtures; restore them before testing")
-            write_json(workspace / ".specs-review.json", {"kind": "dimos-specs-production-review",
-                       "productionFiles": native_provenance.project_files(workspace)})
-            production_prepared = True
-        if args.prepare_only:
-            project = copy_project(args.source, workspace, args.harness or SPECS_ROOT / "Tests/integration-tests/IntegrationScenario.ts")
-            write_json(output / "prepared.json", {"project": str(project), "workspace": str(workspace)})
-            print(project)
-            return 0
+        if workspace != SPECS_ROOT or not (workspace / "specs-dimos-ar.esproj").is_file():
+            raise ReviewError("Native review requires the production Specs project")
         for command in ("node", "ffmpeg", "ffprobe", "xcrun", "pgrep"):
             if not shutil.which(command):
                 raise ReviewError(f"Required command is missing: {command}")
@@ -907,19 +844,22 @@ def _run(args: ReviewOptions) -> int:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:
                 raise ReviewError("Another native review owns this MCP connection") from error
+            if any((workspace / name).exists() for name in ("Assets/Review", "Assets/Review.meta", ".specs-review.json")):
+                raise ReviewError("Production project already contains review fixtures; restore them before testing")
+            write_json(workspace / ".specs-review.json", {"kind": "dimos-specs-production-review",
+                       "productionFiles": native_provenance.project_files(workspace)})
             result = asyncio.run(review_and_restore(context))
-            if getattr(args, "production_project", False) and args.harness is None:
+            if args.harness is None:
                 result = finalize_review(context, bool(result["scenarioPassed"]))
-            if not args.keep_open:
-                result = asyncio.run(verify_source_handoff(context, result))
+            result = asyncio.run(verify_source_handoff(context, result))
         if args.harness is not None and args.extra_media: make_video(output)
-        if result["passed"] and args.harness is None and args.suite in {"all", "golden"} and not args.keep_open:
+        if result["passed"] and args.harness is None and args.suite in {"all", "golden"}:
             subprocess.run(["node", str(REPO_ROOT / "tools/integration-tests/finalize.mjs"),
                             "--client", "specs", "--run", str(output), "--publish-only", "1"], check=True)
-        if result["passed"] and not args.keep_open and not args.extra_media:
+        if result["passed"] and not args.extra_media:
             prune_success_recordings(output)
         if (result["passed"] and args.harness is None and args.suite == "all"
-                and not args.keep_open and args.output_root == REVIEW_DATA_ROOT / "specs"):
+                and args.output_root == REVIEW_DATA_ROOT / "specs"):
             subprocess.run(["node", str(REPO_ROOT / "tools/integration-tests/cleanup.mjs"),
                             "--root", str(args.output_root), "--keep", output.name], check=True)
         print(f"{'PASS' if result['passed'] else 'FAIL'}: {output}")
@@ -946,15 +886,11 @@ def _run(args: ReviewOptions) -> int:
         write_json(results_path, results)
         print(f"Review failed: {message}\nArtifacts: {output}", file=sys.stderr)
         return 130 if interrupted else 1
-    finally:
-        if production_prepared:
-            (workspace / ".specs-review.json").unlink(missing_ok=True)
 
 
 def main() -> int:
     args = arguments()
-    guard = contextlib.nullcontext() if args.prepare_only else KeepAwake()
-    with guard:
+    with KeepAwake():
         return _run(args)
 
 

@@ -1,8 +1,8 @@
 import { expect, test, type Page } from "@playwright/test";
-import { moveInput, pointIndexAtButton, setSelection, summonMenu, tapSelection } from "./fixtures/Input";
+import { activateRuntimeButton, moveInput, pointIndexAtButton, setSelection, summonMenu, tapSelection } from "./fixtures/Input";
 import { bootstrap, snapshot } from "./fixtures/Runtime";
 
-async function openMap(page: Page) {
+async function openMap(page: Page, selectRobot = true) {
   await page.evaluate(() => {
     const w = window as any;
     const app = w.xb.core.scene.children.find((object: any) => object.client?.manipulation);
@@ -22,20 +22,69 @@ async function openMap(page: Page) {
     app.client.ui.nextSetup();
     app.client.ui.nextSetup();
     app.client.ui.menuOpen = true;
-    app.client.setRobotSelected(true);
   });
   await expect.poll(() => snapshot(page).then(s => s.setupCompleted && !s.setupCelebrating)).toBe(true);
-  await expect.poll(() => page.evaluate(() => {
-    const w = window as any;
-    return w.xb.core.scene.getObjectByName("Go2 navigation map")?.visible === true;
-  })).toBe(true);
+  expect(await mapVisible(page)).toBe(false);
+  await activateRuntimeButton(page, "Navigation map");
+  await expect.poll(() => mapVisible(page)).toBe(true);
+  if (selectRobot) await setRobotSelected(page, true);
 }
+
+function mapVisible(page: Page) {
+  return page.evaluate(() => (window as any).xb.core.scene.getObjectByName("Go2 navigation map")?.visible === true);
+}
+
+function setRobotSelected(page: Page, selected: boolean) {
+  return page.evaluate(value => {
+    const w = window as any;
+    const app = w.xb.core.scene.children.find((object: any) => object.client?.manipulation);
+    app.client.setRobotSelected(value);
+  }, selected);
+}
+
+test("opens an empty map without requesting a missing map feed", async ({ page }) => {
+  const runtime = await bootstrap(page, "controller");
+  await openMap(page, false);
+  await expect.poll(() => page.evaluate(() => {
+    const scene = (window as any).xb.core.scene;
+    const map = scene.children.find((node: any) => node.client?.manipulation).inputController.map;
+    return [map.scaleLabel.text, map.sphere.visible, map.target.visible];
+  })).toEqual(["", false, false]);
+  await activateRuntimeButton(page, "Navigation map");
+  await expect.poll(() => mapVisible(page)).toBe(false);
+  expect(runtime.commands.some(command => command.type === "navigation_map_request" || command.map_target)).toBe(false);
+  await runtime.close();
+});
+
+test("the header toggles map subscription independently of robot selection", async ({ page }) => {
+  const runtime = await bootstrap(page, "controller", { navigationMap: "live" });
+  await openMap(page, false);
+  expect((await snapshot(page)).robotSelected).toBe(false);
+  await activateRuntimeButton(page, "Navigation map");
+  await expect.poll(() => mapVisible(page)).toBe(false);
+  await expect.poll(() => runtime.commands.some(command =>
+    command.type === "navigation_map_request" && command.enabled === false)).toBe(true);
+
+  await setRobotSelected(page, true);
+  await expect.poll(() => snapshot(page).then(value => value.robotSelected)).toBe(true);
+  expect(await mapVisible(page)).toBe(false);
+  await activateRuntimeButton(page, "Navigation map");
+  await expect.poll(() => mapVisible(page)).toBe(true);
+  await setRobotSelected(page, false);
+  await expect.poll(() => snapshot(page).then(value => value.robotSelected)).toBe(false);
+  expect(await mapVisible(page)).toBe(true);
+  await runtime.close();
+});
 
 async function aimAtMap(page: Page, target: string) {
   await page.evaluate((target) => {
     const w = window as any;
     const object = w.xb.core.scene.getObjectByName(target);
     const point = object.position.clone().set(target === "Navigation map face" ? -0.65 : 0, 0, 0);
+    if (target === "Navigation map resize right") {
+      object.geometry.computeBoundingBox();
+      point.y = object.geometry.boundingBox.min.y + .003;
+    }
     object.localToWorld(point);
     const origin = point.clone().add(point.clone().set(0, 0.34, 0.08));
     const direction = point.clone().sub(origin).normalize();
@@ -79,8 +128,8 @@ for (const mode of ["controller", "hand"] as const) {
       const view = app.client.session.view();
       return { mapTarget: view.navigationMap?.target, mapRoute: view.navigationMap?.route.length,
         worldTarget: view.nav_goal?.pose?.slice(0, 2) };
-    })).toEqual({ mapTarget: target, mapRoute: 1, worldTarget: target });
-    runtime.close();
+    })).toEqual({ mapTarget: [...target, 0], mapRoute: 1, worldTarget: target });
+    await runtime.close();
   });
 }
 
@@ -93,10 +142,7 @@ test("drags a map goal while the other wrist moves the attached menu", async ({ 
     if (action === "close") app.client.ui.menuOpen = false;
     if (action === "move") {
       const hand = w.questDevice.hands.left;
-      hand.position.x += 0.12;
-      const turn = app.mainMenu.panel.quaternion.clone().setFromAxisAngle(app.mainMenu.panel.position.clone().set(0, 1, 0), 0.2);
-      turn.multiply(turn.clone().set(hand.quaternion.x, hand.quaternion.y, hand.quaternion.z, hand.quaternion.w));
-      hand.quaternion.set(turn.x, turn.y, turn.z, turn.w);
+      hand.position.y += 0.015;
     }
     await new Promise<void>(resolve => app.session.requestAnimationFrame(() =>
       app.session.requestAnimationFrame(() => resolve())));
@@ -116,12 +162,16 @@ test("drags a map goal while the other wrist moves the attached menu", async ({ 
   await moveInput(page, [-0.025, 0, 0], 150);
   const held = await anchor("read");
   expect(held.captured).toBe(true);
-  expect(await anchor("move")).toEqual(held);
+  const firstMove = await anchor("move");
+  expect(firstMove.captured).toBe(true);
+  expect(firstMove.position[1]).toBeGreaterThan(held.position[1]);
+  const secondMove = await anchor("move");
+  expect(secondMove.captured).toBe(true);
+  expect(secondMove.position[1]).toBeGreaterThan(firstMove.position[1]);
   await setSelection(page, 0);
   await expect.poll(() => runtime.commands.filter(command => command.map_target)).toHaveLength(1);
-  await expect.poll(async () => (await anchor("read")).position).not.toEqual(held.position);
   expect((await anchor("read")).hand).toBe("left");
-  runtime.close();
+  await runtime.close();
 });
 
 test("finger pokes toggle the compass and follow pin without placing a goal", async ({ page }) => {
@@ -130,7 +180,7 @@ test("finger pokes toggle the compass and follow pin without placing a goal", as
   const controlState = () => page.evaluate(() => {
     const w = window as any;
     const map = w.xb.core.scene.children.find((object: any) => object.client?.manipulation).inputController.map;
-    return { compass: map.compassEnabled, follow: map.viewport.followingRobot };
+    return { compass: map.gesture.compassEnabled, follow: map.viewport.followingRobot };
   });
   expect(await controlState()).toEqual({ compass: true, follow: true });
   for (const [label, expected] of [
@@ -143,7 +193,7 @@ test("finger pokes toggle the compass and follow pin without placing a goal", as
     expect(await controlState()).toEqual(expected);
   }
   expect(runtime.commands.some(command => command.map_target)).toBe(false);
-  runtime.close();
+  await runtime.close();
 });
 
 test("map-only replay subscribes while navigation motion stays unavailable", async ({ page }) => {
@@ -162,7 +212,7 @@ test("map-only replay subscribes while navigation motion stays unavailable", asy
   await setSelection(page, 1);
   await setSelection(page, 0);
   expect(runtime.commands.some(command => command.map_target || command.type === "nav_goal_request")).toBe(false);
-  runtime.close();
+  await runtime.close();
 });
 
 test("two hand pinch scales the map without sending a goal", async ({ page }) => {
@@ -170,6 +220,8 @@ test("two hand pinch scales the map without sending a goal", async ({ page }) =>
   await openMap(page);
   await page.evaluate(() => {
     const w = window as any;
+    const app = w.xb.core.scene.children.find((object: any) => object.client?.manipulation);
+    app.inputController.panels.detachAnchor();
     const face = w.xb.core.scene.getObjectByName("Navigation map face");
     for (const [hand, x] of [["left", -0.45], ["right", 0.45]] as const) {
       const point = face.localToWorld(face.position.clone().set(x, 0.25, 0));
@@ -209,5 +261,31 @@ test("two hand pinch scales the map without sending a goal", async ({ page }) =>
   });
   await frame();
   expect(runtime.commands.some(command => command.map_target)).toBe(false);
-  runtime.close();
+  await runtime.close();
+});
+
+test("one rim grip resizes immediately and reverses at maximum without a prior pair", async ({ page }) => {
+  const runtime = await bootstrap(page, "controller", { navigationMap: "live" });
+  await openMap(page, false);
+  await expect.poll(() => page.evaluate(() => (window as any).xb.core.scene
+    .getObjectByName("Navigation map resize right").userData.navigationMap.progress)).toBe(1);
+  await aimAtMap(page, "Navigation map resize right");
+  const radius = () => page.evaluate(() => (window as any).xb.core.scene
+    .getObjectByName("Navigation map resize right").userData.navigationMap.physicalRadius);
+  const axis = await page.evaluate(() => {
+    const handle = (window as any).xb.core.scene.getObjectByName("Navigation map resize right");
+    return handle.position.clone().set(0, -1, 0).transformDirection(handle.matrixWorld).toArray() as number[];
+  });
+  const drag = (distance: number) => moveInput(page, axis.map(value => value * distance), 250);
+  const initial = await radius();
+  await setSelection(page, 1);
+  await drag(.03);
+  await expect.poll(radius).toBeCloseTo(initial + .03, 2);
+  await drag(.13);
+  await expect.poll(radius).toBeCloseTo(.21, 3);
+  await drag(-.02);
+  await expect.poll(radius).toBeCloseTo(.19, 2);
+  await setSelection(page, 0);
+  expect(runtime.commands.some(command => command.map_target || command.type === "nav_goal_request")).toBe(false);
+  await runtime.close();
 });
