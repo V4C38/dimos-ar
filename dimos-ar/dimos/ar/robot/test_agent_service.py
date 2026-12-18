@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import json
 
+from langchain_core.messages import AIMessage
+
+from dimos.agents.mcp.constants import TURN_FAILED_KEY
 from dimos.ar.robot.agent_service import ARAgentService
 from dimos.ar.spatial import FrameSnapshot
-from dimos.ar.websocket.protocol import ClientPose
+from dimos.ar.websocket.protocol import ClientPose, encode_agent_message
 
 
 def _service() -> tuple[ARAgentService, list[float], list[str]]:
@@ -12,7 +15,7 @@ def _service() -> tuple[ARAgentService, list[float], list[str]]:
     sent: list[str] = []
     return (
         ARAgentService(
-            frames=lambda: FrameSnapshot.initial("test"), connection_count=lambda: 2, broadcast=sent.append, clock=lambda: now[0]
+            frames=lambda: FrameSnapshot.initial("test"), connection_count=lambda: 2, broadcast=sent.append, publish_reply=lambda text: sent.append(encode_agent_message(text)), clock=lambda: now[0]
         ),
         now,
         sent,
@@ -80,6 +83,51 @@ def test_failed_publish_can_undo_only_its_unstarted_turn() -> None:
     assert not service.idle
 
 
+def test_retired_wearer_cannot_queue_or_supply_context_before_native_idle() -> None:
+    service, _, sent = _service()
+    service.set_pose(_pose(1), client_id="a")
+    service.set_pose(_pose(2), client_id="b")
+    assert service.begin_turn("a")
+    service.update_idle(False)
+    assert service.queue("a", "old")
+    assert service.queue("a", "latest")
+    assert not service.queue("b", "observer")
+    assert service.disconnect("b") is None
+    assert service.active_actor == "a"
+    assert service.retire_context("a") == ("a", "latest")
+    assert not service.queue("a", "after reconnect")
+    assert service.client_pose() == "No client pose"
+    assert not service.begin_turn("b")
+    service.forward(AIMessage(content="Stale reply."))
+    assert sent == []
+    assert service.update_idle(True)
+    assert service.begin_turn("b")
+
+
+def test_structured_tool_messages_are_silent_and_long_replies_are_capped() -> None:
+    service, _, sent = _service()
+    service.forward(AIMessage(content=[
+        {"type": "text", "text": "Using a tool."},
+        {"type": "tool_use", "id": "test", "name": "nav", "input": {}},
+    ]))
+    assert sent == []
+    service.forward(AIMessage(content=" ".join(["word"] * 40)))
+    service.forward(AIMessage(content="x" * 250))
+    assert json.loads(sent[0])["text"] == " ".join(["word"] * 30) + "…"
+    assert json.loads(sent[1])["text"] == "x" * 239 + "…"
+
+
+def test_native_turn_failure_does_not_relay_provider_details() -> None:
+    service, _, sent = _service()
+    assert service.begin_turn("a")
+    service.update_idle(False)
+    service.forward(AIMessage(
+        content="This turn failed with ProviderError: private-provider-sentinel",
+        additional_kwargs={TURN_FAILED_KEY: True},
+    ))
+    assert [json.loads(message)["text"] for message in sent] == ["The agent turn failed."]
+
+
 def test_background_continuation_keeps_actor_after_llm_idle_and_disconnect() -> None:
     service, _, _ = _service()
     service.set_pose(_pose(1), client_id="a")
@@ -125,7 +173,7 @@ def test_nonidentity_map_conversion_and_rebase_keep_agent_context() -> None:
     sent: list[str] = []
     now = [100.]
     service = ARAgentService(frames=lambda: frame[0], connection_count=lambda: 1,
-                             broadcast=sent.append, clock=lambda: now[0])
+                             broadcast=sent.append, publish_reply=lambda text: sent.append(encode_agent_message(text)), clock=lambda: now[0])
     service.set_pose(ClientPose((8., 21., 1.5), (0., 0., 2 ** -0.5, 2 ** -0.5), 1), client_id="a")
     service.begin_turn("a")
     assert "position=[1.0, 2.0, 1.5]" in service.client_pose()
@@ -150,7 +198,7 @@ def test_agent_observation_remains_coherent_during_root_adoption(monkeypatch) ->
     frame = [FrameSnapshot.initial("test")]
     service = ARAgentService(
         frames=lambda: frame[0], connection_count=lambda: 1,
-        broadcast=lambda _: None, clock=lambda: 100.,
+        broadcast=lambda _: None, publish_reply=lambda _: None, clock=lambda: 100.,
     )
     service.set_pose(_pose(1), client_id="a")
     read_pose = service._fresh_pose
@@ -175,7 +223,7 @@ def test_native_registration_correction_applies_to_next_agent_observation() -> N
     frame = [FrameSnapshot.initial("test")]
     service = ARAgentService(
         frames=lambda: frame[0], connection_count=lambda: 1,
-        broadcast=lambda _: None, clock=lambda: 100.,
+        broadcast=lambda _: None, publish_reply=lambda _: None, clock=lambda: 100.,
     )
     service.set_pose(_pose(1), client_id="a")
     corrected = np.eye(4)
@@ -195,7 +243,7 @@ def test_marker_uses_registration_correction_that_arrives_during_placement(monke
     sent: list[str] = []
     service = ARAgentService(
         frames=lambda: frame[0], connection_count=lambda: 1,
-        broadcast=sent.append, clock=lambda: 100.,
+        broadcast=sent.append, publish_reply=lambda text: sent.append(encode_agent_message(text)), clock=lambda: 100.,
     )
     service.set_pose(_pose(1), client_id="a")
     initial = frame[0]
@@ -211,3 +259,27 @@ def test_marker_uses_registration_correction_that_arrives_during_placement(monke
     monkeypatch.setattr(service, "_frames", correction_during_placement)
     assert service.place("p", 1, 2, 3) == "ok"
     assert json.loads(sent[-1])["args"]["x"] == 6.
+
+
+def test_navigation_acknowledgement_is_scoped_to_the_current_turn() -> None:
+    service, now, sent = _service()
+    service.begin_turn("a")
+    service.update_idle(False)
+    service.navigation_started(99)
+    assert not sent
+    service.navigation_started(101)
+    service.navigation_started(101)
+    service.forward(AIMessage(content="Navigation started."))
+    assert sent == [encode_agent_message("Navigation started.")]
+    service.forward(AIMessage(content="The path is blocked."))
+    assert sent[-1] == encode_agent_message("The path is blocked.")
+    service.update_idle(True)
+    now[0] = 110
+    service.begin_turn("a")
+    service.update_idle(False)
+    service.navigation_started(101)
+    service.queue("a", "new request")
+    service.navigation_started(111)
+    service.retire_context()
+    service.navigation_started(112)
+    assert len(sent) == 2

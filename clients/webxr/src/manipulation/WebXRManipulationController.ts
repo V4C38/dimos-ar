@@ -8,7 +8,6 @@ import { ManipulationController, type ManipulationControlAction, ManipulationInt
 
 import type { ARModuleSession } from "@dimos-ar-client/websocket/ARModuleSession";
 
-
 import { webxrToClientTrackingPose } from "../utilities/WebXRCoordinates";
 import type { Quat, Vec3 } from "@dimos-ar-client/ClientContracts";
 import { ManipulationRenderer } from "./ManipulationRenderer";
@@ -98,7 +97,7 @@ export class WebXRManipulationController {
     if (action === "pin") { this.panelGesture = null; this.renderer.resetPanel(); return; }
     this.core.action(action);
   }
-  tick(enabled: boolean): void {
+  tick(enabled: boolean, observe = false): void {
     const view = this.session.view();
     const supported = view.capabilities?.manipulation?.available === true ||
       view.connection !== "ready" && view.capabilities === null && this.interaction.retainingFeedback;
@@ -111,7 +110,7 @@ export class WebXRManipulationController {
     this.renderer.controlsView.localizationAvailable = this.session.view().capabilities?.localization.available === true;
     this.renderer.apply({
       state: this.session.view().manipulation,
-      origin: supported && (enabled || retained) ? origin : null,
+      origin: supported && (enabled || observe || retained) ? origin : null,
       groupId: this.interaction.groupId,
       selected: this.selected,
       target: this.interaction.target,
@@ -125,7 +124,9 @@ export class WebXRManipulationController {
       speedScale: this.interaction.speedScale,
     });
     const blocked = !supported || this.session.collaboration.snapshot("manipulation", this.interaction.groupId ?? undefined).blocked;
+    // Collaboration excludes the collider from raycasts. Manual mode gates actions on hits.
     this.renderer.handle.collider.userData.rayDisabled = blocked;
+    if (!enabled) this.renderer.handle.collider.userData.interactionEnabled = false;
   }
 
   dispose(): void {

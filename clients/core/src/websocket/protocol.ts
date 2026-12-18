@@ -3,12 +3,12 @@
 // non-busy admission. These semantics require no extra wire fields (PROTOCOL.md).
 // interaction_request.takeover reuses acquire fields and awaits a stopped native
 // agent before granting a manual navigation lease; cancel_acquire retires it.
+// Navigation-map robot and target poses use native [x, y, yaw] triples.
 // Navigation-map bulk frames identify reusable grids; the bulk codec acknowledges
 // accepted keyframes with navigation_map_grid_ack on the bulk connection.
 import { utf8Bytes, validatedBulkArray } from "./BulkTransfer";
 import { decodeManipulation, decodeFollowingTail } from "../manipulation/ManipulationProtocol";
-import { type InteractionState, type InteractionResult, type InteractionAuthority, type InteractionTarget, type InteractionCredentials, CAPABILITY_NAMES, type Capabilities, type Capability, type CapturePolicy, type DistortionModel, type Intrinsics, type Lidar, type LidarSettings, type LocalizationObservation, type LocalizationObservations, type LocalizationObservationsRequest, type LocalizationResult, type SharedFrameContext, type LocalizationStatus, type NavGoal, type NavState, type Outbound, type Pose, type Quat, type RobotDescription, type State, type TimeSync, type Vec3, type YawPose, type Hello, type HelloRequest, type AgentMessage, type AgentSkill, type NavigationCapability } from "../ClientContracts";
-
+import { type InteractionState, type InteractionResult, type InteractionAuthority, type InteractionTarget, type InteractionCredentials, CAPABILITY_NAMES, type Capabilities, type Capability, type CapturePolicy, type DistortionModel, type Intrinsics, type Lidar, type LidarSettings, type LocalizationObservation, type LocalizationObservations, type LocalizationObservationsRequest, type LocalizationResult, type SharedFrameContext, type LocalizationStatus, type LocalizationTracking, type NavGoal, type NavState, type Outbound, type Pose, type Quat, type RobotDescription, type State, type TimeSync, type Vec3, type YawPose, type Hello, type HelloRequest, type AgentMessage, type AgentSkill, type NavigationCapability } from "../ClientContracts";
 
 export const LOCALIZATION_OBSERVATIONS_FOURCC = 0x4c4f4341;
 export const LIDAR_FOURCC = 0x4c444152;
@@ -37,6 +37,14 @@ export function encodeNavigationMapRequest(
 
 export function encodeText(value: unknown): string {
   return JSON.stringify(value) + "\n";
+}
+
+export function encodeLocalizationTracking(
+  message: LocalizationTracking, sample: { position: Readonly<Vec3>; ts: number } | null,
+): string {
+  if (!message.active || !sample || !Number.isFinite(sample.ts) ||
+      sample.position.some(value => !Number.isFinite(value))) return encodeText(message);
+  return encodeText({ ...message, tracking_position: sample.position, tracking_ts: sample.ts });
 }
 
 export class TextFramer {
@@ -83,18 +91,13 @@ export function encodeResumeOperationRequest(epoch: string, stopId: string): str
 }
 
 export function encodeNavGoalRequest(request: {
-  preview?: boolean;
-  preview_id?: string;
   position: Readonly<Vec3>;
   orientation: Readonly<Quat>;
   epoch: string; lease_id: string; sequence: number;
 }): string {
-  if (request.preview !== undefined && typeof request.preview !== "boolean") throw new Error("Field 'preview' must be boolean");
-  if (request.preview_id !== undefined && request.preview !== true) throw new Error("preview_id requires preview: true");
   return encodeText({
     type: "nav_goal_request",
     ...interactionCredentials(request),
-    ...(request.preview === true ? { preview: true, ...previewIdentity(request.preview_id) } : {}),
     position: requireVec3Value(request.position, "position"),
     orientation: requireQuatValue(request.orientation, "orientation"),
   });
@@ -265,16 +268,21 @@ export function decodeOutboundObject(data: Record<string, unknown>): Exclude<Out
       return decodeLocalizationStatus(data);
     case "pose":
       return decodePose(data);
+    case "agent_delivery": {
+      const status = requireString(data, "status");
+      if (status !== "accepted" && status !== "queued" && status !== "rejected") throw new Error("Invalid agent delivery");
+      return { type: "agent_delivery", status };
+    }
     case "agent_message":
       return decodeAgentMessage(data);
     case "speech_transcription_result": {
       const status = requireString(data, "status");
-      if (status !== "completed" && status !== "rejected" && status !== "preparing" && status !== "transcribing") throw new Error("Invalid transcription status");
+      if (status !== "completed" && status !== "rejected" && status !== "ready" && status !== "partial") throw new Error("Invalid transcription status");
       const request_id = requireString(data, "request_id");
       if (!request_id.length || request_id.length > 128) throw new Error("Invalid transcription request id");
       const text = data.text === undefined ? undefined : requireString(data, "text");
       const message = data.message === undefined ? undefined : requireString(data, "message");
-      if ((text?.length ?? 0) > 2000 || (message?.length ?? 0) > 512 || status === "completed" && text === undefined) throw new Error("Invalid transcription result");
+      if ((text?.length ?? 0) > 2000 || (message?.length ?? 0) > 512 || (status === "completed" && text === undefined) || (status === "partial" && !text?.trim())) throw new Error("Invalid transcription result");
       return { type: "speech_transcription_result", request_id, status, ...(text === undefined ? {} : { text }), ...(message === undefined ? {} : { message }) };
     }
     case "agent_skill":
@@ -604,7 +612,7 @@ function decodeNavigationCapability(raw: unknown): NavigationCapability {
   const base = decodeCapability(raw, "navigation");
   return {
     ...base,
-    nav_goal: { ...decodeCapability(data.nav_goal, "navigation.nav_goal"), preview: requireBoolean(asObject(data.nav_goal, "navigation.nav_goal"), "preview") },
+    nav_goal: decodeCapability(data.nav_goal, "navigation.nav_goal"),
     nav_joystick: decodeCapability(data.nav_joystick, "navigation.nav_joystick"),
     nav_map: decodeCapability(data.nav_map, "navigation.nav_map"),
   };
@@ -644,7 +652,6 @@ function decodeState(data: Record<string, unknown>): State {
     ...(data.safety === undefined ? {} : { safety: decodeSafety(asObject(data.safety, "safety")) }),
     ...(data.playback === undefined ? {} : { playback: decodePlayback(asObject(data.playback, "playback")) }),
     server: { connected_clients: connectedClients },
-    ...(data.nav_preview_costmap_ts === undefined ? {} : { nav_preview_costmap_ts: finiteField(data, "nav_preview_costmap_ts") }),
     lidar: requireLidarSettings(
       decodeLidarSettings(asObject(requireKey(data, "lidar"), "lidar")),
     ),
@@ -839,22 +846,7 @@ function decodePose(data: Record<string, unknown>): Pose {
   };
 }
 
-function optionalBoolean(data: Record<string, unknown>, key: string): boolean {
-  if (data[key] === undefined) return false;
-  if (typeof data[key] !== "boolean") throw new Error(`Field '${key}' must be boolean`);
-  return data[key];
-}
-
-function previewIdentity(value: unknown): { preview_id?: string } {
-  if (value === undefined) return {};
-  if (typeof value !== "string" || value.length < 1 || value.length > 128) throw new Error("preview_id must contain 1 to 128 characters");
-  return { preview_id: value };
-}
-
-function decodeNavGoal(data: Record<string, unknown>, acceptedEndpoint = false): NavGoal {
-  const preview = optionalBoolean(data, "preview");
-  const identity = previewIdentity(data.preview_id);
-  if (data.preview_id !== undefined && !preview) throw new Error("preview_id requires preview: true");
+function decodeNavGoal(data: Record<string, unknown>): NavGoal {
   const pathRaw = requireKey(data, "path_poses");
   if (!Array.isArray(pathRaw)) {
     throw new Error("Field 'path_poses' must be array");
@@ -862,20 +854,14 @@ function decodeNavGoal(data: Record<string, unknown>, acceptedEndpoint = false):
   const path_poses = validatedBulkArray(pathRaw) ? pathRaw as YawPose[] : pathRaw.map((entry, i) => requireYawPoseValue(entry, `path_poses[${i}]`));
   const hasPose = Object.prototype.hasOwnProperty.call(data, "pose");
   if (path_poses.length === 0) {
-    if (hasPose && acceptedEndpoint && !preview) {
-      return { type: "nav_goal", pose: requireYawPoseValue(data.pose, "pose"), path_poses, ts: finiteField(data, "ts") };
-    }
-    if (hasPose) {
-      throw new Error("nav_goal.pose must be omitted when path_poses is empty");
-    }
-    return { type: "nav_goal", pose: null, path_poses, ts: finiteField(data, "ts"), ...(preview ? { preview, ...identity } : {}) };
+    const pose = hasPose ? requireYawPoseValue(data.pose, "pose") : null;
+    return { type: "nav_goal", pose, path_poses, ts: finiteField(data, "ts") };
   }
   if (!hasPose) {
     throw new Error("nav_goal.pose is required when path_poses is non-empty");
   }
   return {
     type: "nav_goal",
-    ...(preview ? { preview, ...identity } : {}),
     pose: requireYawPoseValue(data.pose, "pose"),
     path_poses,
     ts: finiteField(data, "ts"),
@@ -1063,10 +1049,10 @@ function decodeInteractionState(data: Record<string, unknown>): InteractionState
     return data.targets.map(t => decodeInteractionTarget(asObject(t, "target")));
   })();
   return { type: "interaction_state", epoch: requireString(data, "epoch"), revision: nonnegativeInteger(data, "revision"),
-    mode, authority, targets, preview: data.preview == null ? null : decodeNavGoal(asObject(data.preview, "preview")),
+    mode, authority, targets,
     motion_busy: requireBoolean(data, "motion_busy"),
     following_tail: decodeFollowingTail(requireKey(data, "following_tail")),
-    active_goal: data.active_goal == null ? null : decodeNavGoal(asObject(data.active_goal, "active_goal"), true) };
+    active_goal: data.active_goal == null ? null : decodeNavGoal(asObject(data.active_goal, "active_goal")) };
 }
 function decodeInteractionResult(data: Record<string, unknown>): InteractionResult {
   const status = requireString(data, "status");
@@ -1106,4 +1092,11 @@ function decodeInteractionTarget(a: Record<string, unknown>): InteractionTarget 
 export function encodeNavigationCancelRequest(requestId: string, epoch: string, goalTs: number): string {
   if (!requestId || !epoch || !Number.isFinite(goalTs)) throw new Error("Invalid navigation cancellation identity");
   return encodeText({ type: "interaction_request", action: "cancel_navigation", request_id: requestId, epoch, goal_ts: goalTs });
+}
+
+export const ROBOT_INDICATOR_SOURCE = "robot-indicator";
+
+export interface ReplyAudioCancel {
+  type: "agent_audio_cancel";
+  request_id: number;
 }

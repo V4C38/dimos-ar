@@ -5,7 +5,7 @@
 #   ./launcher/scripts/start.sh
 #   ./launcher/scripts/start.sh --blueprint unitree_go2_ar|unitree_go2_ar_agentic
 #   ./launcher/scripts/start.sh --blueprint unitree_go2_ar --robot-ip <ip|simulated>
-#   ./launcher/scripts/start.sh --blueprint openyam_ar_planner --config /path/to/run.json
+#   ./launcher/scripts/start.sh --blueprint openyam_ar_teleop --config /path/to/run.json
 #
 # The robot is auto-discovered on the LAN (Unitree multicast) unless --robot-ip
 # (or ROBOT_IP) pins an address. When several are found interactively you get a
@@ -83,12 +83,9 @@ if ! PYTHON="$(find_dimos_python "${ROOT}")"; then
   exit 1
 fi
 
-if ! python_has_dimos_ar "${PYTHON}"; then
-  print_color 2 31 "dimos-ar blueprints are not registered in ${PYTHON}."
-  echo "dimOS discovers them from the dimos.blueprints entry points, not from import dimos.ar." >&2
-  echo "A stale editable install can import the package and still fail here." >&2
-  echo "Fix: run Install in the launcher, or:" >&2
-  echo "  cd \"${ROOT}/dimos-ar\" && \"${PYTHON}\" -m pip install -e \".[dev]\"" >&2
+if ! python_has_dimos_ar "${PYTHON}" "${ROOT}/dimos-ar"; then
+  print_color 2 31 "dimos-ar needs this checkout's version and blueprints installed in editable mode in ${PYTHON}."
+  print_dimos_ar_install_help "${PYTHON}" "${ROOT}/dimos-ar"
   exit 1
 fi
 
@@ -146,7 +143,7 @@ export PATH="$(dirname "${PYTHON}"):${PATH}"
 # Suppress harmless macOS dylib duplicate-class warnings from cv2/av fork clash.
 export OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
 
-# Detect LAN IP for the user (printed for the Spectacles setup wizard).
+# Detect LAN IP for the user (printed for the Specs setup wizard).
 LAN_IP="$(detect_lan_ip)"
 export DIMOS_AR_LAN_IP="${LAN_IP}"
 
@@ -295,9 +292,9 @@ if [[ "${MANIPULATION}" == "1" ]]; then
     unset CAN_PORT
   fi
   unset ROBOT_IP
-elif [[ -z "${OPENAI_API_KEY:-}" ]]; then
+elif [[ "${SELECTED_BLUEPRINT}" != "unitree_go2_map" && -z "${OPENAI_API_KEY:-}" ]]; then
   echo "Warning: OPENAI_API_KEY is unset — agent mode will not work until it is set." >&2
-elif [[ -z "${DIMOS_AR_SKIP_OPENAI_CHECK:-}" ]]; then
+elif [[ "${SELECTED_BLUEPRINT}" != "unitree_go2_map" && -z "${DIMOS_AR_SKIP_OPENAI_CHECK:-}" ]]; then
   if openai_api_reachable; then
     print_color 2 32 "OpenAI API: reachable"
   else
@@ -338,7 +335,7 @@ fi
 
 # Source policy is shared with the launcher API; this emits only fixed CLI tokens.
 RUNTIME_ARGS="$("${PYTHON}" "${SCRIPT_DIR}/../app/robot_sources.py" "${SELECTED_BLUEPRINT}" "${REPLAY}")"
-RUN_CMD=("${DIMOS_CLI}")
+RUN_CMD=("${PYTHON}" "${DIMOS_CLI}")
 while IFS= read -r runtime_arg; do
   RUN_CMD+=("${runtime_arg}")
 done <<< "${RUNTIME_ARGS}"
@@ -354,11 +351,15 @@ echo "Blueprint:    ${SELECTED_BLUEPRINT}"
 echo "Label:        ${STACK_LABEL}"
 echo "Equivalent:   ${RUN_CMD[*]}"
 echo "Robot IP:     ${DISPLAY_ROBOT_IP}"
-echo "WebSocket:    ws://${LISTEN_HOST}:8787 (not listening yet — booting dimOS stack…)"
+if [[ "${SELECTED_BLUEPRINT}" != "unitree_go2_map" ]]; then
+  echo "WebSocket:    ws://${LISTEN_HOST}:8787 (not listening yet — booting dimOS stack…)"
+fi
 echo "Log level:    ${DIMOS_LOG_LEVEL} (verbose: DIMOS_LOG_LEVEL=DEBUG ./launcher/scripts/start.sh)"
 echo "Logs:         stdout + ~/.local/state/dimos/logs/.../main.jsonl (dimos log -f)"
 print_color 1 32 "Host IP:      ${LAN_IP}"
-echo "Spectacles:   enter the Host IP in the lens"
+if [[ "${SELECTED_BLUEPRINT}" != "unitree_go2_map" ]]; then
+  echo "Specs:   enter the Host IP in the lens"
+fi
 echo ""
 echo "Ctrl+C to stop."
 echo ""

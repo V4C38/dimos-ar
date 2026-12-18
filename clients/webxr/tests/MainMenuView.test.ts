@@ -1,5 +1,4 @@
 // @vitest-environment jsdom
-import { MenuAnchorController } from "../src/presentation/PanelInteraction";
 import { expect, it, vi } from "vitest";
 import "./fixtures/xrEnvironment";
 
@@ -7,6 +6,8 @@ import * as xb from "xrblocks";
 import { SurfaceButton } from "../src/presentation/SurfaceButton";
 import { ScrollableTextView } from "../src/presentation/TextViews";
 import { DIMOS_AR_DESIGN } from "../src/presentation/DimOSARDesign";
+import { GlassSurface } from "../src/presentation/SurfaceMaterials";
+import { SpeedSlider } from "../src/presentation/SpeedSlider";
 import { MainMenuView } from "../src/presentation/MainMenuView";
 
 it("constructs real XR Blocks buttons and activates the supported trigger hook", () => {
@@ -114,7 +115,7 @@ import { WebXRApp } from "../src/WebXRApp";
 import { WebXRInputController, PanelInputPresenter, WebXRInputSession } from "../src/input/WebXRInputController";
 import { DimOSWebXRClient } from "../src/DimOSWebXRClient";
 import { BrowserWebSocketTransport } from "../src/websocket/BrowserWebSocketTransport";
-import { registerRayTarget } from "../src/input/WebXRInteraction";
+import { registerRayTarget, resolveRayHit } from "../src/input/WebXRInteraction";
 import { cameraFixture } from "./fixtures/camera";
 
 it("consumes UI selection, cancels drags on input loss, invalidates resets, and supports XR reentry", () => {
@@ -179,13 +180,13 @@ it("consumes UI selection, cancels drags on input loss, invalidates resets, and 
   session.dispatchEvent(new Event("inputsourceschange"));
   app.onSelectEnd({ target: controller }); expect(release).not.toHaveBeenCalled();
   expect(lost).toHaveBeenCalled();
-  // Idle floor feedback prefers the right pointer, but a left press can still take ownership.
+  // Selection must never turn a floor hit into a navigation press.
   vi.spyOn(client, "isRobotSelected").mockReturnValue(true);
   const left = new THREE.Object3D();
-  const floor = (app as unknown as { navigationFloor: THREE.Mesh }).navigationFloor;
+  const floor = new THREE.Mesh();
   input.intersectionsForController.set(left, [{ object: floor, point: new THREE.Vector3(0, 0, -1), distance: 1 }]);
-  app.onSelectStart({ target: left }); expect(hold).toHaveBeenCalledTimes(2);
-  app.onSelectEnd({ target: left }); expect(release).toHaveBeenCalledOnce();
+  app.onSelectStart({ target: left }); expect(hold).toHaveBeenCalledOnce();
+  app.onSelectEnd({ target: left }); expect(release).not.toHaveBeenCalled();
   const aligned = client.originStore.setFromLocalizationResult({ type: "localization_result", position: [0, 0, 0], orientation: [0, 0, 0, 1], alignment_id: "fixture-alignment", shared_frame_id: "fixture-map", odom_reference_id: "fixture-odom", tracking_reference_id: "fixture-tracking", confidence: 1, ts: 10 });
   client.ui.flow.finish();
   const beforeFocus = invalidated.mock.calls.length;
@@ -247,21 +248,87 @@ it("keeps the panel upright while grabbing with a rolled and pitched controller"
   view.endManipulation();
 });
 
+it("keeps the capabilities speed thumb round and the drag target larger than the track", () => {
+  const noop = () => {};
+  const view = new MainMenuView({ onSetup: noop, onBack: noop, onRetry: noop, onRestart: noop, onMenu: noop, onMode: noop,
+    onRobot: noop, onDebug: noop, onLocalize: noop, onRealign: noop, onEstop: noop, onDraft: noop, onAgentText: () => true });
+  const control = view.panel.getObjectsByProperty("type", "Group").find(node => node instanceof SpeedSlider) as SpeedSlider;
+  const track = control.children.find(node => node instanceof GlassSurface) as GlassSurface;
+  const size = (mesh: THREE.Mesh) => {
+    // Only measure the mesh itself. The thumb has an offset shadow child.
+    mesh.geometry.computeBoundingBox();
+    return mesh.geometry.boundingBox!.clone().applyMatrix4(mesh.matrixWorld).getSize(new THREE.Vector3());
+  };
+  for (const speed of [0.05, 0.5, 1]) {
+    control.setValue(speed);
+    control.syncDepth();
+    view.panel.updateWorldMatrix(true, true);
+    const thumb = size(control.thumb), hit = size(control.hit);
+    expect(size(track).y).toBeLessThan(thumb.y / 2);
+    expect(thumb.y).toBeCloseTo(thumb.x, 5);
+    expect(hit.y).toBeGreaterThan(thumb.y);
+  }
+});
 
 it("shows separate response and draft fields, moves robot controls into settings and gates Send", () => {
   const noop = () => {};
-  const onMode = vi.fn(), onRobot = vi.fn(), onDebug = vi.fn();
-  const view = new MainMenuView({ onSetup: noop, onBack: noop, onRetry: noop, onRestart: noop, onMenu: noop, onMode, onRobot, onDebug, onLocalize: noop, onRealign: noop, onEstop: noop, onDraft: noop, onAgentText: () => true });
+  const onMode = vi.fn(), onRobot = vi.fn(), onDebug = vi.fn(), onMapToggle = vi.fn();
+  const view = new MainMenuView({ onSetup: noop, onBack: noop, onRetry: noop, onRestart: noop, onMenu: noop, onMode, onRobot, onDebug, onMapToggle, onLocalize: noop, onRealign: noop, onEstop: noop, onDraft: noop, onAgentText: () => true });
   const buttons: xb.TextButton[] = [];
   view.panel.traverse(object => { if (object instanceof xb.TextButton) buttons.push(object); });
   const snap = {
     setupCompleted: true, menuOpen: true, wizardStep: "connect", robotName: "Unitree Go2", robotSelected: false, robotSelectable: true,
     robotConnectionText: "Connected", connectionText: "Connected", connectionTone: "success", operatingMode: "manual", debugEnabled: false,
-    agentAvailable: true, lidarAvailable: true, manipulationAvailable: true, localizationAvailable: true, estopAvailable: true, estopReason: null, activity: "Idle", hasTrackingOrigin: false, lidarMode: "off", debugText: "Connection: ready",
+    agentAvailable: true, agentInputEnabled: true, lidarAvailable: true, manipulationAvailable: true, localizationAvailable: true, estopAvailable: true, estopReason: null, activity: "Idle", hasTrackingOrigin: false, lidarMode: "off", debugText: "Connection: ready",
     wizardTitle: "", wizardDescription: "", wizardCardTitle: "", wizardCardBody: "", nextLabel: "", localizationIssue: null, captureText: "", captureTone: "muted", backVisible: false, agentMessage: null, hudText: null, hudTone: null,
   } satisfies import("../src/presentation/WebXRUIPresenter").WebXRUISnapshot;
   view.apply(snap);
+  view.panel.position.set(0, 0, -1);
+  view.updateHover([], 0.3);
+  const rows = (view as any).pageViews.runtime;
+  const background = view.panel.getObjectByName("Menu background");
+  const raycaster = new THREE.Raycaster();
+  raycaster.layers.set(1);
+  const aimAt = (object: THREE.Object3D) => {
+    view.panel.updateWorldMatrix(true, true);
+    const point = object.getWorldPosition(new THREE.Vector3());
+    raycaster.set(point.add(new THREE.Vector3(0, 0, 1)), new THREE.Vector3(0, 0, -1));
+    return resolveRayHit(raycaster.intersectObject(view.panel, true))?.object;
+  };
+  for (const surface of [rows.robotName, (view as any).manualHelp]) {
+    const target = aimAt(surface);
+    expect(target).toBe(background);
+    expect(view.isSpeechTarget(target)).toBe(false);
+    expect(view.beginManipulation(raycaster.ray.origin.toArray(), raycaster.ray.direction.toArray())).toBe(true);
+    view.endManipulation();
+  }
   expect(view.panel.scale.x).toBeCloseTo(DIMOS_AR_DESIGN.panel.height * 0.432 * 0.8);
+  const mapToggle = buttons.find(button => button.name === "Navigation map") as SurfaceButton;
+  const header = [mapToggle, ...["Capabilities button", "Global settings", "Close"]
+    .map(name => buttons.find(button => button.name === name && button.parent === mapToggle.parent)!)];
+  expect(buttons.filter(button => button.name === "Navigation map")).toHaveLength(1);
+  expect((header[3] as any).variant).toBe("secondary");
+  header.forEach((button, index) => {
+    expect(button.position.y).toBe(mapToggle.position.y);
+    if (index) expect((button.position.x - header[index - 1].position.x) * DIMOS_AR_DESIGN.panel.height).toBeCloseTo(0.082);
+  });
+  expect(mapToggle.enabled).toBe(true);
+  mapToggle.onTriggered(0);
+  expect(onMapToggle).toHaveBeenCalledOnce();
+  onMapToggle.mockClear();
+  view.apply({ ...snap, navMapAvailable: true, navMapEnabled: true, navMapCanWalk: true });
+  expect(mapToggle.enabled).toBe(true);
+  expect(mapToggle.fontColor).toBe(DIMOS_AR_DESIGN.colors.primaryText);
+  const icon = view.panel.getObjectByName("Folded map icon") as THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>;
+  expect(icon.material.color.getHex()).toBe(0xffffff);
+  expect(icon.position.x).toBeCloseTo(mapToggle.position.x);
+  expect(icon.position.y).toBeCloseTo(mapToggle.position.y);
+  mapToggle.onTriggered(0);
+  expect(onMapToggle).toHaveBeenCalledOnce();
+  view.apply({ ...snap, robotSelected: true, navMapAvailable: true, navMapEnabled: false, navMapCanWalk: true });
+  expect(mapToggle.fontColor).toBe(DIMOS_AR_DESIGN.colors.ink);
+  expect(((view as any).pageViews.sensors.clickToggle as SurfaceButton).enabled).toBe(true);
+  view.apply(snap);
   const robot = buttons.find(button => button.name === "Robot selection button")!;
   expect(robot.text).toContain("Unitree Go2"); expect(robot.text).toContain("Idle"); expect(robot.fontColor).toBe("#ffffff");
   expect(robot.position.y).toBeGreaterThan(0.5);
@@ -271,27 +338,45 @@ it("shows separate response and draft fields, moves robot controls into settings
   expect(onMode).toHaveBeenCalledWith("agent");
   const speech = { status: "Ready", prompt: "go home", response: "Agent reply", severity: "ok", error: null, recognitionAvailable: true } satisfies import("@dimos-ar-client/agent/AgentDraftSession").AgentDraftSnapshot;
   view.apply({ ...snap, operatingMode: "agent" }, speech);
+  expect(rows.agent.text).toBe("Agent reply");
+  view.apply({ ...snap, operatingMode: "agent" }, { ...speech, status: "Thinking", pendingOutput: "Thinking." });
+  expect(rows.agent.text).toBe("Thinking.");
+  view.apply({ ...snap, operatingMode: "agent" }, { ...speech, status: "Thinking", pendingOutput: "Thinking.." });
+  expect(rows.agent.text).toBe("Thinking..");
+  view.apply({ ...snap, operatingMode: "agent" }, speech);
+  expect(rows.agent.text).toBe("Agent reply");
   const send = buttons.find(button => button.text === "Send to agent")!;
   const clear = buttons.find(button => button.text === "Clear")!;
   expect(send.position.x).toBeGreaterThan(clear.position.x);
-  const rows = (view as any).pageViews.runtime;
+  expect((send as any).variant).toBe("primary");
+  view.apply({ ...snap, operatingMode: "agent" }, { ...speech, prompt: " " });
+  expect((send as any).variant).toBe("secondary");
+  view.apply({ ...snap, operatingMode: "agent" }, speech);
   expect(rows.inputLabel.parent.position.y).toBeGreaterThan(send.position.y);
   expect(send.position.y).toBeGreaterThan(rows.agent.parent.position.y);
-  const agentIcon = view.panel.getObjectByName("Agent heading icon")!;
-  const agentHeading = view.panel.getObjectByName("Agent heading") as THREE.Object3D & { width: number };
-  expect(agentIcon.position.x + .021 * agentIcon.scale.x).toBeLessThan(agentHeading.position.x - agentHeading.width / 2);
-  expect((send as unknown as { enabled: boolean }).enabled).toBe(false);
+  expect(view.panel.getObjectByName("Agent heading icon")).toBeUndefined();
+  expect(view.panel.getObjectByName("Agent · AI-generated voice heading")?.position.x)
+    .toBeCloseTo(view.panel.getObjectByName("Your message heading")!.position.x);
+  expect(DIMOS_AR_DESIGN.message.textHeight).toBeGreaterThan(0.057);
+  expect((send as unknown as { enabled: boolean }).enabled).toBe(true);
   const dictation = buttons.find(button => button.name === "Agent dictation field")!;
+  view.updateHover([], 0.3);
+  expect(aimAt(view.panel.getObjectByName("Agent · AI-generated voice heading")!)).toBe(background);
+  expect(aimAt(dictation.mesh!)).toBe(dictation.mesh);
   expect(view.isSpeechTarget(dictation.mesh!)).toBe(true);
   view.apply({ ...snap, operatingMode: "agent", robotSelected: true }, speech);
   expect((send as unknown as { enabled: boolean }).enabled).toBe(true);
   expect(robot.text).toContain("Selected");
+  expect(view.isSpeechTarget(dictation.mesh!)).toBe(false);
+  expect(aimAt(dictation.mesh!)).toBe(background);
+  view.apply({ ...snap, operatingMode: "agent", robotSelected: true }, { ...speech, retryMicrophone: true, error: "Could not open microphone" });
+  expect(view.isSpeechTarget(dictation.mesh!)).toBe(true);
   const stop = rows.estop as SurfaceButton;
   const surface = vi.spyOn(stop, "setSurface");
-  view.apply({ ...snap, resumeOperation: true, estopAvailable: false });
+  view.apply({ ...snap, resumeOperation: true, agentInputEnabled: false, estopAvailable: false });
   expect(stop.text).toBe("Resume operation"); expect(stop.enabled).toBe(false);
   expect(surface).toHaveBeenCalledOnce();
-  view.apply({ ...snap, resumeOperation: true, estopAvailable: true });
+  view.apply({ ...snap, resumeOperation: true, agentInputEnabled: false, estopAvailable: true });
   expect(stop.enabled).toBe(true); expect(surface).toHaveBeenCalledOnce();
   expect(view.isEmergencyTarget(stop.mesh)).toBe(false);
   view.apply(snap); expect(stop.text).toBe("EMERGENCY STOP");
@@ -330,7 +415,6 @@ it("shows separate response and draft fields, moves robot controls into settings
   const before = robot.position.clone(); view.panel.scale.multiplyScalar(1.2);
   expect(robot.position).toEqual(before);
 });
-
 
 it("keeps every panel action inside its inset and leaves Emergency Stop a clear bottom margin", () => {
   const noop = () => {};
@@ -401,43 +485,94 @@ it("separates tab layers and text depth without competing internal depth-buffer 
   view.dispose();
 });
 
-it("locks palm summoning to one hand, supports the right hand and does not dismiss a pinned menu", () => {
+it("recalls a dragged menu on a fresh palm-up edge and hides only on the owning hand's down edge", () => {
   const makeSource = (handedness: "left" | "right") => ({ handedness, hand: { get: (name: string) => `${handedness}:${name}` } }) as unknown as XRInputSource;
   const left = makeSource("left"), right = makeSource("right");
   const up = { left: true, right: false };
-  const anchor = new MenuAnchorController(), panel = new THREE.Group();
-  const ui = { setupCompleted: true, menuOpen: false };
-  const state = {
-    session: { inputSources: [left, right] }, palmGates: new Map(), menuAnchor: anchor,
-    ui, palmOpened: false, captured: () => state.capture.owner !== null, capture: { owner: null },
-    anchorMenu(source: XRInputSource) { anchor.attach(source, new THREE.Vector3(), new THREE.Vector3(0, 1, 1), new THREE.Quaternion(), panel); },
+  const panel = new THREE.Group();
+  const ui = {
+    setupCompleted: true, setupCelebrating: false, menuOpen: false, alignmentReview: { pending: false },
+    snapshot() { return this; },
   };
+  let dragging = false, capturingMap = false;
+  const presenter = new PanelInputPresenter(ui as never, () => ({ panel, navigationMapDock: () => ({ yaw: 0 }) }) as unknown as MainMenuView, () => dragging, () => capturingMap);
+  const session = { inputSources: [left, right] } as unknown as XRSession;
+  const eye = new THREE.Vector3(0, 1.6, 0) as unknown as DOMPointReadOnly;
+  const orientation = new THREE.Quaternion() as unknown as DOMPointReadOnly;
   const frame = { getJointPose(space: string) {
     const [hand, name] = space.split(":") as ["left" | "right", string];
     const sign = (hand === "right" ? 1 : -1) * (up[hand] ? 1 : -1);
-    let p = new THREE.Vector3();
-    if (name === "index-finger-metacarpal") p.set(0.02 * sign, 0, -0.04);
-    else if (name === "pinky-finger-metacarpal") p.set(-0.02 * sign, 0, -0.04);
-    else if (name === "middle-finger-metacarpal") p.z = -0.04;
-    else if (name.endsWith("phalanx-proximal")) p.z = -0.06;
-    else if (name.endsWith("phalanx-intermediate")) p.z = -0.08;
-    else if (name.endsWith("tip")) p.z = -0.1;
-    return { transform: { position: p } };
-  } };
+    const p = new THREE.Vector3(0, 1, -0.5);
+    if (name === "index-finger-metacarpal") { p.x = 0.02 * sign; p.z -= 0.04; }
+    else if (name === "pinky-finger-metacarpal") { p.x = -0.02 * sign; p.z -= 0.04; }
+    else if (name === "middle-finger-metacarpal") p.z -= 0.04;
+    else if (name.endsWith("phalanx-proximal")) p.z -= 0.06;
+    else if (name.endsWith("phalanx-intermediate")) p.z -= 0.08;
+    else if (name.endsWith("tip")) p.z -= 0.1;
+    return { transform: { position: p, orientation } };
+  } } as unknown as XRFrame;
   let now = 0;
   const clock = vi.spyOn(performance, "now").mockImplementation(() => now * 1000);
   const sync = (time: number) => {
     now = time;
-    (PanelInputPresenter.prototype as unknown as { syncPalm: (...args: unknown[]) => void }).syncPalm.call(state, frame, {}, {}, {});
+    presenter.update(session, frame, {} as XRReferenceSpace, eye, orientation, 0);
   };
-  sync(0); sync(0.36); expect(ui.menuOpen).toBe(true); expect(anchor.source).toBe(left);
-  up.right = true; sync(1); sync(1.36); expect(anchor.source).toBe(left);
-  up.right = false; sync(2); sync(2.2); expect(ui.menuOpen).toBe(true);
-  state.capture.owner = {} as never; up.left = false; sync(3); sync(3.2); expect(ui.menuOpen).toBe(true);
-  state.capture.owner = null; sync(3.3); expect(ui.menuOpen).toBe(false);
-  up.right = true; sync(4); sync(4.36); expect(anchor.source).toBe(right); expect(ui.menuOpen).toBe(true);
-  anchor.detach(); up.right = false; sync(5); sync(5.2); expect(ui.menuOpen).toBe(true);
-  clock.mockRestore();
+  try {
+    sync(0); sync(0.36);
+    expect(ui.menuOpen).toBe(true);
+    expect(presenter.menuAnchor.source).toBe(left);
+    presenter.offsetForNavigationMapResize(0.2);
+
+    dragging = true;
+    presenter.detachAnchor();
+    const pinned = new THREE.Vector3(5, 6, 7);
+    panel.position.copy(pinned);
+    sync(0.5);
+    expect(presenter.menuAnchor.source).toBeNull();
+
+    up.left = false; up.right = true; sync(1); sync(1.36);
+    dragging = false; sync(1.5);
+    expect(ui.menuOpen).toBe(true);
+    expect(presenter.menuAnchor.source).toBeNull();
+    expect(panel.position).toEqual(pinned);
+
+    up.right = false; sync(2); sync(2.2);
+    capturingMap = true;
+    up.right = true; sync(3); sync(3.36);
+    capturingMap = false; sync(3.5);
+    expect(presenter.menuAnchor.source).toBeNull();
+    expect(panel.position).toEqual(pinned);
+
+    up.right = false; sync(4); sync(4.2);
+    up.right = true; sync(5); sync(5.36);
+    expect(ui.menuOpen).toBe(true);
+    expect(presenter.menuAnchor.source).toBe(right);
+    expect(panel.position.distanceTo(new THREE.Vector3(-0.24, 1.09, -0.68))).toBeLessThan(1e-6);
+
+    up.left = true; sync(6); sync(6.36);
+    up.left = false; sync(7); sync(7.2);
+    expect(presenter.menuAnchor.source).toBe(right);
+    expect(ui.menuOpen).toBe(true);
+
+    capturingMap = true;
+    up.right = false; sync(8); sync(8.2);
+    expect(ui.menuOpen).toBe(true);
+    capturingMap = false; sync(8.3);
+    expect(ui.menuOpen).toBe(false);
+
+    ui.setupCelebrating = true;
+    up.left = true; sync(9); sync(9.36);
+    ui.setupCelebrating = false; sync(9.5);
+    expect(ui.menuOpen).toBe(false);
+
+    ui.alignmentReview.pending = true;
+    up.right = true; sync(10); sync(10.36);
+    ui.alignmentReview.pending = false; sync(10.5);
+    expect(ui.menuOpen).toBe(false);
+    expect(presenter.menuAnchor.source).toBeNull();
+  } finally {
+    clock.mockRestore();
+  }
 });
 
 it("uses dark text on white primary/selected controls and physical depth across resizing", () => {
@@ -511,7 +646,7 @@ it("starts a panel grab from the accepted input ray while the visual laser is st
   Object.assign(app, { trackingState: { tracking: () => true, session: () => ({ visibilityState: "visible" }) }, navigationSourceIds: new WeakMap(), nextNavigationSource: 0,
     gestures: new WebXRInputSession(() => {}), panels: { setupPlacement: { pin }, detachAnchor: detach },
     interaction: { capture: vi.fn(), hit: () => ({ object: bar, point: new THREE.Vector3(0, 0, -1) }), direct: { capture() {}, isDirect: () => false, ray: () => null }, ray: () => raw, smoothedRay: () => ({ origin: [0, 0, 0], direction: [1, 0, 0] }) },
-    client: { manipulation: { owns: () => false }, navigation: { clearAim() {}, marker: { object: new THREE.Group() } }, joystick: { loseInput() {} } },
+    client: { robot: { markerCollider: new THREE.Object3D() }, manipulation: { owns: () => false }, navigation: { clearAim() {}, marker: { object: new THREE.Group() } }, joystick: { loseInput() {} } },
     mainMenu: { isEmergencyTarget: () => false, ownsTarget: () => true, canInteract: () => true, scrollView: () => null, isSpeechTarget: () => false, isControl: () => false, beginManipulation: begin } });
   app.onSelectStart({ target });
   expect(begin.mock.calls[0].slice(0, 2)).toEqual([raw.origin, raw.direction]);
@@ -614,7 +749,7 @@ it("routes main-menu Resume through the mini robot recovery action without anoth
   const controller = new WebXRInputController(client, scene, { tracking: () => true, session: () => ({ visibilityState: "visible" }) as XRSession });
   controller.init({ input });
   const resume = vi.spyOn(client.session, "requestResumeOperation").mockImplementation(() => {});
-  const stop = vi.spyOn(client, "emergencyStop").mockImplementation(() => {});
+  const stop = vi.spyOn(client, "emergencyStop").mockReturnValue(true);
   const facts = client.session.view();
   vi.spyOn(client.session, "view").mockReturnValue({ ...facts, state: { type: "state", server: { connected_clients: 1 }, lidar: { enabled: false, min_height_m: 0, max_height_m: 2, max_range_m: 5 }, nav: { state: "idle", outcome: null }, agent: { idle: true }, safety: { stopped: true, can_resume: true } } });
   const snapshot = { ...client.ui.snapshot(), setupCompleted: true, menuOpen: true, estopAvailable: true, resumeOperation: true };

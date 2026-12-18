@@ -32,6 +32,41 @@ def test_native_gate_checks_navigation_and_background_following() -> None:
     assert agent.ar_agent_set_manual(True)
 
 
+def test_takeover_resume_reopens_navigation_without_stopping_a_goal() -> None:
+    agent = object.__new__(native.ARGuardedAgent)
+    agent._ar_gate = AgentTurnGate(threading.RLock())
+    agent._message_queue = Queue()
+    agent._history = ["retired turn"]
+    agent._navigation = SimpleNamespace(
+        get_state=Mock(return_value=native.NavigationState.FOLLOWING_PATH),
+        ar_navigation_agent_manual=Mock(return_value=True),
+    )
+    agent._following = SimpleNamespace(
+        ar_following_quiescent=Mock(return_value=True),
+        ar_following_set_manual=Mock(return_value=True),
+    )
+    assert agent.ar_agent_takeover()
+    agent._navigation.ar_navigation_agent_manual.reset_mock()
+    generation = agent._ar_gate.generation
+
+    assert not agent.ar_agent_resume_after_takeover()
+    assert agent._ar_gate.manual
+    agent._navigation.ar_navigation_agent_manual.assert_not_called()
+    agent._navigation.get_state.return_value = native.NavigationState.IDLE
+    agent._navigation.ar_navigation_agent_manual.return_value = False
+    assert not agent.ar_agent_resume_after_takeover()
+    assert agent._ar_gate.manual
+    agent._following.ar_following_set_manual.assert_called_with(True, generation)
+
+    agent._navigation.ar_navigation_agent_manual.return_value = True
+    assert agent.ar_agent_resume_after_takeover()
+    assert agent._ar_gate.accepts(generation)
+    assert not agent._history
+    assert [call.args for call in agent._navigation.ar_navigation_agent_manual.call_args_list] == [
+        (False, generation), (False, generation),
+    ]
+
+
 def test_follow_status_remembers_worker_even_when_native_clears_thread_reference(monkeypatch) -> None:
     following = object.__new__(native.ARPersonFollowSkillContainer)
     following._ar_worker_lock = threading.Lock()

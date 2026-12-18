@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ClientTrackingOrigin } from "DimOSARClient.lspkg/Scripts/DimOSARClient/localization/ClientTracking";
-import { ROBOT_LINE_STYLE, WORLD_DASH_STYLE } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/WorldPresentation";
+import { ROBOT_LINE_STYLE, ROUTE_STYLE } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/WorldPresentation";
 
 const { renderers } = vi.hoisted(() => ({ renderers: new Map<string, any>() }));
 vi.mock("../../Assets/Scripts/DimOSSpecsClient/presentation/WorldMeshRenderer", () => {
@@ -38,13 +38,14 @@ describe("native route presentation", () => {
     expect(dots.hide).toHaveBeenCalled();
   });
 
-  it("uses the robot bounds' dash pattern for advisory previews while another path executes", () => {
+  it("uses the robot bounds' dash pattern for confirmed paths awaiting execution", () => {
     const { presenter, dots, ribbon } = harness();
-    presenter.apply({ origin, executing: true, preview: true, viewportHeight: 720,
+    presenter.apply({ origin, viewportHeight: 720,
       path: [[0, 0, 0, 0], [1, 0, 0, 0]] });
     expect(dots.segments).toHaveBeenCalledOnce();
-    const [, width, , dash, gap, continuous] = dots.segments.mock.calls[0];
-    expect(width).toBeCloseTo(WORLD_DASH_STYLE.widthM * 100);
+    const [, width, opacity, dash, gap, continuous] = dots.segments.mock.calls[0];
+    expect(width).toBeCloseTo(ROUTE_STYLE.strokeM * 100);
+    expect(opacity).toBe(ROUTE_STYLE.confirmedOpacity);
     expect(dash).toBeCloseTo(ROBOT_LINE_STYLE.dashM * 100);
     expect(gap).toBeCloseTo(ROBOT_LINE_STYLE.gapM * 100);
     expect(continuous).toBe(true);

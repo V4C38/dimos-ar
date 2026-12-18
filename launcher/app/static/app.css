@@ -1,18 +1,20 @@
 :root {
   --control-height: 44px;
   --control-font-size: var(--text-body);
-  --text-title: 21px;
+  --text-title: 26px;
   --text-body: 14px;
   --text-small: 12px;
   --weight-normal: 400;
   --weight-button: 500;
   --weight-emphasis: 600;
-  --control-line-height: 20px;
+  --line-body: 20px;
+  --line-small: 16px;
+  --control-line-height: var(--line-body);
   --control-radius: 6px;
   --control-padding: 12px;
   --space: 8px;
   --section-gap: 16px;
-  --main-section-gap: 30px;
+  --main-section-gap: 24px;
   --selector-detail-gap: 0.45rem;
   --bg: #202022;
   --panel: #29292b;
@@ -60,6 +62,7 @@ body {
   color: var(--text);
   font-family: var(--sans);
   font-size: var(--text-body);
+  line-height: var(--line-body);
 }
 
 .app {
@@ -144,10 +147,14 @@ body.resizing {
   padding: 1rem;
 }
 
-.card h2 {
-  margin: 0 0 0.5rem;
+.section-title, .tag-title, .tag-coordinate-group legend {
+  color: var(--text);
   font-size: var(--text-body);
+  font-weight: var(--weight-emphasis);
+  line-height: var(--line-body);
 }
+
+.section-title { margin: 0; }
 
 .status-row {
   display: flex;
@@ -173,10 +180,10 @@ body.resizing {
 .brand-title {
   color: var(--text);
   font-size: var(--text-title);
-  font-weight: var(--weight-emphasis);
-  letter-spacing: 0.01em;
+  font-weight: 700;
+  letter-spacing: -0.02em;
   flex-shrink: 0;
-  line-height: 1.25;
+  line-height: 1.15;
 }
 
 .value.mono,
@@ -208,12 +215,11 @@ body.resizing {
 
 .state-value {
   font-weight: var(--weight-emphasis);
-  letter-spacing: 0.01em;
 }
 
 .state-detail {
   font-size: var(--text-small);
-  line-height: 1.35;
+  line-height: var(--line-small);
   max-width: 16rem;
   white-space: pre-line;
 }
@@ -253,7 +259,7 @@ body.resizing {
 .hint {
   margin: 0.65rem 0 0;
   font-size: var(--text-small);
-  line-height: 1.4;
+  line-height: var(--line-small);
 }
 
 .warning {
@@ -387,14 +393,10 @@ body.resizing {
   min-width: 0;
 }
 
-.tag-title {
-  font-size: var(--text-body);
-  font-weight: var(--weight-emphasis);
-}
-
 .tag-subtitle {
   margin-top: 0.15rem;
   font-size: var(--text-small);
+  line-height: var(--line-small);
   color: var(--muted);
 }
 
@@ -467,14 +469,7 @@ body.resizing {
   margin-bottom: 0.85rem;
 }
 
-.selector-label {
-  display: block;
-  color: var(--muted);
-  font-size: var(--text-small);
-  margin: 0 0 0.4rem;
-  letter-spacing: 0.02em;
-  text-transform: uppercase;
-}
+.selector-label { display: block; margin-block-end: 0.4rem; }
 
 .selector-group select {
   display: block;
@@ -621,11 +616,6 @@ body.resizing {
   flex: 0 0 auto;
 }
 
-.log-header h2 {
-  margin: 0;
-  font-size: var(--text-body);
-}
-
 .log-actions {
   display: flex;
   flex-wrap: wrap;
@@ -730,6 +720,12 @@ body.resizing {
 .panel-top .status-card { padding: 0; border: 0; background: none; }
 .panel-top .state-row { justify-content: flex-start; flex-wrap: wrap; gap: 8px 12px; padding: 0; }
 .panel-top .brand-title { margin: 0; }
+.brand-version {
+  display: block;
+  font-size: calc(var(--text-small) * 2 / 3);
+  line-height: 1;
+  color: var(--muted);
+}
 .panel-top .state-value { font-size: var(--text-body); }
 .panel-top .warning, .panel-top .error { margin: 4px 0 0; font-size: var(--text-small); }
 .panel-bottom { padding: 12px 16px; }
@@ -737,7 +733,6 @@ body.resizing {
 .panel-bottom .btn { min-width: 76px; }
 .panel { background: #262628; }
 .panel-scroll { padding: 16px; }
-.card h2 { font-size: var(--text-small); font-weight: var(--weight-emphasis); color: #f5f5f7; }
 .panel .field > span, .panel .label, .panel .check { font-size: var(--text-small); }
 .panel input[type="text"], .panel input[type="number"] { background: #353537; border-color: var(--border); }
 .splitter { background: #171719; }
@@ -745,15 +740,14 @@ body.resizing {
 .log-header {
   --control-height: 32px;
   --control-font-size: var(--text-small);
-  --control-line-height: 16px;
+  --control-line-height: var(--line-small);
   --control-padding: 9px;
   min-height: 44px;
   padding: 6px 16px;
   background: #242426;
   border-bottom: 1px solid #ffffff0c;
 }
-.log-header h2 { font-size: var(--text-small); font-weight: var(--weight-emphasis); color: var(--muted); }
-.log { background: transparent; padding: 14px 18px; font-size: var(--text-small); }
+.log { background: transparent; padding: 14px 18px; }
 @media (max-width: 900px) {
   .app { display: flex; flex-direction: column; overflow: visible; }
   .panel { width: 100% !important; }
@@ -881,6 +875,8 @@ body.resizing {
 @supports (appearance: base-select) {
   .app select:not([multiple]) {
     appearance: base-select;
+    display: flex;
+    align-items: center;
     cursor: pointer;
   }
 
@@ -933,7 +929,6 @@ body.resizing {
 .app summary .label { color: var(--text); font-weight: var(--weight-emphasis); }
 .app summary .value { font-size: var(--text-small); font-weight: var(--weight-normal); }
 .app button { font-weight: var(--weight-button); }
-.app .log-actions :is(button, select) { font-weight: var(--weight-normal); }
 
 /* Keep marker fields and number inputs within the launcher column. */
 .app .tag-body {
@@ -948,7 +943,6 @@ body.resizing {
 .app .tag-list { gap: 8px; }
 .app .tag-summary-meta { flex-direction: column; align-items: flex-start; gap: 0; }
 .app .tag-title, .app .tag-subtitle { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
-.app .tag-subtitle { font-size: var(--text-small); line-height: 16px; }
 .app .tag-grid { display: grid; gap: 12px; }
 .app .tag-coordinate-group { margin: 0; padding: 0; border: 0; min-width: 0; }
 .app .tag-coordinate-group legend { margin-bottom: 6px; }
@@ -999,15 +993,12 @@ body.resizing {
 .tag-coordinate-group legend {
   margin: 0;
   padding: 0;
-  font-size: var(--text-body);
-  font-weight: var(--weight-emphasis);
-  line-height: var(--control-line-height);
 }
 .settings-hint {
   margin: 0;
   color: var(--muted);
   font-size: var(--text-small);
-  line-height: 1.45;
+  line-height: var(--line-small);
   overflow-wrap: anywhere;
 }
 .settings-fields {
@@ -1163,6 +1154,7 @@ body.resizing {
 }
 
 @media (max-width: 420px) {
+  .brand-title { font-size: 24px; }
   .app .profile-edit-row { flex-wrap: wrap; }
   .app .profile-edit-row input { flex: 0 0 100%; width: 100%; }
 }
@@ -1184,9 +1176,7 @@ body.resizing {
 .launcher-title-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .panel-top .state-row { margin-top: 8px; }
 .app .panel-scroll { flex: 0 1 auto; gap: 16px; }
-.app .panel-scroll > .controls { gap: 16px; margin-block-start: 0; }
-.app .robot-profile { margin-top: 16px; }
-.app .selector-label { text-transform: none; letter-spacing: normal; }
+.app .panel-scroll > .controls { margin-block-start: 0; }
 .app .selector-children { margin-inline-start: 0; padding-inline-start: 0; border: 0; }
 .app :is(#installBanner, #locCard, #agentConfig) { border: 0; background: transparent; box-shadow: none; }
 .app .panel .primary-config-control {
@@ -1230,7 +1220,6 @@ body.resizing {
 .app :is(#installBanner, #locCard, #agentConfig).needs-setup > summary .value { color: var(--warn); }
 .app .actions { display: flex; flex-wrap: wrap; }
 .app .connect-section { display: grid; gap: 8px; border-top: 1px solid var(--border); padding-top: 16px; }
-.connect-section h2 { margin: 0; font-size: var(--text-body); }
 .connect-section .status-row { justify-content: flex-start; gap: 12px; padding: 0; }
 #startError { margin: 0 0 8px; overflow-wrap: anywhere; }
 @media (max-width: 900px) {
@@ -1286,7 +1275,6 @@ body.resizing {
 
 .blueprint-setup-group { display: grid; gap: 8px; min-width: 0; }
 
-.blueprint-setup-title { margin-top: 0; font-weight: var(--weight-normal); }
 
 .blueprint-picker { display: flex; align-items: center; gap: 8px; }
 .blueprint-picker select { flex: 1; min-width: 0; }

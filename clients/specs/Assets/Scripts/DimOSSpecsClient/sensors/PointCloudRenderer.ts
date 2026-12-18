@@ -22,6 +22,7 @@ export class PointCloudRenderer extends BaseScriptComponent {
   private builder: MeshBuilder | null = null;
   private readonly indices: number[] = [];
   private readonly vertices: number[] = [];
+  private activeIndices: number[] = [];
   private nextCloudAt = -Infinity;
   private lastStyle: readonly (number | string | undefined)[] = [];
   private viewportHeight = 0;
@@ -65,8 +66,9 @@ export class PointCloudRenderer extends BaseScriptComponent {
     const settingsChanged = !this.visual.enabled || origin !== this.positionOrigin || mode !== lastMode ||
       pointLimit !== lastLimit || input.obstacleRangeM !== lastRange || input.baseHeightM !== lastHeight ||
       length !== lastLength || width !== lastWidth;
+    if (!settingsChanged && points === this.positionPoints) return;
     const now = getTime();
-    if (!settingsChanged && (points === this.positionPoints || now < this.nextCloudAt)) return;
+    if (!settingsChanged && now < this.nextCloudAt) return;
     this.lastStyle = [mode, pointLimit, input.obstacleRangeM, input.baseHeightM, length, width];
     this.nextCloudAt = now + 1;
     this.diagnosticRobot = input.robot ?? null;
@@ -85,13 +87,15 @@ export class PointCloudRenderer extends BaseScriptComponent {
     const vertices = this.vertices;
     vertices.length = 0;
     for (let i = 0; i < count; i++) {
-      for (const [u, v] of CORNERS) {
-        vertices.push(...frame.positions[i], ...frame.colors[i], u, v);
-      }
+      const [x, y, z] = frame.positions[i];
+      const [red, green, blue, alpha] = frame.colors[i];
+      for (const [u, v] of CORNERS) vertices.push(x, y, z, red, green, blue, alpha, u, v);
     }
+    if (this.activeIndices.length !== count * 6) this.activeIndices = this.indices.slice(0, count * 6);
     if (this.builder.getVerticesCount()) this.builder.eraseVertices(0, this.builder.getVerticesCount());
     if (this.builder.getIndicesCount()) this.builder.eraseIndices(0, this.builder.getIndicesCount());
-    this.builder.appendVerticesInterleaved(vertices); this.builder.appendIndices(this.indices.slice(0, count * 6));
+    this.builder.appendVerticesInterleaved(vertices);
+    this.builder.appendIndices(this.activeIndices);
     if (!this.builder.isValid()) throw new Error("LiDAR billboard mesh is invalid");
     this.builder.updateMesh(); this.visual.mesh = this.builder.getMesh();
   }

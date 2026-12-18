@@ -684,8 +684,10 @@ class ManipulationService:
                     else (self._authority_epoch, self._authority_revision + 1)
                 )
                 async with asyncio.timeout(0.8):
-                    await self._rpc.wait_idle("ar_manipulation_stop")
-                    await self._rpc.call("ar_manipulation_stop", *stop_args, timeout=0.8)
+                    await self._rpc.wait_idle("ar_manipulation_controlled_stop")
+                    await self._rpc.call(
+                        "ar_manipulation_controlled_stop", *stop_args, timeout=0.8
+                    )
                 for client in clients:
                     await self._rpc.call("ar_manipulation_disconnect", client, timeout=0.3)
             except Exception:

@@ -1,3 +1,4 @@
+import type { AgentLabel } from "DimOSARClient.lspkg/Scripts/DimOSARClient/agent/AgentDraftSession";
 import type { ReadonlyFacts } from "DimOSARClient.lspkg/Scripts/DimOSARClient/ClientContracts";
 import { CursorControllerProvider } from "SpectaclesInteractionKit.lspkg/Providers/CursorControllerProvider/CursorControllerProvider";
 import { InteractionManager } from "SpectaclesInteractionKit.lspkg/Core/InteractionManager/InteractionManager";
@@ -21,7 +22,7 @@ export interface ManipulationInputPort {
   hold(pose: ManipulationPose): void;
   end(): void;
   interrupt(): void;
-  pressTarget(object: SceneObject, sourceId: string): boolean;
+  pressTarget(object: SceneObject, sourceId: string, controlsEnabled: boolean): boolean;
   ownsHandle(object: SceneObject): boolean;
 }
 
@@ -38,8 +39,9 @@ export class SpecsManipulationInput {
     this.pin = null;
   }
   constructor(private readonly port: ManipulationInputPort, readonly capture = new ManipulationInputCapture()) {}
-  tick(enabled: boolean): void {
-    if (!enabled) { this.reset(); return; }
+  tick(enabled: boolean, selectionEnabled = enabled): void {
+    if (!selectionEnabled) { this.reset(); return; }
+    if (!enabled && this.capture.owner !== null) this.reset();
     const seen = new Set<string>();
     const mask = InteractorInputType.BothHands | (global.deviceInfoSystem.isEditor() ? InteractorInputType.Mouse : 0);
     for (const source of InteractionManager.getInstance().getInteractorsByType(mask)) {
@@ -54,7 +56,8 @@ export class SpecsManipulationInput {
       const target = source.currentInteractable?.getSceneObject();
       const pressed = this.pressEdges.observe(id, source.isTriggering);
       if (source.isTriggering) {
-        if (pressed && target && this.port.pressTarget(target, id)) continue;
+        if (pressed && target && this.port.pressTarget(target, id, enabled)) continue;
+        if (!enabled) continue;
         if (pressed && target && this.port.ownsHandle(target) && this.capture.begin(id)) {
           if (!this.port.begin(pose)) this.capture.release(id);
           else {
@@ -101,8 +104,8 @@ export class SpecsManipulationController {
     if (selected !== this.selected) this.interrupt();
     this.selected = selected; this.core.setSelected(selected);
   }
-  pressTarget(object: SceneObject, sourceId: string): boolean {
-    if (this.renderer.pressEndEffectorAction(object, sourceId)) return true;
+  pressTarget(object: SceneObject, sourceId: string, controlsEnabled: boolean): boolean {
+    if (controlsEnabled && this.renderer.pressEndEffectorAction(object, sourceId)) return true;
     if (!this.renderer.ownsMesh(object)) return false;
     this.select(); return true;
   }
@@ -123,25 +126,28 @@ export class SpecsManipulationController {
   end(): void { this.gesture.end(); this.core.interaction.end(); }
   interrupt(): void { this.gesture.end(); this.core.interaction.interrupt(); }
   suspend(): void { this.input.reset(); this.core.suspend(); }
-  tick(enabled: boolean): void {
+  tick(enabled: boolean, observe = false, agentLabel: AgentLabel | null = null): void {
     const view = this.session.view();
     const supported = view.capabilities?.manipulation?.available === true ||
       view.connection !== "ready" && view.capabilities === null && this.core.interaction.retainingFeedback;
     const retained = supported && this.core.interaction.retainingFeedback;
     const origin = this.origin() ?? (retained ? this.lastOrigin : null);
-    if (!supported || (!enabled && !retained) || !sameTrackingReference(origin, this.lastOrigin)) this.suspend();
+    if (!supported || (!enabled && !observe && !retained) || !sameTrackingReference(origin, this.lastOrigin)) this.suspend();
     if (origin && this.lastOrigin && origin !== this.lastOrigin && origin.shared_frame_id === this.lastOrigin.shared_frame_id && sameTrackingReference(origin, this.lastOrigin)) this.gesture.rebase(this.lastOrigin, origin);
     this.lastOrigin = origin;
     const active = supported && (enabled || retained) && !!origin && this.core.interaction.available;
     this.core.tick(active);
     if (!this.core.interaction.dragging && this.input.capture.owner !== null) this.input.reset();
-    this.input.tick(active);
+    const manualControls = active && enabled;
+    this.input.tick(manualControls, manualControls || (supported && observe && !!origin));
     this.renderer.localizationAvailable = this.session.view().capabilities?.localization.available === true;
     this.renderer.apply({
       state: view.manipulation,
       origin: supported ? origin : null,
       selected: this.selected,
-      enabled: active,
+      enabled: manualControls,
+      observe,
+      agentLabel,
       now: getTime(),
       camera: this.camera,
       title: view.hello?.robot.display_name ?? "Arm",

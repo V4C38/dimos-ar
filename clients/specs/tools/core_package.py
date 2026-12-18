@@ -181,7 +181,8 @@ def log_offsets() -> dict[Path, int]:
 
 
 async def wait_compilation(project: Path, expected: dict[str, bytes], relative: str,
-                           timeout: float, offsets: dict[Path, int]) -> None:
+                           timeout: float, offsets: dict[Path, int], *,
+                           version_only: bool = False) -> None:
     deadline = time.monotonic() + timeout
     logs = Path.home() / "Library/Preferences/Snap/Lens Studio/logs"
     while time.monotonic() < deadline:
@@ -194,6 +195,10 @@ async def wait_compilation(project: Path, expected: dict[str, bytes], relative: 
             with latest.open("rb") as stream:
                 stream.seek(min(offsets.get(latest, 0), latest.stat().st_size))
                 text = stream.read().decode("utf-8", errors="replace")
+            # Descriptor-only imports do not trigger a TypeScript compilation.
+            # The production audit still checks the full compiler cache and last build.
+            if version_only and matches and "Asset DimOSARClient.lspkg loaded in " in text:
+                return
             success = text.rfind("TypeScript compilation succeeded!")
             pending = max(text.rfind("Starting TypeScript compilation..."),
                           text.rfind("Starting watched compilation cycle"),
@@ -254,13 +259,79 @@ async def restore_production(args: argparse.Namespace, phase: str = "restore") -
     from review import LensMcp
 
     async with LensMcp(args.mcp_config, args.output / phase) as mcp:
-        await mcp.editor(f'pluginSystem.findInterface(Editor.Model.IModel).openProject(new Editor.Path({json.dumps(str(SPECS_ROOT / "spectacles-dimensional-os.esproj"))}));return {{requested:true}};')
+        await mcp.editor(f'pluginSystem.findInterface(Editor.Model.IModel).openProject(new Editor.Path({json.dumps(str(SPECS_ROOT / "specs-dimos-ar.esproj"))}));return {{requested:true}};')
     if not args.package.exists():
         # Failed bootstrap restores absence; there is no prior package to validate.
         return False
     handoff = argparse.Namespace(source=SPECS_ROOT, mcp_config=args.mcp_config,
                                 output=args.output / (phase + "-source-audit"))
     return bool(await audit(handoff))
+
+
+def build_source_update(source: Path, package: Path, candidate: Path) -> None:
+    """Rebuild a source-only package using its existing native descriptor and asset IDs."""
+    state = check_package(source, package)
+    if any(state[key] for key in ("missing", "extra", "metadata_changed")):
+        raise ValueError("Source-only sync requires unchanged package membership and identities")
+    files = source_files(source)
+    version = package_version(source)
+    with zipfile.ZipFile(package) as template, zipfile.ZipFile(candidate, "w") as archive:
+        for entry in template.infolist():
+            data = (files[entry.filename.removeprefix(ARCHIVE_PREFIX)]
+                    if entry.filename.endswith(".ts") else template.read(entry))
+            if entry.filename == "Package/Assets/package.native" and version is not None:
+                descriptor = data.decode("utf-8")
+                for part, value in zip(("Major", "Minor", "Patch"), version):
+                    descriptor, count = re.subn(
+                        rf"^  Version{part}: [0-9]+$", f"  Version{part}: {value}",
+                        descriptor, flags=re.MULTILINE,
+                    )
+                    if count != 1:
+                        raise ValueError(f"Expected one Version{part} field")
+                data = descriptor.encode("utf-8")
+            archive.writestr(entry, data)
+    if not check_package(source, candidate)["passed"]:
+        raise ValueError("Generated package differs from Core source")
+
+
+async def sync_production(args: argparse.Namespace) -> bool:
+    """Keep the editor on the production project for source-only updates."""
+    import fcntl
+
+    from audit_source import audit
+    from ls_awake import KeepAwake
+    from review import LensMcp
+
+    if args.package != PACKAGE or args.source != CORE_ROOT:
+        raise ValueError("Production sync requires the repository Core and Specs paths")
+    args.output.mkdir(parents=True, exist_ok=True)
+    with KeepAwake(), args.mcp_config.with_suffix(".review.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        async with LensMcp(args.mcp_config, args.output / "preflight") as mcp:
+            state = await mcp.editor(
+                "return {project:pluginSystem.findInterface(Editor.Model.IModel)"
+                ".project.projectDirectory.toString()};"
+            )
+            if Path(state["project"]).resolve() != SPECS_ROOT:
+                raise ValueError("Open the production Specs project before source-only sync")
+        candidate = args.output / "DimOSARClient.candidate.lspkg"
+        build_source_update(args.source, args.package, candidate)
+        version_only = source_files(args.source) == read_package_sources(args.package)
+        offsets = log_offsets()
+
+        async def verify() -> bool:
+            await wait_compilation(SPECS_ROOT, source_files(args.source),
+                                   CACHE_PREFIX, args.timeout, offsets, version_only=version_only)
+            return bool(await audit(argparse.Namespace(
+                source=SPECS_ROOT, mcp_config=args.mcp_config, output=args.output / "source-audit"
+            )))
+
+        async def rollback() -> None:
+            await wait_compilation(SPECS_ROOT, read_package_sources(args.package),
+                                   CACHE_PREFIX, args.timeout, log_offsets(), version_only=version_only)
+
+        await publish_candidate(candidate, args.package, verify, rollback)
+        return True
 
 
 async def synchronize(args: argparse.Namespace) -> bool:
@@ -280,7 +351,7 @@ async def synchronize(args: argparse.Namespace) -> bool:
             validate_project_owner(Path(state["project"]), SPECS_ROOT, workspace)
             if Path(state["project"]).resolve() == workspace.resolve():
                 offsets = log_offsets()
-                await mcp.editor(f'pluginSystem.findInterface(Editor.Model.IModel).openProject(new Editor.Path({json.dumps(str(SPECS_ROOT / "spectacles-dimensional-os.esproj"))}));return {{requested:true}};')
+                await mcp.editor(f'pluginSystem.findInterface(Editor.Model.IModel).openProject(new Editor.Path({json.dumps(str(SPECS_ROOT / "specs-dimos-ar.esproj"))}));return {{requested:true}};')
                 deadline = time.monotonic() + args.timeout
                 while True:
                     state = await mcp.editor('return {project:pluginSystem.findInterface(Editor.Model.IModel).project.projectDirectory.toString()};')
@@ -351,6 +422,7 @@ async def synchronize(args: argparse.Namespace) -> bool:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("check", "extract", "sync"))
+    parser.add_argument("--author-package", action="store_true", help="Author new package membership or asset identities in Lens Studio")
     parser.add_argument("--source", type=Path, default=CORE_ROOT)
     parser.add_argument("--package", type=Path, default=PACKAGE)
     parser.add_argument("--destination", type=Path)
@@ -383,7 +455,8 @@ def main() -> int:
         if args.package.exists() and check_package(args.source, args.package)["passed"]:
             print("Core package already matches source; no update required")
             return 0
-        return 0 if asyncio.run(synchronize(args)) else 1
+        sync = synchronize if args.author_package else sync_production
+        return 0 if asyncio.run(sync(args)) else 1
     except (OSError, ValueError, zipfile.BadZipFile, RuntimeError) as error:
         print(str(error), file=sys.stderr)
         for note in getattr(error, "__notes__", []):

@@ -1,5 +1,6 @@
 import { beforeEach, expect, it } from "vitest";
 import { readSikLaserPointers } from "../../Assets/Scripts/DimOSSpecsClient/presentation/CursorLaserPresenter";
+import { cursorLaserFrame } from "../../Assets/Scripts/DimOSSpecsClient/presentation/CursorLaserFrame";
 import { setMockInteractors } from "../mocks/InteractionManager";
 import { setMockCursor, clearMockCursors } from "../mocks/CursorControllerProvider";
 import { setMockHands } from "../mocks/HandInputData";
@@ -77,4 +78,22 @@ it("uses the tracked fingertip midpoint for the optical beam without changing na
   expect(readSikLaserPointers()[0].origin).toEqual([10, 6, -22]);
   expect(h.interactor.startPoint).toEqual(new vec3(1, 2, 3));
   expect(readSikLaserPointers()[0].cursor).toEqual([4, 5, -100]);
+});
+
+it("keeps the captured indicator laser on measured odometry after targeting ends, until tracking is lost", () => {
+  const h = fixture();
+  h.interactor.isTargeting = () => false;
+  h.cursor.cursorParameters.isShown = false;
+  h.pass.masterAlpha = 0;
+  const capture = { id: h.interactor.inputType, point: new vec3(7, 9, -112) };
+  expect(readSikLaserPointers(capture)[0]).toMatchObject({
+    active: true, shown: true, cursor: [7, 9, -112], opacity: 1,
+  });
+  const frame = cursorLaserFrame(readSikLaserPointers(capture)[0])!;
+  expect(frame.start).toEqual([1, 2, -7]);
+  expect(frame.control.slice(0, 2)).toEqual([1, 2]);
+  expect(frame.end).toEqual([7, 9, -112]);
+  expect(readSikLaserPointers()[0].active).toBe(false);
+  h.loseTracking();
+  expect(readSikLaserPointers(capture)[0].active).toBe(false);
 });

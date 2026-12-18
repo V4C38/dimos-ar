@@ -4,7 +4,7 @@ import { DeferredAssetReplies } from "./DeferredAssetReplies";
 import { BulkTransfer, type NavigationMapHeader, utf8Bytes } from "./BulkTransfer";
 import type { ManipulationState } from "../manipulation/ManipulationTypes";
 import { CollaborationController } from "../replication/CollaborationController";
-import { type InteractionState, AR_MODULE_CLIENT_CONFIG, type ClientClock, type WebSocketTransport, type ReadonlyFacts, type Capabilities, type CapabilityName, type Hello, type Lidar, type LocalizationObservation, type LocalizationResult, type NavGoal, type NavState, type NavigationMapSnapshot, type NavigationInputName, type Outbound, type Pose, type State } from "../ClientContracts";
+import { containsSpokenStop, type InteractionState, AR_MODULE_CLIENT_CONFIG, type ClientClock, type WebSocketTransport, type ReadonlyFacts, type Capabilities, type CapabilityName, type Hello, type Lidar, type LocalizationObservation, type LocalizationStatus, type LocalizationResult, type NavGoal, type NavState, type NavigationMapSnapshot, type NavigationInputName, type SpeechTranscriptionResult, type Outbound, type Pose, type State } from "../ClientContracts";
 import type { ClientTrackingOrigin, ClientTrackingOriginStore } from "../localization/ClientTracking";
 import { encodeNavigationCancelRequest, encodeNavigationMapRequest,
   TextFramer,
@@ -18,8 +18,6 @@ import { encodeNavigationCancelRequest, encodeNavigationMapRequest,
   encodeLocalizationObservations,
   encodeStateRequest,
 } from "./protocol";
-
-
 
 /** Correlate capture-derived result timestamps without adding wire ACKs. */
 export class LocalizationSubmission {
@@ -104,19 +102,24 @@ export interface ARModuleSessionState {
   readonly baseSighting?: ClientTrackingOriginStore["baseSighting"];
   readonly hasRetainedTrackingOrigin?: boolean;
   readonly alignmentRequired?: boolean;
+  readonly interactionPending?: boolean;
   readonly hello: ReadonlyFacts<Hello> | null;
   readonly state: ReadonlyFacts<State> | null;
   readonly pose: ReadonlyFacts<Pose> | null;
   readonly navigationMap: NavigationMapSnapshot | null;
   readonly nav_goal: ReadonlyFacts<NavGoal> | null;
-  readonly nav_preview?: ReadonlyFacts<NavGoal> | null;
   readonly manipulation?: ReadonlyFacts<ManipulationState> | null;
   readonly manipulationError?: string | null;
   readonly lidar: ReadonlyFacts<Lidar> | null;
   readonly capabilities: ReadonlyFacts<Capabilities> | null;
   readonly nav: ReadonlyFacts<NavState> | null;
+  readonly agentDelivery?: "queued" | "rejected" | "accepted" | null;
   readonly agentMessage: string | null;
   readonly agentMessageRevision: number;
+  readonly agentDeliveryRevision?: number;
+  readonly agentDeliveryMessageRevision?: number;
+  readonly agentIdleRevision?: number;
+  readonly agentDeliveryIdleRevision?: number;
   readonly lastError: string | null;
   readonly robotTelemetry?: "waiting" | "available" | "unavailable";
   readonly localizationNotice?: string | null;
@@ -247,8 +250,14 @@ export class ARModuleSession {
   private mapSubscriptionSerial = 0;
   private mapViewport: { id: string; sequence: number; center?: readonly [number, number]; radiusM: number; dirty: boolean; nextAt: number } | null = null;
   private manipulation: ManipulationState | null = null;
+  private agentDelivery: ARModuleSessionState["agentDelivery"] = null;
   private agentMessage: string | null = null;
   private agentMessageRevision = 0;
+  private agentDeliveryRevision = 0;
+  private agentDeliveryMessageRevision = 0;
+  private interactionPending = false;
+  private agentIdleRevision = 0;
+  private agentDeliveryIdleRevision = 0;
   private lastError: string | null = null;
   private localizationNoticeUntil = 0;
   private robotTelemetry: "waiting" | "available" | "unavailable" = "waiting";
@@ -256,21 +265,20 @@ export class ARModuleSession {
   private manipulationError: string | null = null;
   private helloDeadline: number | null = null;
   private reconnectAt: number | null = null;
+  private bulkReconnectAt: number | null = null;
   private pendingHelloTs: number | null = null;
   private closing = false;
   private alignmentRequired = false;
   private retainedOrigin: { reference: string; origin: ReadonlyFacts<ClientTrackingOrigin> } | null = null;
   private readonly localizationSubmission = new LocalizationSubmission();
-  private captureEpisodeId: string | null = null;
+  private captureEpisode: { id: string; purpose: LocalizationStatus["scope"] } | null = null;
   private captureId: string | null = null;
   private readonly bulk: BulkTransfer;
   private readonly assetReplies: DeferredAssetReplies;
   private readonly clientName?: () => string;
   private reportWindow = { at: 0, count: 0 };
   private speechSerial = 0;
-  private pendingSpeech: { id: string; data: Uint8Array; mime: string; started: boolean; deadline: number;
-    progress?: (status: "preparing" | "transcribing") => void;
-    resolve: (text: string) => void; reject: (error: Error) => void } | null = null;
+  private pendingSpeech: { id: string; startupDeadline: number; commits: number[]; receive: (result: SpeechTranscriptionResult) => void } | null = null;
 
   constructor(deps: ARModuleSessionDependencies) {
     this.clientName = deps.clientName;
@@ -278,7 +286,7 @@ export class ARModuleSession {
       clientId: () => this.hello?.client_id ?? null, now: () => deps.clock.now(), send: text => this.sendText(text) }, deps.clientTrackingOriginStore);
     this.collaboration = new CollaborationController({ ready: () => this.phase === "ready",
       clientId: () => this.hello?.client_id ?? null, now: () => deps.clock.now(), send: text => this.sendText(text) });
-    this.bulk = new BulkTransfer(deps.clock, () => this.bulkChanged(), (data, sourceGeneration) => this.applyLidar(data, sourceGeneration), reason => this.fail(reason),
+    this.bulk = new BulkTransfer(deps.clock, () => this.bulkChanged(), (data, sourceGeneration) => this.applyLidar(data, sourceGeneration), () => this.bulkFailed(),
       snapshot => { this.navigationMap = snapshot; this.emitView(); },
       header => this.acceptsNavigationMap(header),
       error => this.reportDecodeError(error, "Navigation map snapshot", "navigation_map"));
@@ -333,18 +341,15 @@ export class ARModuleSession {
     if (pendingCancel && this.clock.now() >= pendingCancel.deadline) pendingCancel.reject(new Error("Navigation cancellation timed out"));
     const frameStart = this.clock.now();
     this.control.pump(frameStart, .002);
-    this.bulk.tick();
+    if (this.bulkReconnectAt !== null && this.clock.now() >= this.bulkReconnectAt) this.connectBulk();
+    this.bulk.tick(this.pendingSpeech !== null);
     this.sendMapViewport();
     this.control.flushStreams();
     this.assetReplies.tick(frameStart);
     this.collaboration.tick();
     const now = this.clock.now();
     const speech = this.pendingSpeech;
-    if (speech && now >= speech.deadline) this.cancelSpeechTranscription("Transcription timed out. Try recording again.");
-    else if (speech && !speech.started && !this.bulk.uploading && this.bulk.diagnostics().ready) {
-      try { this.bulk.uploadSpeech(speech.data, speech.id, speech.mime); speech.started = true; }
-      catch (error) { this.cancelSpeechTranscription(errorMessage(error)); }
-    }
+    if (speech && now >= Math.min(speech.startupDeadline, speech.commits[0] ?? Infinity)) this.cancelSpeechTranscription("Speech connection timed out.");
     if (this.phase === "awaiting_hello" && this.helloDeadline !== null && now >= this.helloDeadline) {
       this.fail("hello timeout");
       return;
@@ -442,7 +447,7 @@ export class ARModuleSession {
       throw new Error("send requires a ready session");
     }
     if (!this.captureId) throw new Error("Localization upload requires a current capture request");
-    this.bulk.uploadLocalization(data, this.captureId); this.bulk.tick();
+    this.bulk.uploadLocalization(data, this.captureId); this.bulk.tick(this.pendingSpeech !== null);
   }
 
   submitLocalizationObservations(
@@ -475,26 +480,46 @@ export class ARModuleSession {
     this.localizationSubmission.cancel();
   }
 
-  /** Audio produces a draft transcript; it never submits an agent instruction. */
-  transcribeSpeech(data: Uint8Array, mimeType: string, progress?: (status: "preparing" | "transcribing") => void): { result: Promise<string>; cancel: () => void } {
+  replyAudio(text: string): Promise<Float32Array> { return this.bulk.replyAudio(text); }
+  cancelReplyAudio(): void { this.bulk.cancelReplyAudio(); }
+
+  openSpeech(receive: (result: SpeechTranscriptionResult) => void) {
     requireCapability(this, "agent");
-    if (this.hello?.speech_transcription !== true) throw new Error("This server does not support browser dictation");
-    if (this.pendingSpeech) throw new Error("Transcription is already pending");
-    if (data.byteLength < 6 || data.byteLength > 2097152) throw new Error("Recording exceeds the 2 MiB limit");
-    if (!/^(audio\/(webm|ogg|mp4|wav))(;codecs=[a-zA-Z0-9., -]+)?$/.test(mimeType)) throw new Error("Unsupported recording format");
-    const id = `speech-${++this.speechSerial}`;
-    const result = new Promise<string>((resolve, reject) => {
-      this.pendingSpeech = { id, data, mime: mimeType, started: false, deadline: this.clock.now() + 240, progress, resolve, reject };
-    });
-    return { result, cancel: () => { if (this.pendingSpeech?.id === id) this.cancelSpeechTranscription("Recording cancelled"); } };
+    if (!this.hello?.speech_transcription) {
+      throw new Error(this.hello?.speech_transcription_reason ?? "OpenAI transcription unavailable");
+    }
+    if (this.pendingSpeech) throw new Error("A microphone stream is already open");
+    const id = "speech-" + ++this.speechSerial;
+    this.pendingSpeech = { id, startupDeadline: this.clock.now() + 15, commits: [], receive };
+    try {
+      this.bulk.speech("speech_start", id);
+      if (this.pendingSpeech?.id !== id) throw new Error("Audio disconnected during startup");
+    } catch (error) {
+      if (this.pendingSpeech?.id === id) this.pendingSpeech = null;
+      throw error;
+    }
+    return {
+      append: (samples: Float32Array) => {
+        if (this.pendingSpeech?.id === id) this.bulk.microphone(samples);
+      },
+      commit: () => {
+        if (this.pendingSpeech?.id !== id) return;
+        this.pendingSpeech.commits.push(this.clock.now() + 10);
+        this.bulk.speech("speech_commit", id);
+      },
+      cancel: () => {
+        if (this.pendingSpeech?.id === id) this.cancelSpeechTranscription();
+      },
+    };
   }
 
-  private cancelSpeechTranscription(reason: string): void {
+  private cancelSpeechTranscription(reason?: string): void {
     const speech = this.pendingSpeech;
     this.pendingSpeech = null;
     if (!speech) return;
-    this.bulk.cancelSpeech(speech.id);
-    speech.reject(new Error(reason));
+    this.bulk.speech("speech_cancel", speech.id);
+    if (reason) speech.receive({ type: "speech_transcription_result", request_id: speech.id,
+      status: "rejected", message: reason });
   }
 
   setNavigationMapViewport(viewport: { center?: readonly [number, number]; radiusM: number } | null): void {
@@ -559,7 +584,7 @@ export class ARModuleSession {
   requestNavigationCancellation(): Promise<void> {
     requireNavigation(this, "nav_goal");
     const epoch = this.collaboration.raw()?.epoch;
-    const goal = this.collaboration.navigation().active_goal ?? this.view().nav_goal;
+    const goal = this.collaboration.navigationGoal();
     if (!epoch || !goal) return Promise.reject(new Error("No current navigation goal to cancel"));
     if (this.pendingNavigationCancellation) return Promise.reject(new Error("Navigation cancellation pending"));
     const requestId = `navigation-cancel-${++this.navigationCancellationSerial}`;
@@ -590,8 +615,8 @@ export class ARModuleSession {
     requireCapability(this, "estop");
     this.assetReplies.invalidate("manipulation_state");
     this.assetReplies.invalidate("interaction_state");
-    this.collaboration.cancel();
-    this.sendText(encodeEstopRequest());
+    try { this.collaboration.cancel(); }
+    finally { this.sendText(encodeEstopRequest()); }
   }
 
   requestResumeOperation(): void {
@@ -608,6 +633,7 @@ export class ARModuleSession {
   view(): ARModuleSessionState {
     return {
       interaction: this.collaboration.raw(),
+      ...(this.interactionPending ? { interactionPending: true } : {}),
       connection: this.phase,
       hasTrackingOrigin: this.clientTrackingOriginStore.hasTrackingOrigin,
       baseSighting: this.clientTrackingOriginStore.baseSighting,
@@ -617,14 +643,18 @@ export class ARModuleSession {
       state: this.state,
       pose: this.pose,
       navigationMap: this.navigationMap,
-      nav_goal: this.collaboration.navigation().active_goal,
-      nav_preview: this.collaboration.navigation().preview,
+      nav_goal: this.collaboration.navigationGoal(),
       manipulation: this.manipulation,
       manipulationError: this.manipulationError,
       lidar: this.lidar,
       capabilities: this.hello?.capabilities ?? null,
       nav: this.state?.nav ?? null,
       agentMessage: this.agentMessage,
+      agentDelivery: this.agentDelivery,
+      agentDeliveryRevision: this.agentDeliveryRevision,
+      agentDeliveryMessageRevision: this.agentDeliveryMessageRevision,
+      agentIdleRevision: this.agentIdleRevision,
+      agentDeliveryIdleRevision: this.agentDeliveryIdleRevision,
       robotTelemetry: this.robotTelemetry,
       localizationNotice: this.robotTelemetry === "unavailable"
         ? "Robot telemetry unavailable."
@@ -645,12 +675,12 @@ export class ARModuleSession {
 
   private dispatchText(line: string): void {
     let message: Exclude<Outbound, Lidar>;
-    let pendingRoutes: Readonly<{ preview?: boolean; active_goal?: boolean }> = {};
+    let pendingActiveRoute = false;
     try {
       const value = JSON.parse(line) as Record<string, unknown>;
       if (this.phase === "ready" && (["pose", "nav_goal", "interaction_state", "client_pose", "presence_state", "manipulation_state"].includes(String(value.type)) || value.type === "agent_skill" && value.name === "ar_place_marker") &&
           value.shared_frame_id !== this.hello?.shared_frame_id) return;
-      if (value.type === "interaction_state") {
+      if (value.type === "interaction_state" && !this.interactionPending) {
         const previous = this.collaboration.raw();
         if (previous && value.epoch === previous.epoch && Number(value.revision) <= previous.revision) return;
       }
@@ -660,9 +690,9 @@ export class ARModuleSession {
       if (retiredResult) {
         delete hydrated.value.pose; delete hydrated.value.sample_pose;
       }
-      pendingRoutes = hydrated.pendingRoutes;
+      pendingActiveRoute = hydrated.pendingActiveRoute;
       if (hydrated.unavailable && value.type === "manipulation_result") {
-        this.retireAssetReply(String(value.request_id ?? value.preview_id ?? value.type), value); return;
+        this.retireAssetReply(String(value.request_id ?? value.type), value); return;
       }
       if (hydrated.pending && value.type === "manipulation_result") {
         this.assetReplies.defer(value, hydrated.deadline, retiredResult); return;
@@ -670,7 +700,14 @@ export class ARModuleSession {
       message = decodeOutboundObject(hydrated.value);
       if (message.type === "interaction_state") {
         const previous = this.collaboration.raw();
-        if (previous && message.epoch === previous.epoch && message.revision <= previous.revision) return;
+        if (previous && message.epoch === previous.epoch && message.revision <= previous.revision) {
+          // A resumed peer can receive the same revision when no authority changed.
+          if (this.interactionPending && message.revision === previous.revision && message.mode === previous.mode) {
+            this.interactionPending = false;
+            this.emitView();
+          }
+          return;
+        }
       }
       if (hydrated.pending) this.assetReplies.defer(value, hydrated.deadline);
     } catch (error) {
@@ -705,8 +742,7 @@ export class ARModuleSession {
       this.pendingHelloTs = null;
       this.helloDeadline = null;
       this.phase = "ready";
-      const sibling = this.transport.createSibling(message.bulk_url);
-      this.bulk.connect(sibling, message); this.bulk.tick();
+      this.connectBulk();
       this.emitOutbound(message);
       this.emitView();
       return;
@@ -716,16 +752,31 @@ export class ARModuleSession {
       this.fail("unexpected hello after handshake");
       return;
     }
-    this.applyReadyMessage(message, false, pendingRoutes);
+    this.applyReadyMessage(message, false, pendingActiveRoute);
+  }
+
+  private connectBulk(): void {
+    this.bulkReconnectAt = null;
+    const hello = this.hello;
+    if (this.phase !== "ready" || !hello) return;
+    this.bulk.connect(() => this.transport.createSibling(hello.bulk_url), hello);
+  }
+
+  private bulkFailed(): void {
+    if (this.phase !== "ready") return;
+    this.bulkReconnectAt = this.clock.now() + Math.max(.25, this.reconnectDelayS);
+    this.cancelSpeechTranscription("Audio connection disconnected.");
+    this.lidar = null;
+    this.navigationMap = null;
+    if (this.mapViewport) this.mapViewport = { ...this.mapViewport,
+      id: `navigation-map-${++this.mapSubscriptionSerial}`, sequence: 0, dirty: true, nextAt: 0 };
+    this.emitView();
   }
 
   private bulkChanged(): void {
     const result = this.bulk.uploadResult();
-    if (result?.kind === "speech" && result.status === "rejected") {
-      this.cancelSpeechTranscription(`Audio upload rejected: ${result.code ?? "try again"}`);
-    }
     if (!this.bulk.uploading) {
-      if (result?.kind !== "speech") this.localizationSubmission.uploadSettled(this.clock.now(), result?.status === "accepted");
+      this.localizationSubmission.uploadSettled(this.clock.now(), result?.status === "accepted");
     }
     this.assetReplies.markDirty();
   }
@@ -757,7 +808,7 @@ export class ARModuleSession {
     this.emitView();
   }
 
-  private applyReadyMessage(message: Exclude<Outbound, Lidar | Hello>, completedAssets = false, pendingRoutes: Readonly<{ preview?: boolean; active_goal?: boolean }> = {}): void {
+  private applyReadyMessage(message: Exclude<Outbound, Lidar | Hello>, completedAssets = false, pendingActiveRoute = false): void {
     switch (message.type) {
       case "presence_state": this.presence.apply(message); return;
       case "manipulation_state":
@@ -768,7 +819,8 @@ export class ARModuleSession {
         break;
       case "manipulation_result": this.emitOutbound(message); return;
       case "interaction_state":
-        if (!(completedAssets ? this.collaboration.completeAssets(message) : this.collaboration.apply(message, pendingRoutes))) return;
+        if (!(completedAssets ? this.collaboration.completeAssets(message) : this.collaboration.apply(message, pendingActiveRoute))) return;
+        if (!completedAssets) this.interactionPending = false;
         break;
       case "interaction_result":
         this.collaboration.accept(message);
@@ -782,6 +834,7 @@ export class ARModuleSession {
           this.navigationMap = null;
           this.cancelPendingNavigationMapGoal();
         }
+        if (message.agent.idle) this.agentIdleRevision++;
         this.state = message;
         if (message.robot_link) {
           const { status, motion_ready } = message.robot_link;
@@ -808,7 +861,7 @@ export class ARModuleSession {
         const verifiedRebase = changed && !message.reset && message.rebase !== undefined &&
           previous?.shared_frame_id === message.rebase.previous_shared_frame_id;
         const keepSubmission = verifiedRebase && message.preserve_episode_id !== undefined &&
-          this.captureEpisodeId === message.preserve_episode_id;
+          this.captureEpisode?.id === message.preserve_episode_id;
         if (previous?.revision !== message.revision) {
           this.bulk.setFrameRevision(message.revision);
           if (this.pose?.frame_revision !== undefined && this.pose.frame_revision !== message.revision) this.pose = null;
@@ -817,7 +870,7 @@ export class ARModuleSession {
         if (changed || message.reset) {
           this.control.clear();
           if (!keepSubmission) {
-            this.cancelLocalizationSubmission(); this.captureId = this.captureEpisodeId = null;
+            this.cancelLocalizationSubmission(); this.captureId = this.captureEpisode = null;
           }
           this.assetReplies.discardSpatial(changed ? message.rebase : undefined); this.presence.reset();
           this.bulk.setSharedFrame(message.shared_frame_id);
@@ -835,11 +888,11 @@ export class ARModuleSession {
         if (message.odom_reference_id !== this.hello?.odom_reference_id) return;
         if (!this.clientTrackingOriginStore.acceptsContext(message)) return;
         if (message.episode_id !== undefined) {
-          if (message.episode_id !== this.captureEpisodeId) return;
+          if (message.episode_id !== this.captureEpisode?.id || message.scope !== this.captureEpisode.purpose) return;
           if (message.ts !== undefined && !this.localizationSubmission.accept(message.ts, this.clock.now())) return;
           if (message.base_sighting) this.clientTrackingOriginStore.recordBaseSighting(message.base_sighting);
           this.cancelLocalizationSubmission();
-          this.captureEpisodeId = null;
+          this.captureEpisode = null;
         }
         if (!this.state?.robot_link && message.scope === "robot" && message.episode_id === undefined) {
           if (message.reason === "robot_pose_available") this.robotTelemetry = "available";
@@ -863,11 +916,17 @@ export class ARModuleSession {
         break;
       case "localization_observations_request":
         this.cancelLocalizationSubmission();
-        this.captureEpisodeId = message.episode_id ?? null;
+        this.captureEpisode = message.episode_id && message.purpose ? { id: message.episode_id, purpose: message.purpose } : null;
         this.captureId = message.capture_id ?? null;
         this.emitOutbound(message);
         this.emitView();
         return;
+      case "agent_delivery":
+        this.agentDelivery = message.status;
+        this.agentDeliveryRevision++;
+        this.agentDeliveryMessageRevision = this.agentMessageRevision;
+        this.agentDeliveryIdleRevision = this.agentIdleRevision;
+        break;
       case "agent_message":
         this.agentMessage = message.text;
         this.agentMessageRevision++;
@@ -875,11 +934,15 @@ export class ARModuleSession {
       case "speech_transcription_result": {
         const speech = this.pendingSpeech;
         if (!speech || speech.id !== message.request_id) return;
-        if (message.status === "preparing" || message.status === "transcribing") { speech.progress?.(message.status); break; }
-        this.pendingSpeech = null;
-        if (message.status === "completed") speech.resolve(message.text ?? "");
-        else speech.reject(new Error(message.message ?? "Speech could not be transcribed. Try recording again."));
-        break;
+        if (this.clock.now() >= Math.min(speech.startupDeadline, speech.commits[0] ?? Infinity)) {
+          if (containsSpokenStop(message.text ?? "")) speech.receive({ ...message, status: "partial", text: "STOP" });
+          if (this.pendingSpeech === speech) this.cancelSpeechTranscription("Speech connection timed out.");
+          return;
+        }
+        if (message.status === "ready") speech.startupDeadline = Infinity;
+        if (message.status === "completed" && speech.commits.shift() === undefined) return;
+        speech.receive(message);
+        return;
       }
       case "agent_skill":
         this.emitOutbound(message);
@@ -959,14 +1022,16 @@ export class ARModuleSession {
     this.presence.reset();
     this.captureId = null;
     this.assetReplies.reset();
+    this.bulkReconnectAt = null;
     this.bulk.reset();
     this.navigationMap = null;
     if (this.mapViewport) this.mapViewport = { ...this.mapViewport,
       id: `navigation-map-${++this.mapSubscriptionSerial}`, sequence: 0, dirty: true, nextAt: 0 };
     this.collaboration.cancelPendingNavigationMapGoal(true, "Navigation map connection retired", false);
+    this.interactionPending = preserveInteraction && !!this.collaboration.raw();
     if (!preserveInteraction) this.collaboration.reset();
     if (!preserveInteraction) this.manipulation = null;
-    this.captureEpisodeId = null;
+    this.captureEpisode = null;
     this.localizationSubmission.reset();
     if (!preserveInteraction) this.hello = null;
     this.state = null;
@@ -975,6 +1040,7 @@ export class ARModuleSession {
     this.lidar = null;
     this.manipulationError = null;
     this.agentMessage = null;
+    this.agentDelivery = null;
     this.clientTrackingOriginStore.resetContext();
     this.framer = new TextFramer();
     this.decodeReports.clear();
@@ -1001,7 +1067,6 @@ export class ARModuleSession {
       listener(message);
     }
   }
-
 
 }
 

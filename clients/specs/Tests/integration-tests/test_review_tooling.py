@@ -21,7 +21,7 @@ import generate as shader_generator
 
 class ReviewEvidenceTests(unittest.TestCase):
     def test_native_work_runs_with_keep_awake(self) -> None:
-        with mock.patch.object(review, "arguments", return_value=mock.Mock(prepare_only=False)), \
+        with mock.patch.object(review, "arguments", return_value=review.ReviewOptions()), \
              mock.patch.object(review, "_run", return_value=0) as run, \
              mock.patch.object(review, "KeepAwake") as awake:
             self.assertEqual(review.main(), 0)
@@ -41,6 +41,15 @@ class ReviewEvidenceTests(unittest.TestCase):
                 self.assertTrue(awake.lstrip().startswith(
                     "if (!integrationTestsEnabled(this.getSceneObject())) return;"))
         self.assertIn("autoRun = true", review.script_attach_code(Path("/tmp/review"), 5))
+
+    def test_harness_only_replaces_the_owned_scenario(self) -> None:
+        code = review.script_attach_code(Path("/tmp/review"), 5)
+        self.assertNotIn(".destroy()", code)
+        self.assertIn("hosts.length !== 1", code)
+        self.assertIn("Scripts/Integration Test Harness.ts", code)
+        self.assertIn("Review/ReviewScenario.ts", code)
+        self.assertLess(code.index("Unexpected integration harness"), code.index("removeComponentAt("))
+        self.assertIn("components[1].scriptAsset?.fileMeta.sourcePath", code)
 
     def test_disposable_harness_includes_shared_host_with_rebased_production_import(self) -> None:
         from native_project import prepare_harness
@@ -112,16 +121,15 @@ class ReviewEvidenceTests(unittest.TestCase):
         ]
         self.assertEqual(review.runtime_error_lines("\n".join(lines)), lines[:2])
 
-    def test_default_artifacts_and_disposable_projects_use_root_review_data(self) -> None:
+    def test_review_uses_only_the_production_project(self) -> None:
         with mock.patch.object(sys, "argv", ["review.py"]):
             args = review.arguments()
+        self.assertEqual(args.source, review.SPECS_ROOT)
         self.assertEqual(args.output_root, review.REPO_ROOT / "Review Data/specs")
-        self.assertEqual(args.work_root, review.REPO_ROOT / "Review Data/specs-work")
-        with mock.patch.object(sys, "argv", ["review.py", "--output-root", "/tmp/custom evidence",
-                                            "--work-root", "/tmp/custom project"]):
-            args = review.arguments()
-        self.assertEqual(args.output_root, Path("/tmp/custom evidence").resolve())
-        self.assertEqual(args.work_root, Path("/tmp/custom project").resolve())
+        for option in ("--source", "--work-root", "--prepare-only", "--prepared-project", "--keep-open"):
+            with self.subTest(option=option), mock.patch.object(sys, "argv", ["review.py", option, "/tmp/copy"]), mock.patch("sys.stderr"):
+                with self.assertRaises(SystemExit):
+                    review.arguments()
 
     def test_native_still_is_saved_beside_the_video(self) -> None:
         class NativeMcp:
@@ -215,7 +223,7 @@ class ReviewEvidenceTests(unittest.TestCase):
         with self.assertRaises(review.ReviewError):
             review.checkpoint({"name": "missing-timestamp"}, 1000)
 
-    def test_copy_keeps_scene_verbatim_and_excludes_local_caches(self) -> None:
+    def test_prepare_harness_preserves_production_scene_and_cache(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "production"
@@ -231,19 +239,14 @@ class ReviewEvidenceTests(unittest.TestCase):
                 'import type { ReviewScenario } from "./IntegrationScenario";\n'
                 'import { X } from "../../Assets/Scripts/X";')
             (root / "CameraFixture.png").write_bytes(b"fixture-texture")
-            target = root / "disposable"
-            project = review.copy_project(source, target, harness)
-            self.assertEqual(project.name, "example.esproj")
-            self.assertEqual((target / "Assets/Scene.scene").read_bytes(), b"native scene: untouched")
-            self.assertFalse((target / "Cache").exists())
-            self.assertIn('"../Scripts/X"', (target / "Assets/Review/ReviewScenario.ts").read_text())
-            helper = (target / "Assets/Review/IntegrationGoldenCases.ts").read_text()
+            review.prepare_harness(source, harness)
+            self.assertEqual((source / "Assets/Scene.scene").read_bytes(), b"native scene: untouched")
+            self.assertEqual((source / "Cache/local").read_text(), "not portable")
+            self.assertIn('"../Scripts/X"', (source / "Assets/Review/ReviewScenario.ts").read_text())
+            helper = (source / "Assets/Review/IntegrationGoldenCases.ts").read_text()
             self.assertIn('"./ReviewScenario"', helper)
             self.assertIn('"../Scripts/X"', helper)
-            self.assertEqual((target / "Assets/Review/CameraFixture.png").read_bytes(), b"fixture-texture")
-            self.assertFalse((source / "Assets/Review").exists())
-            with self.assertRaises(review.ReviewError):
-                review.copy_project(source, target, harness)
+            self.assertEqual((source / "Assets/Review/CameraFixture.png").read_bytes(), b"fixture-texture")
 
     def test_video_assembly_ignores_older_failed_runs(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -286,25 +289,45 @@ class MediaRetentionTests(unittest.TestCase):
 
 
 class ReviewLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_production_cleanup_requires_saved_harness(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixtures = root / "Assets/Review"
+            fixtures.mkdir(parents=True)
+            marker = root / ".specs-review.json"
+            marker.touch()
+            args = review.ReviewOptions(mcp_config=root / "config")
+            context = review.ReviewContext.create(args, root, root)
+            with mock.patch.object(review, "LensMcp") as client:
+                editor = client.return_value.__aenter__.return_value.editor
+                editor.return_value = {"changed": False}
+                with self.assertRaisesRegex(review.ReviewError, "retained"):
+                    await review.restore_harness(context)
+                self.assertTrue(fixtures.exists() and marker.exists())
+                editor.return_value = {"autoRun": False}
+                await review.restore_harness(context)
+                self.assertFalse(fixtures.exists() or marker.exists())
+
     async def test_focus_abort_skips_source_restoration_and_requires_authorization(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
             (output / "focus-budget.aborted").write_text("focus lost")
-            args = review.ReviewOptions(keep_open=False, mcp_config=output / "unused")
-            with mock.patch.object(review, "run_review", new_callable=mock.AsyncMock,
+            args = review.ReviewOptions(mcp_config=output / "unused")
+            with mock.patch.object(review, "restore_harness", new_callable=mock.AsyncMock), mock.patch.object(review, "run_review", new_callable=mock.AsyncMock,
                                    side_effect=review.ReviewError("recorder failed")), \
                     mock.patch.object(review, "restore_source_project", new_callable=mock.AsyncMock) as restore, \
-                    mock.patch.object(review, "LensMcp", side_effect=RuntimeError("offline")):
+                    mock.patch.object(review, "LensMcp", side_effect=RuntimeError("offline")) as client:
                 with self.assertRaisesRegex(review.ReviewError, "recorder failed"):
                     await review.review_and_restore(review.ReviewContext.create(args, output, Path("workspace")))
             restore.assert_not_awaited()
+            client.assert_called_once_with(args.mcp_config, output / "pause")
             self.assertTrue(json.loads((output / "editor-restoration.json").read_text())["requiresUserAuthorization"])
 
     async def test_focused_probe_restores_source_and_cannot_pass_before_handoff(self) -> None:
-        args = review.ReviewOptions(keep_open=False, mcp_config=None, harness=Path("probe.ts"))
+        args = review.ReviewOptions(mcp_config=None, harness=Path("probe.ts"))
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
-            with mock.patch.object(review, "run_review", new_callable=mock.AsyncMock, return_value={"passed": True}), \
+            with mock.patch.object(review, "restore_harness", new_callable=mock.AsyncMock), mock.patch.object(review, "run_review", new_callable=mock.AsyncMock, return_value={"passed": True}), \
                     mock.patch.object(review, "restore_source_project", new_callable=mock.AsyncMock) as restore:
                 result = await review.review_and_restore(review.ReviewContext.create(args, output, Path("workspace")))
             self.assertTrue(result["scenarioPassed"])
@@ -313,31 +336,23 @@ class ReviewLifecycleTests(unittest.IsolatedAsyncioTestCase):
             restore.assert_awaited_once_with(review.ReviewContext.create(args, output, Path("workspace")))
 
     async def test_restores_source_after_a_failed_scenario(self) -> None:
-        args = review.ReviewOptions(keep_open=False, mcp_config=None)
-        with mock.patch.object(review, "run_review", new_callable=mock.AsyncMock, side_effect=review.ReviewError("scenario failed")), \
+        args = review.ReviewOptions(mcp_config=None)
+        with mock.patch.object(review, "restore_harness", new_callable=mock.AsyncMock), mock.patch.object(review, "run_review", new_callable=mock.AsyncMock, side_effect=review.ReviewError("scenario failed")), \
                 mock.patch.object(review, "restore_source_project", new_callable=mock.AsyncMock) as restore:
             with self.assertRaisesRegex(review.ReviewError, "scenario failed"):
                 await review.review_and_restore(review.ReviewContext.create(args, Path("output"), Path("workspace")))
         restore.assert_awaited_once()
 
-    async def test_only_leaves_fixtures_open_when_explicitly_requested(self) -> None:
-        args = review.ReviewOptions(keep_open=True, mcp_config=None)
-        with mock.patch.object(review, "run_review", new_callable=mock.AsyncMock, return_value={"passed": True}), \
-                mock.patch.object(review, "restore_source_project", new_callable=mock.AsyncMock) as restore:
-            await review.review_and_restore(review.ReviewContext.create(args, Path("output"), Path("workspace")))
-        restore.assert_not_awaited()
-
-
 class IntegrationHandoffTests(unittest.IsolatedAsyncioTestCase):
     async def test_result_stays_pending_during_source_restore(self) -> None:
-        args = review.ReviewOptions(keep_open=False, mcp_config=None, suite="all", harness=None)
+        args = review.ReviewOptions(mcp_config=None, suite="all", harness=None)
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
             async def restore(*_args):
                 result = json.loads((output / "results.json").read_text())
                 self.assertFalse(result["passed"])
                 self.assertEqual(result["sourceAuditState"], "pending")
-            with mock.patch.object(review, "run_review", new_callable=mock.AsyncMock, return_value={"passed": True}), \
+            with mock.patch.object(review, "restore_harness", new_callable=mock.AsyncMock), mock.patch.object(review, "run_review", new_callable=mock.AsyncMock, return_value={"passed": True}), \
                     mock.patch.object(review, "restore_source_project", side_effect=restore):
                 result = await review.review_and_restore(review.ReviewContext.create(args, output, Path("workspace")))
             self.assertTrue(result["scenarioPassed"])
@@ -507,7 +522,7 @@ class McpSdkContractTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(review.asyncio, "sleep", new_callable=mock.AsyncMock):
             await review.attach_scenario(Client(), Path("/disposable"), 5)
         self.assertEqual(len(codes), 3)
-        self.assertEqual(sum('createSceneObject("Integration Test Harness")' in code for code in codes), 1)
+        self.assertEqual(sum('host.addComponent("ScriptComponent")' in code for code in codes), 1)
         self.assertNotIn("project.save()", codes[0])
 
     async def test_supports_sdk_snake_case_model_and_json_aliases(self) -> None:
@@ -564,7 +579,7 @@ class ReviewStateTests(unittest.TestCase):
             options.suite = "golden"
         context = review.ReviewContext.create(options, Path("output"), Path("workspace"))
         context.provenance = {"publicationEligible": True}
-        child = context.for_pass("golden", Path("scenario.ts"), Path("project.esproj"), Path("output/golden"))
+        child = context.for_pass("golden", Path("scenario.ts"), Path("output/golden"))
         self.assertIs(child.provenance, context.provenance)
         self.assertEqual(child.focus_budget, context.focus_budget)
         self.assertEqual(child.options.harness, Path("scenario.ts"))

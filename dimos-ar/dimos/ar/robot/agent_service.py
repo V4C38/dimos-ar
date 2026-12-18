@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import replace
 import math
+import re
 import threading
 import time
 from typing import Any
@@ -10,6 +11,7 @@ from typing import Any
 from langchain_core.messages import AIMessage
 from langchain_core.messages.base import BaseMessage
 
+from dimos.agents.mcp.constants import TURN_FAILED_KEY
 from dimos.ar.numeric import finite_number
 from dimos.ar.spatial import (
     FrameSnapshot,
@@ -17,11 +19,11 @@ from dimos.ar.spatial import (
     transform_point,
     transform_pose,
 )
-from dimos.ar.websocket.protocol import ClientPose, encode_agent_message, encode_agent_skill
+from dimos.ar.websocket.protocol import ClientPose, encode_agent_skill
 
 CLIENT_POSE_STALE_S = 2.0
 MARKER_ID_MAX_LEN = 64
-
+DESTINATION_MARKER_ID = "destination"
 
 class ARAgentService:
     """Own agent context and map markers; expose native odom coordinates to tools."""
@@ -32,19 +34,25 @@ class ARAgentService:
         frames: Callable[[], FrameSnapshot],
         connection_count: Callable[[], int],
         broadcast: Callable[[str], None],
+        publish_reply: Callable[[str], None],
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._frames = frames
         self._connection_count = connection_count
         self._broadcast = broadcast
+        self._publish_reply = publish_reply
         self._clock = clock
         self._lock = threading.RLock()
         self._poses: dict[str, tuple[ClientPose, float]] = {}
         self._actor: str | None = None
         self._pose_actor: str | None = None
         self._turn_started = False
+        self._dispatched_at = 0.0
+        self._acknowledged_goal: float | None = None
+        self._context_retired = False
         self._markers: dict[str, dict[str, Any]] = {}
         self._idle = True
+        self._pending: tuple[str, str] | None = None
 
     @property
     def idle(self) -> bool:
@@ -86,16 +94,19 @@ class ARAgentService:
     @property
     def active_actor(self) -> str | None:
         with self._lock:
-            return self._actor
+            return None if self._context_retired else self._actor
 
     def begin_turn(self, client_id: str) -> bool:
         """Pin wearer context before publishing to the native shared agent."""
         with self._lock:
             if self._actor is not None or not self._idle:
                 return False
+            self._dispatched_at = self._clock()
+            self._acknowledged_goal = None
             self._actor = client_id
             self._pose_actor = client_id
             self._turn_started = False
+            self._context_retired = False
             self._idle = False
             return True
 
@@ -104,13 +115,55 @@ class ARAgentService:
         with self._lock:
             if self._actor == client_id and not self._turn_started:
                 self._actor = None
+                self._context_retired = True
                 self._idle = True
 
-    def disconnect(self, client_id: str) -> None:
-        # An active turn keeps its actor identity, never another wearer's pose.
-        # Native completion still owns its lifecycle; disconnect isn't cancellation.
+    def queue(self, client_id: str, text: str) -> bool:
+        with self._lock:
+            if self._actor != client_id or self._context_retired:
+                return False
+            self._pending = (client_id, text)
+            return True
+
+    def take_pending(self, client_id: str | None = None) -> tuple[str, str] | None:
+        with self._lock:
+            if client_id is not None and (not self._pending or self._pending[0] != client_id):
+                return None
+            pending, self._pending = self._pending, None
+            return pending
+
+    def queue_after_navigation(self, client_id: str, text: str) -> None:
+        """Hold a fresh prompt until the interrupted navigation lane is safe."""
+        with self._lock:
+            self._pending = (client_id, text)
+
+    def replace_pending(self, client_id: str, text: str) -> bool:
+        with self._lock:
+            if self._pending is None or self._pending[0] != client_id:
+                return False
+            self._pending = (client_id, text)
+            return True
+
+    def retire_context(self, client_id: str | None = None) -> tuple[str, str] | None:
+        """Invalidate wearer context while native completion still owns the busy state."""
+        with self._lock:
+            if client_id is None or self._pose_actor == client_id:
+                self._context_retired = True
+            return self.take_pending(client_id)
+
+    def finish_unstarted_turn_after_pause(self) -> bool:
+        """Release a retired dispatch that native pause removed from its queue."""
+        with self._lock:
+            if self._actor is None or self._turn_started or not self._context_retired:
+                return False
+            self._actor = None
+            self._idle = True
+            return True
+
+    def disconnect(self, client_id: str) -> tuple[str, str] | None:
         with self._lock:
             self._poses.pop(client_id, None)
+            return self.retire_context(client_id)
 
     def marker_snapshot(self) -> tuple[str, ...]:
         with self._lock:
@@ -130,6 +183,7 @@ class ARAgentService:
     def reset(self) -> None:
         with self._lock:
             self._poses.clear()
+            self.retire_context()
             self._markers.clear()
 
     def rebase_shared_frame(self, matrix: Matrix) -> None:
@@ -143,13 +197,43 @@ class ARAgentService:
                 marker.update(zip(("x", "y", "z"), position, strict=True))
                 marker["shared_frame_id"] = shared_frame_id
 
+    def navigation_started(self, goal_ts: float) -> None:
+        """Acknowledge one admitted native goal for the current wearer turn."""
+        with self._lock:
+            if (
+                self._actor is None
+                or not self._turn_started
+                or self._context_retired
+                or self._pending
+                or goal_ts < self._dispatched_at
+                or self._acknowledged_goal is not None
+            ):
+                return
+            self._acknowledged_goal = goal_ts
+            self._publish_reply("Navigation started.")
+
     def forward(self, message: BaseMessage) -> None:
         text = _textual_ai_message(message)
         if text is not None:
-            self._broadcast(encode_agent_message(text))
+            with self._lock:
+                if (
+                    self._pending
+                    or (self._acknowledged_goal is not None and text == "Navigation started.")
+                    or self._context_retired
+                    or (self._actor is not None and not self._turn_started)
+                ):
+                    return
+            sentences = re.split(r"(?<=[.!?\u3002\uff01\uff1f])\s+|(?<=[\u3002\uff01\uff1f])", text)
+            reply = " ".join(sentences[:2]).strip()
+            words = reply.split()
+            if len(words) > 30 or len(reply) > 240:
+                reply = " ".join(words[:30])[:239].rstrip(".,;: ") + "…"
+            self._publish_reply(reply)
 
     def _fresh_pose(self) -> ClientPose | None:
         with self._lock:
+            if self._context_retired and self._pose_actor is not None:
+                return None
             # Native background skills can enqueue another turn after LLM idle.
             # Keep their initiating wearer context until an explicit new turn.
             source = self._pose_actor
@@ -206,10 +290,17 @@ class ARAgentService:
                 return "unknown marker id"
         if self._connection_count() == 0:
             return "No AR client connected"
-        with self._lock:
-            self._markers.pop(marker_id, None)
-        self._broadcast(encode_agent_skill(name="ar_remove_marker", args={"id": marker_id}))
+        self._remove_marker(marker_id)
         return "ok"
+
+    def clear_destination(self) -> None:
+        self._remove_marker(DESTINATION_MARKER_ID)
+
+    def _remove_marker(self, marker_id: str) -> None:
+        with self._lock:
+            marker = self._markers.pop(marker_id, None)
+        if marker is not None:
+            self._broadcast(encode_agent_skill(name="ar_remove_marker", args={"id": marker_id}))
 
     def client_pose(self) -> str:
         """Return the admitted native-odom optical observation and viewing ray."""
@@ -229,23 +320,32 @@ class ARAgentService:
 def _textual_ai_message(msg: BaseMessage) -> str | None:
     if not isinstance(msg, AIMessage):
         return None
+    if TURN_FAILED_KEY in msg.additional_kwargs:
+        return "The agent turn failed."
+    if msg.tool_calls or msg.invalid_tool_calls or msg.additional_kwargs.get("tool_calls"):
+        return None
+    if msg.additional_kwargs.get("function_call"):
+        return None
     content = msg.content
     if isinstance(content, str):
         text = content.strip()
         return text or None
     if isinstance(content, list):
+        if any(isinstance(block, dict) and block.get("type") in {
+            "tool_call", "tool_call_chunk", "tool_use", "server_tool_call", "invalid_tool_call",
+        } for block in content):
+            return None
         parts: list[str] = []
         for block in content:
             if isinstance(block, str) and block.strip():
                 parts.append(block.strip())
             elif isinstance(block, dict) and block.get("type") == "text":
-                text = str(block.get("text", "")).strip()
-                if text:
-                    parts.append(text)
+                value = block.get("text")
+                if isinstance(value, str) and value.strip():
+                    parts.append(value.strip())
         joined = "\n".join(parts).strip()
         return joined or None
     return None
-
 
 def _finite_number(value: object, name: str) -> str | None:
     try:
@@ -253,7 +353,6 @@ def _finite_number(value: object, name: str) -> str | None:
     except ValueError:
         return f"{name} must be a finite number"
     return None
-
 
 def _validate_marker_id(marker_id: object) -> tuple[str, str | None]:
     if not isinstance(marker_id, str):
@@ -274,7 +373,6 @@ def _validate_ar_place_marker(x: object, y: object, z: object, title: object) ->
     if not isinstance(title, str):
         return "title must be a string"
     return None
-
 
 def _look_dir_optical_z(
     orientation: tuple[float, float, float, float],

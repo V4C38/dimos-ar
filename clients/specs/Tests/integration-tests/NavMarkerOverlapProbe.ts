@@ -73,7 +73,7 @@ export class ReviewScenario extends BaseScriptComponent {
       for (const line of text.trim().split("\n")) {
         const message = JSON.parse(line); this.sent.push(message);
         if (this.peer.command(message)) continue;
-        if (message.type === "nav_goal_request" && !message.preview) {
+        if (message.type === "nav_goal_request") {
           if (!this.peer.authorizes(message)) throw new Error("Unfenced native overlap navigation");
           this.pendingGoal = message;
         }
@@ -92,7 +92,7 @@ export class ReviewScenario extends BaseScriptComponent {
         manipulation: { available: false, reason: "No arm" },
         object_detection: { available: false, reason: "No detector" },
         lidar: available, localization: available, estop: available, agent: available,
-        navigation: { ...available, nav_goal: { ...available, preview: true }, nav_joystick: { available: false, reason: "Hands" }, nav_map: { available: false, reason: "Map unavailable" } } } });
+        navigation: { ...available, nav_goal: { ...available }, nav_joystick: { available: false, reason: "Hands" }, nav_map: { available: false, reason: "Map unavailable" } } } });
     this.peer.reset();
     this.wire({ type: "state", server: { connected_clients: 1 },
       lidar: { enabled: false, min_height_m: -10, max_height_m: 10, max_range_m: 5 },
@@ -187,7 +187,7 @@ export class ReviewScenario extends BaseScriptComponent {
       this.selected!.interactable.onTriggerStart.add(() => this.markerPresses++);
       input.start(this.selected!.interactable); this.scene("drag-marker-inside-robot-box");
     } else if (this.phase === 3) {
-      this.check("unselected-drag-sends-navigation-goals", this.sent.some(row => row.type === "nav_goal_request" && !row.preview));
+      this.check("unselected-drag-sends-navigation-goals", this.sent.some(row => row.type === "nav_goal_request"));
       this.check("marker-moved-inside-box", root.navigationController.currentPose().position.distance(this.initial) > 5);
       this.check("marker-press-did-not-select-robot", this.markerPresses === 1 && !root.selection.isSelected());
       this.check("drag-detaches-hover-link", !root.navigationController.isMarkerAttachedToRobot() &&

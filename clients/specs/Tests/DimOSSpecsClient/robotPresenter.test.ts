@@ -88,7 +88,7 @@ describe("robot state survives pose presentation and voice activity", () => {
   ] as const)("preserves %s through localized updates and labels a private sighting", (label, asrRunning, ttsPlaying, idle, navState, execution) => {
     const presenter = new RobotPresenter();
     const text = { text: "", textFill: { color: null } };
-    const worldVisuals = { labels: vi.fn((_title: string, status: string) => { text.text = status; }), setRobot: vi.fn(), reset: vi.fn(), setPickingEnabled: vi.fn() };
+    const worldVisuals = { labels: vi.fn((_title: string, status: string, _detail: string, _tone: string, _marker: unknown) => { text.text = status; }), setRobot: vi.fn(), reset: vi.fn(), setPickingEnabled: vi.fn() };
     const root = { enabled: true };
     const transform = {
       setWorldPosition: vi.fn(), setWorldRotation: vi.fn(),
@@ -110,7 +110,8 @@ describe("robot state survives pose presentation and voice activity", () => {
     } as unknown as ARModuleSessionState;
     const debugEnabled = false;
     const ctx = { debugEnabled };
-    presenter.refreshLabels(debugEnabled, view, { asrRunning, ttsPlaying });
+    presenter.refreshLabels(debugEnabled, view, ttsPlaying ? "Agent responding" : asrRunning ? "Agent listening" : null);
+    expect(worldVisuals.labels.mock.lastCall?.[4]).toBe(ttsPlaying ? "Agent responding" : asrRunning ? "Agent listening" : null);
     for (let i = 0; i < 3; i++) {
       presenter.apply({
         mode: "localizedOdom", robot: GO2, view,
@@ -123,8 +124,10 @@ describe("robot state survives pose presentation and voice activity", () => {
     presenter.apply({ mode: "lastSeen", robot: GO2, sighting: {
       position: [1, 2, 3], orientation: [0, 0, 0, 1], ts: 2, tracking_reference_id: "fixture-tracking",
     } }, ctx);
-    presenter.refreshLabels(debugEnabled, view, { asrRunning, ttsPlaying });
-    expect(text.text).toBe("Last seen");
+    presenter.refreshLabels(debugEnabled, view, ttsPlaying ? "Agent responding" : asrRunning ? "Agent listening" : null);
+    expect(worldVisuals.labels.mock.lastCall?.[4]).toBe(ttsPlaying ? "Agent responding" : asrRunning ? "Agent listening" : null);
+    expect(text.text).toBe(label);
+    expect(worldVisuals.labels.mock.calls.at(-1)?.[2]).toBe("Last seen");
     expect(worldVisuals.setPickingEnabled).toHaveBeenCalledWith(false);
     expect(presenter.rawFloorPose()).toBeNull();
   });

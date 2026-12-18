@@ -41,7 +41,7 @@ it("places the menu beside the source for hands and controllers", () => {
       anchor.attach(source, position, eye, new THREE.Quaternion(), panel);
       anchor.update(position, eye, panel, 1);
       expect(panel.position.x - position.x).toBeCloseTo(handedness === "left" ? 0.24 : -0.24);
-      expect(panel.position.y - position.y).toBeCloseTo(0.04);
+      expect(panel.position.y - position.y).toBeCloseTo(hand ? 0.09 : 0.04);
       expect(panel.position.z - position.z).toBeCloseTo(-0.18);
     }
   }
@@ -60,6 +60,21 @@ it("uses wrist position rather than wrist rotation and retains resize offsets", 
   const fixed = panel.position.clone();
   anchor.update(position, eye, panel, 1, new THREE.Quaternion().setFromEuler(new THREE.Euler(0.8, -1.2, 0.5)));
   expect(panel.position.distanceTo(fixed)).toBeLessThan(1e-6);
+});
+
+it("raises the wrist anchor along world up under a rotated scene parent", () => {
+  const anchor = new MenuAnchorController(), parent = new THREE.Group(), panel = new THREE.Group();
+  parent.rotation.z = Math.PI / 2;
+  parent.position.set(1, 0.2, 0);
+  parent.add(panel);
+  const source = { handedness: "left", hand: {} } as unknown as XRInputSource;
+  const wrist = new THREE.Vector3(0, 1, -0.5), eye = new THREE.Vector3(0, 1.6, 0);
+  anchor.attach(source, wrist, eye, new THREE.Quaternion(), panel);
+  anchor.update(wrist, eye, panel, 1);
+  const world = panel.getWorldPosition(new THREE.Vector3());
+  expect(world.x).toBeCloseTo(0.24);
+  expect(world.y).toBeCloseTo(1.09);
+  expect(world.z).toBeCloseTo(-0.68);
 });
 
 it.each(["left", "right"] as const)("rotates the %s controller anchor only horizontally", handedness => {

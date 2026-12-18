@@ -376,10 +376,17 @@ class RetryableGo2Connection(native.GO2Connection):  # type: ignore[misc]
                 subscriptions.dispose()
                 if peer.last_odometry is not None:
                     self._publish_peer_online(False)
+                    if healthy:
+                        # Inspect the transport before retire() closes it locally.
+                        logger.info(
+                            "Go2 disconnected",
+                            peer_state=getattr(peer.conn.pc, "connectionState", None),
+                            channel_state=getattr(peer.conn.datachannel.channel, "readyState", None),
+                            odometry_gap_s=live_time() - peer.last_odometry,
+                        )
                 await peer.retire()
 
             if healthy:
-                logger.info("Go2 disconnected")
                 outage = live_time()
                 attempts = 0
                 busy_reported = False

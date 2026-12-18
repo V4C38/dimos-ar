@@ -1,6 +1,6 @@
 import { Interactable } from "SpectaclesInteractionKit.lspkg/Components/Interaction/Interactable/Interactable";
 import { RoundButton } from "SpectaclesUIKit.lspkg/Scripts/Components/Button/RoundButton";
-import { NAVIGATION_CANCEL_STYLE, navigationCancelReveal } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/WorldPresentation";
+import { FLOOR_MARKER_STYLE, NAVIGATION_CANCEL_STYLE, navigationCancelReveal } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/WorldPresentation";
 import { findChildRecursive } from "../presentation/UIKit";
 import { WorldMeshRenderer,strokeMesh2D } from "../presentation/WorldMeshRenderer";
 import { yawRotationFromWorldRotation } from "../utilities/SpecsCoordinates";
@@ -141,7 +141,7 @@ export class NavGoalMarker extends BaseScriptComponent {
     return { center: [p.x, p.y + 1.5, p.z], radius: 21.44 };
   }
 
-  circleOpacity(): number { return this.worldVisuals?.circleOpacity() ?? 0.35; }
+  circleOpacity(): number { return this.worldVisuals?.circleOpacity() ?? FLOOR_MARKER_STYLE.idleOpacity; }
 
   get worldPosition(): vec3 {
     this.ensureReady();

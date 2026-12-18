@@ -7,13 +7,13 @@ function state(revision = 0): InteractionState { return {
   targets: [],
   motion_busy: false,
   following_tail: null,
-  type: "interaction_state", epoch: "robot", revision, mode: "manual", authority: null, preview: null, active_goal: null }; }
+  type: "interaction_state", epoch: "robot", revision, mode: "manual", authority: null, active_goal: null }; }
 function fixture() {
   const clock = { now: 0 }, messages: any[] = [];
   const core = new CollaborationController({ ready: () => true, clientId: () => "a", now: () => clock.now,
     send: text => messages.push(JSON.parse(text)) });
   core.apply(state());
-  const grant = (kind: "live" | "navigation_planning" | "joystick" = "live") => {
+  const grant = (kind: "live" | "joystick" = "live") => {
     expect(core.begin(kind, "hand", pose(0))).toBe(true);
     const request = messages[messages.length - 1];
     const next = state(1);
@@ -51,21 +51,6 @@ describe("robot replication", () => {
       status: "accepted", code: "acquired", lease_id: "late" });
     expect(messages[messages.length - 1]).toMatchObject({ action: "cancel", lease_id: "late" });
     expect(core.snapshot().pending).toBe(false);
-  });
-  it("retains selected navigation authority after release and continues renewal", () => {
-    const { core, clock, messages, grant } = fixture(); grant("navigation_planning");
-    core.release(pose(2)); clock.now = 0.2; core.tick();
-    expect(core.snapshot().ownsAuthority).toBe(true);
-    expect(messages.some(m => m.action === "renew")).toBe(true);
-    core.confirm(pose(3));
-    expect(messages[messages.length - 1]).toMatchObject({ action: "confirm", position: [3, 0, 0] });
-  });
-  it("handles a grant reply before its snapshot, including deferred planning release", () => {
-    const { core, messages } = fixture(); core.begin("navigation_planning", "hand", pose(0));
-    const request = messages[0]; core.release(pose(2));
-    core.accept({ type: "interaction_result", request_id: request.request_id, epoch: "robot", revision: 1,
-      status: "accepted", code: "acquired", lease_id: "lease" });
-    expect(messages[messages.length - 1]).toMatchObject({ action: "release", lease_id: "lease", position: [2, 0, 0] });
   });
   it("keeps a normal arm grant through delayed pre-grant release snapshots", () => {
     const { core, messages } = fixture();
@@ -287,12 +272,14 @@ describe("native navigation map confirmation", () => {
 
   it("keeps map acquisition exclusive and observes terminal acceptance", async () => {
     const { core, messages } = fixture();
+    expect(core.begin("navigation_planning", "world", pose(1))).toBe(false);
     const goal = core.submitNavigationMapGoal(target);
     const acquire = messages[0];
     expect(acquire).toMatchObject({ action: "acquire", kind: "navigation_planning", source_id: "navigation-map" });
     expect(acquire.position).toBeUndefined();
     expect(core.begin("navigation_planning", "world", pose(1))).toBe(false);
     core.update(pose(2));
+    expect(core.release(pose(2))).toBeNull();
     core.cancel(["navigation_planning"]);
     expect(messages).toHaveLength(1);
     core.accept({ type: "interaction_result", request_id: acquire.request_id, epoch: "robot", revision: 1,

@@ -22,6 +22,8 @@ if TYPE_CHECKING:
     from dimos.ar.websocket.protocol import NavigationMapRequest
 from uuid import uuid4
 
+from dimos.ar.websocket.voice import MAX_AUDIO_BYTES
+
 CHUNK_BYTES = 16_384
 BINARY_HEADER = struct.Struct("<4sII")
 BINARY_MAGIC = b"ARB2"
@@ -36,7 +38,6 @@ CONTROL_PRIORITY_GRACE_S = 0.05
 
 def dumps(value: object) -> str:
     return json.dumps(value, separators=(",", ":"), allow_nan=False)
-
 
 def _parts(metadata: dict[str, Any], arrays: dict[str, Iterable[Any]]) -> list[dict[str, Any]]:
     parts: list[dict[str, Any]] = []
@@ -65,7 +66,6 @@ class BulkAsset:
     ref: dict[str, str]
     records: tuple[str, ...]
     size: int
-
 
 class BulkAssetStore:
     def __init__(self) -> None:
@@ -128,7 +128,7 @@ class BulkAssetStore:
                 self._assets.move_to_end((kind, result.ref["id"], result.ref["revision"]))
             return result
 
-    def compact(self, payload: dict[str, Any], *, _slot: str | None = None) -> dict[str, Any]:
+    def compact(self, payload: dict[str, Any]) -> dict[str, Any]:
         body = dict(payload)
         model = body.get("model")
         if isinstance(model, dict):
@@ -146,29 +146,26 @@ class BulkAssetStore:
             del body["trajectory"]
         if "path_poses" in body:
             route = body
-            slot = _slot or ("preview" if body.get("preview") is True else "active_goal")
             with self._lock:
                 cached = self._route_identity.get(id(payload))
             if (cached is not None and cached[0] is payload
-                    and cached[1]["id"] == f"route:{slot}"
                     and self.get("route", cached[1]) is not None):
                 ref = cached[1]
             else:
                 revision = hashlib.sha256(dumps(route).encode()).hexdigest()
-                ref = self.put("route", f"route:{slot}", revision, route, pin_slot=slot)
+                ref = self.put("route", "route:active_goal", revision, route, pin_slot="active_goal")
                 with self._lock:
                     self._route_identity[id(payload)] = (payload, ref)
                     while len(self._route_identity) > 8:
                         self._route_identity.popitem(last=False)
             with self._lock:
-                self._pins[slot] = ("route", ref["id"], ref["revision"])
+                self._pins["active_goal"] = ("route", ref["id"], ref["revision"])
             body = {k: v for k, v in body.items() if k != "path_poses"}
             body["route_ref"] = dict(ref)
-        for field in ("preview", "active_goal"):
-            if isinstance(body.get(field), dict):
-                body[field] = self.compact(body[field], _slot=field)
+        active_goal = body.get("active_goal")
+        if isinstance(active_goal, dict):
+            body["active_goal"] = self.compact(active_goal)
         return body
-
 
 class TokenBucket:
     def __init__(self, rate: float, capacity: float) -> None:
@@ -185,15 +182,17 @@ class TokenBucket:
         self.tokens -= amount
         return True
 
-
 class BulkUpload:
-    def __init__(self, identity: int, size: int, capture_id: str | None = None) -> None:
+    def __init__(
+        self, identity: int, size: int, capture_id: str | None = None, *, ack_chunks: bool = False
+    ) -> None:
         if type(identity) is not int or not 0 <= identity < 2**32:
             raise ValueError("invalid bulk upload id")
         if type(size) is not int or not 6 <= size <= UPLOAD_MAX_BYTES:
             raise ValueError("invalid bulk upload size")
         self.identity, self.size = identity, size
         self.capture_id = capture_id
+        self.ack_chunks = ack_chunks
         self.data = bytearray()
         self.started = time.monotonic()
         self.last_progress = self.started
@@ -214,9 +213,9 @@ class BulkUpload:
 
 
 def binary_chunks(identity: int, payload: bytes) -> Iterable[bytes]:
-    for offset in range(0, len(payload), CHUNK_BYTES - BINARY_HEADER.size):
-        yield BINARY_HEADER.pack(BINARY_MAGIC, identity, offset) + payload[offset:offset + CHUNK_BYTES - 12]
-
+    chunk_size = CHUNK_BYTES - BINARY_HEADER.size
+    for offset in range(0, len(payload), chunk_size):
+        yield BINARY_HEADER.pack(BINARY_MAGIC, identity, offset) + payload[offset:offset + chunk_size]
 
 class BulkPeer:
     """One replaceable asset per identity and one pending sample per sensor kind."""
@@ -230,6 +229,8 @@ class BulkPeer:
         self._local = TokenBucket(BULK_BYTES_PER_SECOND, MAX_BULK_RECORD_BYTES)
         self._assets: OrderedDict[tuple[str, str], BulkAsset] = OrderedDict()
         self._latest: OrderedDict[tuple[str, str], str] = OrderedDict()
+        self._audio: tuple[int, bytes, Callable[[], bool]] | None = None
+        self._audio_generation = 0
         self._lidar: tuple[dict[str, Any], bytes] | None = None
         self.navigation_map_request: NavigationMapRequest | None = None
         self._navigation_map: tuple[dict[str, Any], bytes] | None = None
@@ -243,10 +244,11 @@ class BulkPeer:
         self._current_asset: tuple[str, str, str] | None = None
         self.uploading = False
         self.task: asyncio.Task[None] | None = None
+        self.reader: asyncio.Task[Any] | None = None
 
     @property
     def busy(self) -> bool:
-        return self._current or bool(self._assets) or self._lidar is not None or self._navigation_map is not None
+        return self._current or self._audio is not None or bool(self._assets) or self._lidar is not None or self._navigation_map is not None
 
     def enqueue(self, asset: BulkAsset) -> None:
         key = asset.kind, asset.ref["id"]
@@ -263,6 +265,42 @@ class BulkPeer:
         while len(self._assets) > 8:
             self._assets.popitem(last=False)
         self._wake.set()
+
+    def cancel_audio(self) -> None:
+        self._audio_generation += 1
+        self._audio = None
+
+    def audio(
+        self, request_id: int, data: bytes, current_reply: Callable[[], bool] = lambda: True
+    ) -> None:
+        if not isinstance(data, bytes) or len(data) > MAX_AUDIO_BYTES or len(data) % 2:
+            data = b""
+        self._audio = (request_id, data, current_reply)
+        self._wake.set()
+
+    async def _send_audio(
+        self, request_id: int, data: bytes, current_reply: Callable[[], bool]
+    ) -> None:
+        generation = self._audio_generation
+
+        def current_request() -> bool:
+            return self._audio_generation == generation
+
+        def current() -> bool:
+            return current_request() and current_reply()
+
+        header = {"request_id": request_id}
+        if data:
+            for record in self._binary_records("agent_audio", header, data):
+                if not current() or not await self._send(record, current):
+                    break
+            else:
+                return
+        if current_request():
+            # A zero-byte header also terminates a partially sent stale reply.
+            records = self._binary_records("agent_audio", header, b"")
+            for record in records:
+                await self._send(record, current_request)
 
     def lidar(
         self, data: bytes, *, shared_frame_id: str = "", source_generation: int | None = None,
@@ -309,18 +347,26 @@ class BulkPeer:
             self._navigation_map = (header, data)
             self._wake.set()
 
-    async def _send_binary(self, kind: str, header: dict[str, Any], payload: bytes) -> None:
+    def _binary_records(
+        self, kind: str, header: dict[str, Any], payload: bytes
+    ) -> Iterable[str | bytes]:
         self._serial = (self._serial + 1) % 2**32
-        await self._send(dumps({"type": "bulk_binary_begin", "kind": kind, "epoch": self.epoch,
-                               "id": self._serial, "total_bytes": len(payload), **header}) + "\n")
-        for chunk in binary_chunks(self._serial, payload):
-            await self._send(chunk)
+        serial = self._serial
+        yield dumps({"type": "bulk_binary_begin", "kind": kind, "epoch": self.epoch,
+                     "id": serial, "total_bytes": len(payload), **header}) + "\n"
+        yield from binary_chunks(serial, payload)
 
-    async def consume(self, size: int) -> None:
+    async def _send_binary(self, kind: str, header: dict[str, Any], payload: bytes) -> None:
+        for record in self._binary_records(kind, header, payload):
+            await self._send(record)
+
+    async def consume(
+        self, size: int, current: Callable[[], bool] | None = None
+    ) -> bool:
         if not 0 <= size <= min(MAX_BULK_RECORD_BYTES, self.budget.capacity):
             raise ValueError("bulk record exceeds the available burst capacity")
         priority_deadline = asyncio.get_running_loop().time() + CONTROL_PRIORITY_GRACE_S
-        while True:
+        while current is None or current():
             self._local.rate = BULK_BYTES_PER_SECOND / max(1, self._active())
             self.budget.take(0)
             self._local.take(0)
@@ -330,30 +376,48 @@ class BulkPeer:
                     and self._local.tokens >= size):
                 self.budget.take(size)
                 self._local.take(size)
-                break
+                return True
             await asyncio.sleep(0.005)
+        return False
 
-    async def _send(self, value: str | bytes) -> None:
+    async def _send(self, value: str | bytes, current: Callable[[], bool] | None = None) -> bool:
         size = len(value.encode()) if isinstance(value, str) else len(value)
-        await self.consume(size)
+        if not await self.consume(size, current):
+            return False
         async with asyncio.timeout(2):
             await self.websocket.send(value)
         await asyncio.sleep(0)
+        return True
+
+    async def _send_pending_audio(self) -> None:
+        if self._audio is not None:
+            audio, self._audio = self._audio, None
+            await self._send_audio(*audio)
+
+    async def _send_asset(self, key: tuple[str, str], asset: BulkAsset) -> None:
+        revision = asset.ref["revision"]
+        self._current_asset = (*key, revision)
+
+        def current() -> bool:
+            return self._latest.get(key) == revision
+
+        for record in asset.records:
+            await self._send_pending_audio()
+            if not current() or not await self._send(record, current):
+                break
 
     async def run(self) -> None:
         while True:
-            if not self._assets and self._lidar is None and self._navigation_map is None:
+            if self._audio is None and not self._assets and self._lidar is None and self._navigation_map is None:
                 self._wake.clear()
                 await self._wake.wait()
             self._current = True
             try:
-                if self._assets:
+                if self._audio is not None:
+                    await self._send_pending_audio()
+                elif self._assets:
                     key, asset = self._assets.popitem(last=False)
-                    self._current_asset = (*key, asset.ref["revision"])
-                    for record in asset.records:
-                        if self._latest.get(key) != asset.ref["revision"]:
-                            break
-                        await self._send(record)
+                    await self._send_asset(key, asset)
                 elif self._navigation_map is not None and (
                     self._lidar is None or self._last_sensor == "lidar"
                 ):

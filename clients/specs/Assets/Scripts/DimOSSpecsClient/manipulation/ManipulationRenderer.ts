@@ -1,3 +1,4 @@
+import type { AgentLabel } from "DimOSARClient.lspkg/Scripts/DimOSARClient/agent/AgentDraftSession";
 import type { ReadonlyFacts } from "DimOSARClient.lspkg/Scripts/DimOSARClient/ClientContracts";
 import type { ManipulationPose as MutableManipulationPose, ManipulationState as MutableManipulationState } from "DimOSARClient.lspkg/Scripts/DimOSARClient/manipulation/ManipulationTypes";
 import { ARM_VISUAL_STYLE, armTransformDifference, EndEffectorStatus, END_EFFECTOR_STATUS_STYLE, type EndEffectorStatusInput, endEffectorAction, manipulationButtonEnabled, manipulationMenuRows, ArmMeshFade, ArmOpacityCadence, ARM_VISUAL_STYLE as STYLE, armLinkPresentation, armLinkWeight, armShapeEdges, endEffectorAngles } from "DimOSARClient.lspkg/Scripts/DimOSARClient/manipulation/ManipulationPresentation";
@@ -18,9 +19,10 @@ import type { ManipulationInputCapture } from "DimOSARClient.lspkg/Scripts/DimOS
 import { composePose, linkPoses } from "DimOSARClient.lspkg/Scripts/DimOSARClient/manipulation/ModelKinematics";
 import { ARM_PANEL_STYLE, PanelHeightAnimation } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/ControlPanelPresentation";
 
-import { ROBOT_LABEL_STYLE, WORLD_DASH_STYLE } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/WorldPresentation";
+import { MarkerActionHover, ROBOT_LABEL_STYLE, WORLD_DASH_STYLE } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/WorldPresentation";
 import type { Vec3 } from "DimOSARClient.lspkg/Scripts/DimOSARClient/ClientContracts";
-import { COLOR_WHITE, SnapOS2Styles, createRobotLabelText, setButtonStyle, uiMaterialLayer, uprightFacingRotation } from "../presentation/UIKit";
+import { placeMarkerAction } from "../presentation/SpecsPanelPresentation";
+import { COLOR_WHITE, SnapOS2Styles, createRobotLabelText, createRobotAgentLabel, setButtonStyle, uiMaterialLayer, uprightFacingRotation } from "../presentation/UIKit";
 
 import { MarkerCorrectionRenderer } from "../presentation/MarkerCorrectionRenderer";
 
@@ -197,6 +199,7 @@ export class ManipulationRenderer {
   private readonly label: Text;
   private readonly nameLabel: Text;
   private readonly activityLabel: Text;
+  private readonly setAgentLabel: (label: AgentLabel | null) => void;
   private readonly sphere: WorldMeshRenderer;
   private readonly correction: MarkerCorrectionRenderer;
   localizationAvailable = false;
@@ -217,8 +220,7 @@ export class ManipulationRenderer {
   private modelRevision = "";
   private uploadedPath = "";
   private lastTime = 0;
-  private hoverUntil = 0;
-  private hoverProgress = 0;
+  private readonly markerActionHover = new MarkerActionHover();
   private controlsEnabled = false;
   private readonly meshFade = new ArmMeshFade();
   private readonly opacityCadence = new ArmOpacityCadence();
@@ -254,7 +256,7 @@ export class ManipulationRenderer {
     this.path = new AdaptiveStrokeRenderer(this.object, "ManipulationPath");
     this.base = this.node(this.object, "ArmBaseMarker");
     const orb = new WorldMeshRenderer(this.base, "ArmBaseDot");
-    orb.triangles(geometry.positions, geometry.indices, [0.8, 0.9, 1, 0.7], undefined, geometry.normals);
+    orb.triangles(geometry.positions, geometry.indices, [0.8, 0.9, 1, 0.8], undefined, geometry.normals);
     const baseCollider = this.base.createComponent("Physics.ColliderComponent") as ColliderComponent;
     baseCollider.shape = Shape.createSphereShape(); (baseCollider.shape as SphereShape).radius = 2.2;
     const baseHit = this.base.createComponent(Interactable.getTypeName()) as Interactable;
@@ -266,6 +268,7 @@ export class ManipulationRenderer {
     this.nameLabel = createRobotLabelText(labels, "ArmTitle", style.title.emM, style.title.xM, style.title.yM, style.title.widthM, true, COLOR_WHITE, 21);
     this.activityLabel = createRobotLabelText(labels, "ArmActivity", style.activity.emM, 0, style.activity.yM, style.activity.widthM, false, COLOR_WHITE, 22);
     this.label = createRobotLabelText(labels, "ArmMovementSpeed", style.detail.emM, 0, style.detail.yM, style.detail.widthM, false, new vec4(1, 1, 1, 0.5), 22);
+    this.setAgentLabel = createRobotAgentLabel(labels, this.label);
     this.controls = new ManipulationControlsView(this.object, core, () => this.controlsEnabled,
       (key, active) => { if (active) this.actionHover.add(key); else this.actionHover.delete(key); }, recalibrate);
     this.menuHeight.request(4 * ARM_PANEL_STYLE.rowM + ARM_PANEL_STYLE.paddingM + ARM_PANEL_STYLE.headerM, true);
@@ -305,12 +308,18 @@ export class ManipulationRenderer {
     origin: ClientTrackingOrigin | null;
     selected: boolean;
     enabled: boolean;
+    observe?: boolean;
+    agentLabel?: AgentLabel | null;
     now: number;
     camera: SceneObject;
     title: string;
   }): void {
-    const { state, origin, selected, enabled, now, camera, title } = input;
-    if(this.core.interaction.retainingFeedback && origin) {
+    const { state, origin, selected, enabled, observe, agentLabel, now, camera, title } = input;
+    this.setAgentLabel(agentLabel ?? null);
+    const interaction = this.core.interaction;
+    const intent = interaction.snapshot();
+    const speed = `Movement speed ${Math.round(interaction.speedScale * 100)}%`;
+    if (interaction.retainingFeedback && origin) {
       this.framePresenter.hold(now);
       this.controlsEnabled = false;
       for (const [key, button] of this.controls.buttons) button.button.inactive = key !== "estop" && key !== "stop";
@@ -319,12 +328,16 @@ export class ManipulationRenderer {
       this.correction.update(this.handle.enabled ? origin : null, now);
       this.warning.apply({ blocked: false, fresh: false, stopped: false, moving: false,
         rejection: null }, this.handle, camera, now);
-      this.activityLabel.text="No feedback"; return;
+      this.nameLabel.text = title;
+      this.activityLabel.text = intent.activity;
+      this.label.text = `${speed}\nNo feedback`;
+      return;
     }
     this.controlsEnabled = enabled;
-    this.object.enabled = !!origin && enabled;
+    const visible = !!origin && (enabled || observe === true);
+    this.object.enabled = visible;
     if (!this.object.enabled || !state?.available || !state.model || !origin) {
-      this.object.enabled = !!origin && enabled && this.modelRevision !== "";
+      this.object.enabled = visible && this.modelRevision !== "";
       this.framePresenter.reset();
       this.meshFade.reset(); this.measured.object.enabled = false;
       this.handle.enabled = false; this.controls.previewMenu.enabled = false; this.controls.gripper.sceneObject.enabled = false;
@@ -336,13 +349,14 @@ export class ManipulationRenderer {
       this.warning.apply({ blocked: false, fresh: false, stopped: false, moving: false,
         rejection: null }, this.handle, camera, now);
       this.controlsEnabled = false;
-      for (const [key, button] of this.controls.buttons) button.button.inactive = key === "estop" ? !(this.core.interaction.snapshot().canStop || this.core.interaction.snapshot().canResume) : key !== "stop" || !this.core.interaction.snapshot().canStop;
+      for (const [key, button] of this.controls.buttons) button.button.inactive = key === "estop" ? !(intent.canStop || intent.canResume) : key !== "stop" || !intent.canStop;
       this.controls.speed.enabled = false;
+      this.nameLabel.text = title;
+      this.activityLabel.text = intent.activity;
+      this.label.text = `${speed}\nNo feedback`;
       return;
     }
     const model = state.model;
-    const interaction = this.core.interaction;
-    const intent = interaction.snapshot();
     const dt = this.lastTime ? Math.max(0, Math.min(0.1, now - this.lastTime)) : 1 / 60;
     this.lastTime = now;
     const frame = this.framePresenter.sample({
@@ -464,19 +478,17 @@ export class ManipulationRenderer {
         debug(joint.name, composePose(root, rawPoses[joint.child]), observedValues[joint.name]);
     }
     this.handle.enabled = !!observed?.pose;
-    (this.handle.getComponent(Interactable.getTypeName()) as Interactable).enabled = intent.canManipulate;
+    (this.handle.getComponent(Interactable.getTypeName()) as Interactable).enabled = enabled && intent.canManipulate;
     this.measured.object.enabled = !!observed?.pose;
     if (observed?.pose && displayedPose) {
       this.place(this.handle, displayedPose, origin); this.place(this.measured.object, observed.pose, origin);
       const p = this.handle.getTransform().getWorldPosition();
-      if (this.handleHover.size || this.actionHover.size || this.capture.owner !== null) this.hoverUntil = now + 1;
-      this.hoverProgress += ((now < this.hoverUntil ? 1 : 0) - this.hoverProgress) * (1 - Math.exp(-14 * dt));
-      this.controls.gripper.sceneObject.enabled = markerAction.available && !state.stopped && (!intent.dragging || markerAction.allowDuringGrab) && this.hoverProgress > 0.01;
-      this.controls.gripper.sceneObject.getTransform().setLocalScale(new vec3(1, 1, 1).uniformScale(Math.max(0.01, this.hoverProgress)));
-      this.controls.gripper.sceneObject.getTransform().setWorldPosition(p.add(new vec3(0, -7, 0)));
-      this.controls.gripper.sceneObject.getTransform().setWorldRotation(uprightFacingRotation(this.controls.gripper.sceneObject.getTransform().getWorldPosition(), camera));
-      this.controls.previewMenu.enabled = selected && !intent.dragging && !state.stopped && this.hoverProgress > 0.01;
-      this.controls.previewMenu.getTransform().setLocalScale(new vec3(1,1,1).uniformScale(Math.max(0.01, this.hoverProgress)));
+      const hoverProgress = this.markerActionHover.tick(
+        this.handleHover.size > 0 || this.actionHover.size > 0 || this.capture.owner !== null, now, dt);
+      this.controls.gripper.sceneObject.enabled = enabled && markerAction.available && !state.stopped && (!intent.dragging || markerAction.allowDuringGrab) && hoverProgress > 0.01;
+      placeMarkerAction(this.controls.gripper.sceneObject, p, camera, hoverProgress, "below");
+      this.controls.previewMenu.enabled = enabled && selected && !intent.dragging && !state.stopped && hoverProgress > 0.01;
+      this.controls.previewMenu.getTransform().setLocalScale(new vec3(1,1,1).uniformScale(Math.max(0.01, hoverProgress)));
       this.controls.previewMenu.getTransform().setWorldPosition(p.add(new vec3(0, 7, 0)));
       this.controls.previewMenu.getTransform().setWorldRotation(uprightFacingRotation(this.controls.previewMenu.getTransform().getWorldPosition(), camera));
     }
@@ -489,8 +501,9 @@ export class ManipulationRenderer {
     this.controls.rescan.sceneObject.enabled = this.localizationAvailable;
     if(this.controls.scanIcon) this.controls.scanIcon.object.enabled = this.localizationAvailable;
     this.controls.rescan.button.inactive = intent.executing || intent.dragging || intent.resetting;
-    this.activityLabel.text = intent.activity + (model.visual_signature !== OPENYAM_MESH.signature ? " · Preview mesh unavailable" : "");
-    this.label.text = `Movement speed ${Math.round(interaction.speedScale * 100)}%`;
+    this.activityLabel.text = intent.activity;
+    this.label.text = [speed, !intent.fresh && !state.read_only ? "No feedback" : "",
+      model.visual_signature !== OPENYAM_MESH.signature ? "Preview mesh unavailable" : ""].filter(Boolean).join("\n");
     this.sphere.setColor([0.82, 0.82, 0.82, 1]);
     this.correction.update(this.handle.enabled ? origin : null, now);
 
@@ -499,10 +512,10 @@ export class ManipulationRenderer {
     if (this.controls.speed.currentValue !== speedValue) {
       this.controls.syncingSpeed = true; this.controls.speed.currentValue = speedValue; this.controls.syncingSpeed = false;
     }
-    this.controls.speed.enabled = intent.canManipulate;
+    this.controls.speed.enabled = enabled && intent.canManipulate;
     const rows = manipulationMenuRows();
     this.menuHeight.request((rows.length-1) * ARM_PANEL_STYLE.rowM + ARM_PANEL_STYLE.paddingM + ARM_PANEL_STYLE.headerM); this.menuHeight.tick(dt);
-    this.controls.panelPresenter.update(state.root_pose ? this.base : null, camera, this.menuHeight.height);
+    this.controls.panelPresenter.update(enabled && state.root_pose ? this.base : null, camera, this.menuHeight.height);
     const menuRows = rows.join(":");
     if (menuRows !== this.menuRows) rows.forEach(key => {
       const i = key === "stop" || key === "reset" ? 0 : key === "speed" ? 1 : 2;

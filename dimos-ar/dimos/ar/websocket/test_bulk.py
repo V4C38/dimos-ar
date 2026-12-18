@@ -3,11 +3,15 @@ from __future__ import annotations
 import asyncio
 from contextlib import AsyncExitStack
 import json
+import threading
 import time
+from unittest.mock import AsyncMock
 
 import pytest
 import websockets
 
+from dimos.ar.robot.capabilities import Capability, CapabilityName
+from dimos.ar.websocket import server as server_module
 from dimos.ar.websocket.bulk import (
     CHUNK_BYTES,
     BulkAssetStore,
@@ -21,6 +25,7 @@ from test_support.websocket import (
     TYPESCRIPT_LOCA_ONE,
     ServerHarness,
     _encode_localization_observations_frame,
+    _sample_hello,
     _send_hello_request,
 )
 
@@ -102,11 +107,11 @@ def test_maximum_trajectory_is_incremental_and_not_repeated_in_control() -> None
 def test_model_and_nested_routes_use_revision_references() -> None:
     store = BulkAssetStore()
     model = {"revision": "model-1", "root": "base", "links": [{"name": "base"}], "joints": []}
-    result = store.compact({"model": model, "preview": {"type": "nav_goal", "path_poses": [[1, 2, 3, 4]], "ts": 1}})
+    result = store.compact({"model": model, "active_goal": {"type": "nav_goal", "path_poses": [[1, 2, 3, 4]], "ts": 1}})
     assert "model" not in result
-    assert "path_poses" not in result["preview"]
+    assert "path_poses" not in result["active_goal"]
     assert store.get("model", result["model_ref"]) is not None
-    assert store.get("route", result["preview"]["route_ref"]) is not None
+    assert store.get("route", result["active_goal"]["route_ref"]) is not None
 
 
 def test_active_model_stays_fetchable_after_many_plans_and_routes() -> None:
@@ -120,14 +125,14 @@ def test_active_model_stays_fetchable_after_many_plans_and_routes() -> None:
     assert store.get("model", compact["model_ref"]) is not None
 
 
-def test_repromoted_cached_route_is_pinned_during_preview_churn() -> None:
+def test_repromoted_cached_route_is_pinned_during_asset_churn() -> None:
     store = BulkAssetStore()
     original = {"path_poses": [[0, 0, 0, 0]], "ts": 1}
     ref = store.compact(original)["route_ref"]
     store.compact({"path_poses": [[1, 1, 0, 0]], "ts": 2})
     store.compact(original)
     for index in range(50):
-        store.compact({"path_poses": [[index, 1, 0, 0]], "ts": index, "preview": True})
+        store.put("model", str(index), "1", {"links": [], "joints": []})
     assert store.get("route", ref) is not None
 
 
@@ -156,6 +161,234 @@ async def _attach(stack: AsyncExitStack, harness: ServerHarness, hello: dict):
     ready = json.loads(await asyncio.wait_for(bulk.recv(), 1))
     assert ready["epoch"] == hello["bulk_epoch"]
     return bulk
+
+
+@pytest.mark.asyncio
+async def test_bulk_peer_drops_superseded_audio_and_frames_invalid_pcm_as_unavailable() -> None:
+    sent: asyncio.Queue[str | bytes] = asyncio.Queue()
+
+    class Socket:
+        async def send(self, value: str | bytes) -> None:
+            await sent.put(value)
+            if isinstance(value, str) and json.loads(value)["request_id"] == 1:
+                peer.cancel_audio()
+                peer.audio(2, b"\x00")
+
+    peer = BulkPeer(Socket(), "epoch", TokenBucket(1_048_576, 65_536), lambda: 1, lambda: False)
+    peer.audio(1, b"\x00\x80" * CHUNK_BYTES)
+    task = asyncio.create_task(peer.run())
+    try:
+        first = json.loads(await asyncio.wait_for(sent.get(), 1))
+        assert first["request_id"] == 1 and first["total_bytes"] == 2 * CHUNK_BYTES
+        second = json.loads(await asyncio.wait_for(sent.get(), 1))
+        assert second["request_id"] == 2 and second["total_bytes"] == 0
+        assert sent.empty()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_reply_voice_preempts_an_in_progress_asset() -> None:
+    sent: asyncio.Queue[str | bytes] = asyncio.Queue()
+    store = BulkAssetStore()
+    ref = store.compact({"plan": _plan(200)})["plan_ref"]
+    asset = store.get("trajectory", ref)
+    assert asset is not None and len(asset.records) > 1
+
+    class Socket:
+        async def send(self, value: str | bytes) -> None:
+            await sent.put(value)
+            if value == asset.records[0]:
+                peer.audio(1, b"\\x00\\x80")
+
+    peer = BulkPeer(Socket(), store.epoch, TokenBucket(1_048_576, 65_536), lambda: 1, lambda: False)
+    peer.enqueue(asset)
+    task = asyncio.create_task(peer.run())
+    try:
+        assert await asyncio.wait_for(sent.get(), 1) == asset.records[0]
+        begin = json.loads(await asyncio.wait_for(sent.get(), 1))
+        assert begin["kind"] == "agent_audio"
+        assert isinstance(await asyncio.wait_for(sent.get(), 1), bytes)
+        assert await asyncio.wait_for(sent.get(), 1) == asset.records[1]
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_reply_voice_isolated_by_peer_and_fenced_by_latest_broadcast(monkeypatch) -> None:
+    h = ServerHarness()
+    h.start()
+    started = threading.Event()
+    release = asyncio.Event()
+
+    async def render(text: str) -> bytes:
+        if text == "First":
+            started.set()
+            await release.wait()
+        if text == "Failure":
+            raise RuntimeError("mock synthesis failure")
+        return b"\x00\x80" * CHUNK_BYTES
+
+    async def request(bulk, request_id, text):
+        await bulk.send(json.dumps({
+            "type": "agent_audio_request", "request_id": request_id, "text": text,
+        }))
+
+    try:
+        monkeypatch.setattr(h._server._voice, "audio", AsyncMock(side_effect=render))
+        async with AsyncExitStack() as stack:
+            controls, peers = [], []
+            for _ in range(2):
+                control = await stack.enter_async_context(
+                    websockets.connect(f"ws://127.0.0.1:{h.port}/ws")
+                )
+                controls.append(control)
+                peers.append(await _attach(stack, h, await _send_hello_request(control)))
+            for text in ("First", "Second", "Failure"):
+                h._server.schedule_agent_reply(text)
+                for control in controls:
+                    assert json.loads(await asyncio.wait_for(control.recv(), 1))["text"] == text
+                assert h._server._voice_revision == ("First", "Second", "Failure").index(text) + 1
+                if text == "First":
+                    await request(peers[0], 1, text)
+                    assert await asyncio.to_thread(started.wait, 1)
+                elif text == "Second":
+                    h.loop.call_soon_threadsafe(release.set)
+                    await request(peers[1], 2, text)
+                    stale = json.loads(await asyncio.wait_for(peers[0].recv(), 2))
+                    assert stale["request_id"] == 1 and stale["total_bytes"] == 0
+                    current = json.loads(await asyncio.wait_for(peers[1].recv(), 2))
+                    assert current["request_id"] == 2 and current["total_bytes"] == 2 * CHUNK_BYTES
+                    for expected in binary_chunks(current["id"], b"\x00\x80" * CHUNK_BYTES):
+                        assert await asyncio.wait_for(peers[1].recv(), 2) == expected
+                else:
+                    await request(peers[0], 3, text)
+                    failure = json.loads(await asyncio.wait_for(peers[0].recv(), 2))
+                    assert failure["request_id"] == 3 and failure["total_bytes"] == 0
+            await request(peers[0], True, "Failure")
+            with pytest.raises(websockets.ConnectionClosedError) as closed:
+                await asyncio.wait_for(peers[0].recv(), 2)
+            assert closed.value.rcvd.code == 1008
+    finally:
+        h.stop()
+
+
+@pytest.mark.asyncio
+async def test_reply_audio_cancel_only_retires_matching_bulk_request(monkeypatch) -> None:
+    h = ServerHarness()
+    h.start()
+    started = threading.Event()
+    cancelled = threading.Event()
+    release_next = asyncio.Event()
+
+    async def render(text: str) -> bytes:
+        if text == "Interrupted":
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+        await release_next.wait()
+        return b"\x00\x80"
+
+    try:
+        monkeypatch.setattr(h._server._voice, "audio", render)
+        async with AsyncExitStack() as stack:
+            control = await stack.enter_async_context(
+                websockets.connect(f"ws://127.0.0.1:{h.port}/ws")
+            )
+            hello = await _send_hello_request(control)
+            bulk = await _attach(stack, h, hello)
+            h._server.schedule_agent_reply("Interrupted")
+            await asyncio.wait_for(control.recv(), 1)
+            await bulk.send(json.dumps({
+                "type": "agent_audio_request", "request_id": 1, "text": "Interrupted",
+            }))
+            assert await asyncio.to_thread(started.wait, 1)
+            await bulk.send(json.dumps({"type": "agent_audio_cancel", "request_id": 1}))
+            assert await asyncio.to_thread(cancelled.wait, 1)
+
+            h._server.schedule_agent_reply("Next")
+            await asyncio.wait_for(control.recv(), 1)
+            await bulk.send(json.dumps({
+                "type": "agent_audio_request", "request_id": 2, "text": "Next",
+            }))
+            await bulk.send(json.dumps({"type": "agent_audio_cancel", "request_id": 1}))
+            await bulk.send(json.dumps({
+                "type": "bulk_get", "kind": "model", "epoch": hello["bulk_epoch"],
+                "id": "missing", "revision": "1",
+            }))
+            assert json.loads(await asyncio.wait_for(bulk.recv(), 1))["type"] == "bulk_error"
+            h.loop.call_soon_threadsafe(release_next.set)
+            header = json.loads(await asyncio.wait_for(bulk.recv(), 1))
+            assert header["request_id"] == 2 and header["total_bytes"] == 2
+            assert await asyncio.wait_for(bulk.recv(), 1) == next(
+                iter(binary_chunks(header["id"], b"\x00\x80"))
+            )
+    finally:
+        h.stop()
+
+
+@pytest.mark.asyncio
+async def test_microphone_stream_is_correlated_and_returns_draft_status(monkeypatch) -> None:
+    class MockStream:
+        def __init__(self, emit):
+            self.emit = emit
+            self.pcm = bytearray()
+
+        async def run(self):
+            self.emit("ready", "")
+            await asyncio.Future()
+
+        def append(self, data):
+            self.pcm.extend(data)
+
+        def commit(self):
+            assert self.pcm == b"\x00\x80"
+            self.pcm.clear()
+            self.emit("partial", "draft")
+            self.emit("completed", "draft")
+
+    def hello_supplier(client_id):
+        hello = _sample_hello(client_id)
+        hello.capabilities[CapabilityName.AGENT] = Capability(available=True, reason=None)
+        return hello
+
+    monkeypatch.setattr(server_module, "SpeechStream", MockStream)
+    monkeypatch.setattr(server_module, "availability_error", lambda: None)
+    h = ServerHarness()
+    h.start()
+    monkeypatch.setattr(h._server, "_hello_supplier", hello_supplier)
+    try:
+        async with AsyncExitStack() as stack:
+            control = await stack.enter_async_context(
+                websockets.connect(f"ws://127.0.0.1:{h.port}/ws")
+            )
+            hello = await _send_hello_request(control)
+            assert hello["speech_transcription"]
+            bulk = await _attach(stack, h, hello)
+            await bulk.send('{"type":"speech_start","request_id":"draft-1"}')
+            ready = json.loads(await asyncio.wait_for(control.recv(), 2))
+            assert ready == {
+                "type": "speech_transcription_result", "request_id": "draft-1",
+                "status": "ready", "text": "",
+            }
+            await bulk.send('{"type":"speech_cancel","request_id":"old"}')
+            for _ in range(2):
+                await bulk.send(b"ARV1\x00\x80")
+                await bulk.send('{"type":"speech_commit","request_id":"draft-1"}')
+                for status in ("partial", "completed"):
+                    frame = json.loads(await asyncio.wait_for(control.recv(), 2))
+                    assert frame["status"] == status
+                    assert frame["request_id"] == "draft-1" and frame["text"] == "draft"
+            await bulk.send('{"type":"speech_cancel","request_id":"draft-1"}')
+            await bulk.send('{"type":"speech_start","request_id":"selected"}')
+            next_stream = json.loads(await asyncio.wait_for(control.recv(), 2))
+            assert next_stream["status"] == "ready" and next_stream["request_id"] == "selected"
+    finally:
+        h.stop()
 
 
 @pytest.mark.asyncio
@@ -223,6 +456,56 @@ async def test_bulk_pairing_never_counts_as_control_and_stale_tokens_cannot_reat
         assert h._server.connection_count == 0
     finally:
         h.stop()
+
+
+@pytest.mark.asyncio
+async def test_bulk_replacement_retires_upload_and_keeps_control_stop_live() -> None:
+    uploads, stops = [], []
+    harness = ServerHarness(
+        on_localization_observations=lambda _values, client, _sync: uploads.append(client),
+        on_estop_request=lambda *_args: stops.append(True),
+    )
+    harness.start()
+    try:
+        async with AsyncExitStack() as stack, asyncio.timeout(3):
+            url = f"ws://127.0.0.1:{harness.port}/ws"
+            control = await stack.enter_async_context(websockets.connect(url))
+            hello = await _send_hello_request(control)
+            old = await _attach(stack, harness, hello)
+            capture = await _capture(harness, control, hello)
+            begin = {"type": "bulk_upload_begin", "kind": "localization", "upload_id": 1,
+                     "total_bytes": len(TYPESCRIPT_LOCA_ONE), "capture_id": capture, "ack_chunks": True}
+            await old.send(json.dumps(begin))
+            assert json.loads(await old.recv())["type"] == "bulk_upload_ready"
+            chunk, = binary_chunks(1, TYPESCRIPT_LOCA_ONE)
+            await old.send(chunk[:24])
+            assert json.loads(await old.recv()) == {
+                "type": "bulk_upload_ack", "upload_id": 1, "received_bytes": 12,
+            }
+
+            intruder = await stack.enter_async_context(websockets.connect(url + "/bulk"))
+            await intruder.send(json.dumps({
+                "type": "bulk_hello_request", "protocol_version": 2,
+                "client_id": hello["client_id"], "token": "incorrect",
+            }))
+            with pytest.raises(websockets.ConnectionClosed):
+                await intruder.recv()
+
+            new = await _attach(stack, harness, hello)
+            await old.wait_closed()
+            assert harness._server.connection_count == 1
+            await control.send('{"type":"estop_request"}')
+            await new.send(json.dumps(begin))
+            assert json.loads(await new.recv())["type"] == "bulk_upload_ready"
+            await new.send(chunk)
+            assert json.loads(await new.recv()) == {
+                "type": "bulk_upload_result", "upload_id": 1, "status": "accepted",
+            }
+            assert uploads == [hello["client_id"]]
+            while not stops:
+                await asyncio.sleep(.01)
+    finally:
+        harness.stop()
 
 
 @pytest.mark.asyncio
@@ -451,12 +734,10 @@ async def test_inflight_asset_requests_deduplicate_but_new_revision_replaces() -
 
 
 @pytest.mark.asyncio
-async def test_preview_and_active_route_both_complete_without_replacing_each_other() -> None:
+async def test_nested_active_route_completes_over_bulk() -> None:
     store = BulkAssetStore()
     state = store.compact({"type": "interaction_state",
-                           "preview": {"path_poses": [[1, 0, 0, 0]] * 400, "ts": 1},
                            "active_goal": {"path_poses": [[2, 0, 0, 0]] * 400, "ts": 2}})
-    assert state["preview"]["route_ref"]["id"] != state["active_goal"]["route_ref"]["id"]
     sent = []
 
     class Socket:
@@ -464,16 +745,15 @@ async def test_preview_and_active_route_both_complete_without_replacing_each_oth
             sent.append(json.loads(value))
 
     peer = BulkPeer(Socket(), store.epoch, TokenBucket(1_048_576, 65_536), lambda: 1, lambda: False)
-    for field in ("preview", "active_goal"):
-        peer.enqueue(store.get("route", state[field]["route_ref"]))
+    peer.enqueue(store.get("route", state["active_goal"]["route_ref"]))
     task = asyncio.create_task(peer.run())
     try:
         for _ in range(30):
-            if len({record["id"] for record in sent}) == 2:
+            if sum(len(record["data"].get("points", [])) for record in sent) == 400:
                 break
             await asyncio.sleep(0.01)
-        assert {record["id"] for record in sent} == {"route:preview", "route:active_goal"}
-        assert sum(len(record["data"].get("points", [])) for record in sent) == 800
+        assert {record["id"] for record in sent} == {"route:active_goal"}
+        assert sum(len(record["data"].get("points", [])) for record in sent) == 400
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)

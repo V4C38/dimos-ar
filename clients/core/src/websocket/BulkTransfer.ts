@@ -1,3 +1,4 @@
+import type { ReplyAudioCancel } from "./protocol";
 import type { BindableWebSocketTransport, ClientClock } from "../ClientContracts";
 import type { NavigationMapSnapshot } from "../ClientContracts";
 import { validateManipulationModel } from "../manipulation/ManipulationValidation";
@@ -10,7 +11,11 @@ export const BULK_ASSET_WAIT_S = 120;
 export const BULK_FRAME_BUDGET_S = 0.002;
 export const BULK_UPLOAD_BUFFER_BYTES = 262144;
 export const BULK_UPLOAD_CHUNKS_PER_TICK = 16;
+const BULK_UPLOAD_ACK_WINDOW = 4 * (BULK_RECORD_BYTES - 12);
+const VOICE_BUFFER_RESERVE = 4 * BULK_RECORD_BYTES;
 const BINARY_MAGIC = 0x32425241;
+const MAX_REPLY_PCM_BYTES = 24_000 * 2 * 15;
+const MAX_REPLY_REQUEST_ID = 2 ** 31;
 type RecordObject = Record<string, unknown>;
 export interface BulkRef { epoch: string; id: string; revision: string | number; }
 type Kind = "model" | "trajectory" | "route";
@@ -18,7 +23,7 @@ type Entry = { kind: Kind; parts: number; next: number; bytes: number; metadata:
   lastTime: number;
   started: number; updated: number; value?: RecordObject };
 type Wanted = { ref: BulkRef; kind: Kind; started: number; retryAt: number; attempts: number };
-export type BulkUploadResult = { id: number; kind?: "localization" | "speech"; status: "accepted" | "cancelled" | "rejected"; code?: string };
+export type BulkUploadResult = { id: number; kind?: "localization"; status: "accepted" | "cancelled" | "rejected"; code?: string };
 const validatedAssets = new WeakSet<object>();
 const validatedArrays = new WeakMap<object, { names?: readonly string[]; lastTime: number }>();
 export function isValidatedBulkAsset(value: object): boolean { return validatedAssets.has(value); }
@@ -81,59 +86,101 @@ export class BulkTransfer {
   private pins = new Map<string, string>();
   private cacheBytes = 0;
   private uploadSerial = 0;
-  private upload: { id: number; kind: "localization" | "speech"; data: Uint8Array; offset: number; started: number; admitted: boolean } | null = null;
+  private upload: { id: number; kind: "localization"; data: Uint8Array; offset: number; started: number; admitted: boolean; acknowledged: number; ackChunks: boolean } | null = null;
   private lastUploadResult: BulkUploadResult | null = null;
-  private download: { id: number; bytes: Uint8Array; offset: number; started: number; shared_frame_id: string; sourceGeneration?: number; map?: NavigationMapHeader } | null = null;
+  private voiceId = 0;
+  private pendingSpeechStart: string | null = null;
+  private voice: { id: number; until: number; resolve: (data: Float32Array) => void; reject: () => void } | null = null;
+  private download: { voiceId?: number; id: number; bytes: Uint8Array; offset: number; started: number; shared_frame_id: string; sourceGeneration?: number; map?: NavigationMapHeader } | null = null;
   private mapGrid: { key: string; cells: NavigationMapSnapshot["cells"] } | null = null;
   private deadline = 0;
   private generation = 0;
   private lastProgressAt = 0;
-  private counters = { receivedBytes: 0, sentBytes: 0, records: 0, maxQueueBytes: 0, maxCacheBytes: 0, maxWorkMs: 0, dropped: 0, misses: 0 };
+  private lastError: string | null = null;
+  private counters = { failures: 0, acknowledgedUploadBytes: 0, maxUnacknowledgedUploadBytes: 0, receivedBytes: 0, sentBytes: 0, records: 0, maxQueueBytes: 0, maxCacheBytes: 0, maxWorkMs: 0, dropped: 0, misses: 0 };
   constructor(private readonly clock: ClientClock, private readonly changed: () => void, private readonly lidar: (bytes: Uint8Array, sourceGeneration?: number) => void,
     private readonly failed: (reason: string) => void,
     private readonly navigationMap?: (snapshot: NavigationMapSnapshot) => void,
     private readonly wantsNavigationMap?: (header: NavigationMapHeader) => boolean,
     private readonly invalidNavigationMap?: (error: unknown) => void) {}
-  connect(port: BindableWebSocketTransport, hello: { client_id: string; bulk_token: string; bulk_epoch: string; shared_frame_id: string }): void {
-    this.reset(); this.port = port; this.epoch = hello.bulk_epoch; this.sharedFrame = hello.shared_frame_id; this.deadline = this.clock.now() + 5;
+  connect(openPort: () => BindableWebSocketTransport, hello: { client_id: string; bulk_token: string; bulk_epoch: string; shared_frame_id: string }): void {
+    if (this.epoch !== hello.bulk_epoch) this.reset();
+    else if (this.port) this.retireSocket();
+    this.epoch = hello.bulk_epoch;
+    this.sharedFrame = hello.shared_frame_id;
+    this.deadline = this.clock.now() + 5;
     const generation = this.generation;
-    port.bind({ onTransportOpen: () => {
-      if (generation === this.generation) this.send({ type: "bulk_hello_request", protocol_version: 2, client_id: hello.client_id, token: hello.bulk_token });
-    }, onTransportClose: () => { if (generation === this.generation) this.fail("Bulk connection closed"); },
-    onTransportText: text => { if (generation === this.generation) this.enqueue(text); },
-    onTransportBinary: data => {
-      if (generation !== this.generation) return;
-      if (data.byteLength > BULK_RECORD_BYTES || this.records.length >= 256 || this.queueBytes + data.byteLength > BULK_UPLOAD_BYTES) { this.fail("Bulk receive budget exceeded"); return; }
-      this.records.push(data); this.queueBytes += data.byteLength;
-    } });
-    port.connect();
+    try {
+      const port = this.port = openPort();
+      port.bind({
+        onTransportOpen: () => {
+          if (generation === this.generation) this.send({
+            type: "bulk_hello_request", protocol_version: 2, client_id: hello.client_id, token: hello.bulk_token,
+          });
+        },
+        onTransportClose: () => { if (generation === this.generation) this.fail("Bulk connection closed"); },
+        onTransportText: text => { if (generation === this.generation) this.enqueue(text); },
+        onTransportBinary: data => {
+          if (generation !== this.generation) return;
+          if (data.byteLength > BULK_RECORD_BYTES || this.records.length >= 256 || this.queueBytes + data.byteLength > BULK_UPLOAD_BYTES) {
+            this.fail("Bulk receive budget exceeded"); return;
+          }
+          this.records.push(data); this.queueBytes += data.byteLength;
+          this.counters.receivedBytes += data.byteLength;
+          this.counters.maxQueueBytes = Math.max(this.counters.maxQueueBytes, this.queueBytes);
+        },
+      });
+      port.connect();
+    } catch (error) {
+      this.fail(error instanceof Error ? error.message : String(error));
+    }
+  }
+  private retireSocket(): void {
+    const port = this.port;
+    this.generation++;
+    this.port = null;
+    this.ready = false;
+    this.pendingSpeechStart = null;
+    this.rejectReplyAudio();
+    if (this.upload) {
+      const { id, kind } = this.upload;
+      this.lastUploadResult = { id, kind, status: "rejected", code: "bulk_disconnected" };
+    }
+    this.upload = this.download = null;
+    this.records = []; this.queueBytes = 0;
+    this.mapGrid = null;
+    for (const [id, entry] of this.entries) if (!entry.value) this.removeEntry(id);
+    for (const wanted of this.wanted.values()) {
+      wanted.retryAt = this.clock.now();
+      wanted.attempts = 0;
+    }
+    try { port?.close(); } catch { /* The socket is already retired locally. */ }
   }
   reset(): void {
-    this.generation++; this.port?.close(); this.port = null; this.ready = false; this.epoch = "";
-    this.records = []; this.queueBytes = 0; this.entries.clear(); this.wanted.clear(); this.unavailable.clear(); this.ignored.clear(); this.pins.clear(); this.cacheBytes = 0;
-    this.upload = this.download = null; this.deadline = 0;
-    this.mapGrid = null;
+    this.retireSocket();
+    this.epoch = "";
+    this.entries.clear(); this.wanted.clear(); this.unavailable.clear(); this.ignored.clear(); this.pins.clear(); this.cacheBytes = 0;
     this.frameRevision = undefined;
     this.lastUploadResult = null; this.lastProgressAt = 0;
   }
   setFrameRevision(revision: number): void {
     if (revision === this.frameRevision) return;
     this.frameRevision = revision;
-    if (this.download && !this.download.map) this.download = null;
+    if (this.download && !this.download.map && !this.download.voiceId) this.download = null;
   }
 
   setSharedFrame(sharedFrame: string): void {
     if (sharedFrame === this.sharedFrame) return;
     this.sharedFrame = sharedFrame;
     this.cancelUpload("localization");
-    if (!this.download?.map) this.download = null;
+    if (!this.download?.map && !this.download?.voiceId) this.download = null;
     for (const [id, entry] of this.entries) if (entry.kind === "route") {
       this.removeEntry(id); this.ignore(id);
     }
     for (const [id, wanted] of this.wanted) if (wanted.kind === "route") this.wanted.delete(id);
   }
   diagnostics() { return { ...this.counters, queuedBytes: this.queueBytes, cacheBytes: this.cacheBytes, assets: this.entries.size,
-    pendingAssets: this.wanted.size, unavailableAssets: this.unavailable.size, lastProgressAt: this.lastProgressAt, ready: this.ready }; }
+    pendingAssets: this.wanted.size, unavailableAssets: this.unavailable.size, lastProgressAt: this.lastProgressAt, lastError: this.lastError, ready: this.ready }; }
   get uploading(): boolean { return this.upload !== null; }
   uploadDeadline(): number | null { return this.upload ? this.upload.started + 30 : null; }
   uploadResult(): BulkUploadResult | null { return this.lastUploadResult; }
@@ -143,22 +190,50 @@ export class BulkTransfer {
     if (data.byteLength < 6 || data.byteLength > BULK_UPLOAD_BYTES || this.upload) throw new Error("Localization bulk upload unavailable");
     this.uploadSerial = (this.uploadSerial + 1) >>> 0;
     this.lastUploadResult = null;
-    this.upload = { id: this.uploadSerial, kind: "localization", data, offset: 0, started: this.clock.now(), admitted: false };
-    this.send({ type: "bulk_upload_begin", kind: "localization", upload_id: this.upload.id, total_bytes: data.byteLength, capture_id: captureId });
+    const ackChunks = this.bufferedBytes() === undefined;
+    this.upload = { id: this.uploadSerial, kind: "localization", data, offset: 0, started: this.clock.now(),
+      admitted: false, acknowledged: 0, ackChunks };
+    this.send({ type: "bulk_upload_begin", kind: "localization", upload_id: this.upload.id,
+      total_bytes: data.byteLength, capture_id: captureId, ...(ackChunks ? { ack_chunks: true } : {}) });
   }
-  uploadSpeech(data: Uint8Array, requestId: string, mimeType: string): void {
-    if (!this.port || !this.ready || this.upload) throw new Error("Audio upload unavailable");
-    if (data.byteLength < 6 || data.byteLength > 2097152) throw new Error("Recording exceeds the 2 MiB limit");
-    this.uploadSerial = (this.uploadSerial + 1) >>> 0;
-    this.lastUploadResult = null;
-    this.upload = { id: this.uploadSerial, kind: "speech", data, offset: 0, started: this.clock.now(), admitted: false };
-    this.send({ type: "bulk_upload_begin", kind: "speech", upload_id: this.upload.id, total_bytes: data.byteLength, request_id: requestId, mime_type: mimeType });
+  speech(type: "speech_start" | "speech_commit" | "speech_cancel", request_id: string): void {
+    if (!this.ready) {
+      // The control hello can enable Agent before the paired audio socket opens.
+      // StreamingRecognition retains the first frames until the provider is ready.
+      if (type === "speech_start" && this.port) { this.pendingSpeechStart = request_id; return; }
+      if (type === "speech_cancel") {
+        if (this.pendingSpeechStart === request_id) this.pendingSpeechStart = null;
+        return;
+      }
+      throw new Error("Audio connection unavailable");
+    }
+    this.send({ type, request_id });
   }
-  cancelSpeech(requestId: string): void {
-    this.cancelUpload("speech");
-    if (this.ready) this.send({ type: "speech_transcription_cancel", request_id: requestId });
+
+  microphone(samples: Float32Array): void {
+    if (!this.ready || !this.port) throw new Error("Audio connection unavailable");
+    const limit = (BULK_RECORD_BYTES - 4) / 2;
+    for (let offset = 0; offset < samples.length; offset += limit) {
+      const length = Math.min(limit, samples.length - offset);
+      if ((this.bufferedBytes() ?? 0) + 4 + length * 2 > BULK_UPLOAD_BUFFER_BYTES) {
+        throw new Error("Audio connection congested");
+      }
+      const packet = new Uint8Array(4 + length * 2);
+      packet.set([65, 82, 86, 49]); // ARV1
+      const view = new DataView(packet.buffer);
+      for (let i = 0; i < length; i++) {
+        view.setInt16(4 + i * 2, Math.max(-32768, Math.min(32767, Math.round(samples[offset + i] * 32768))), true);
+      }
+      try { this.port.sendBinary(packet); }
+      catch (error) {
+        this.fail(error instanceof Error ? error.message : String(error));
+        return;
+      }
+      this.counters.sentBytes += packet.length;
+    }
   }
-  cancelUpload(kind?: "localization" | "speech"): void {
+
+  cancelUpload(kind?: "localization"): void {
     const upload = this.upload;
     if (!upload || kind !== undefined && upload.kind !== kind) return;
     this.upload = null;
@@ -166,8 +241,41 @@ export class BulkTransfer {
     this.send({ type: "bulk_upload_cancel", upload_id: upload.id });
     this.changed();
   }
-  tick(): void {
+  replyAudio(text: string): Promise<Float32Array> {
+    return new Promise((resolve, reject) => {
+      const unavailable = () => reject(new Error("Spoken reply unavailable"));
+      if (!this.ready || typeof text !== "string" || !text.trim() ||
+          text.length > 480 || Array.from(text).length > 240) { unavailable(); return; }
+      this.rejectReplyAudio();
+      this.voiceId = this.voiceId % MAX_REPLY_REQUEST_ID + 1;
+      this.voice = { id: this.voiceId, until: this.clock.now() + 20, resolve, reject: unavailable };
+      this.send({ type: "agent_audio_request", request_id: this.voice.id, text });
+    });
+  }
+
+  cancelReplyAudio(): void {
+    const id = this.voice?.id;
+    this.rejectReplyAudio();
+    if (this.ready && id !== undefined) {
+      this.send({ type: "agent_audio_cancel", request_id: id } satisfies ReplyAudioCancel);
+    }
+  }
+
+  private rejectReplyAudio(): void {
+    const voice = this.voice;
+    this.voice = null;
+    if (this.download?.voiceId !== undefined) this.download = null;
+    voice?.reject();
+  }
+
+  private bufferedBytes(): number | undefined {
+    const bytes = this.port?.bufferedAmount?.();
+    return bytes !== undefined && Number.isFinite(bytes) && bytes >= 0 ? bytes : undefined;
+  }
+
+  tick(dictating = false): void {
     const start = this.clock.now();
+    if (this.voice && start >= this.voice.until) this.cancelReplyAudio();
     if (this.port && !this.ready && start >= this.deadline) { this.fail("Bulk handshake timed out"); return; }
     if (this.upload && start - this.upload.started > 30) {
       const { id, kind } = this.upload;
@@ -175,16 +283,31 @@ export class BulkTransfer {
       this.lastUploadResult = { id, kind, status: "rejected", code: "upload_timeout" };
       this.send({ type: "bulk_upload_cancel", upload_id: id }); this.changed();
     }
-    if (this.download && start - this.download.started > 5) { this.fail("Bulk transfer timed out"); return; }
+    if (this.download && start - this.download.started > 5) {
+      if (this.download.voiceId !== undefined) this.cancelReplyAudio();
+      else { this.fail("Bulk transfer timed out"); return; }
+    }
     // Fresh camera pixels have an image-age deadline; optional asset parsing follows.
-    let sent = 0;
-    while (this.ready && this.upload?.admitted && this.upload.offset < this.upload.data.length && (this.port?.bufferedAmount?.() ?? 0) < BULK_UPLOAD_BUFFER_BYTES && sent++ < BULK_UPLOAD_CHUNKS_PER_TICK && this.clock.now() - start < BULK_FRAME_BUDGET_S) {
-      const upload = this.upload, count = Math.min(BULK_RECORD_BYTES - 12, upload.data.length - upload.offset);
-      if ((this.port?.bufferedAmount?.() ?? 0) + count + 12 > BULK_UPLOAD_BUFFER_BYTES) break;
+    const chunkLimit = dictating ? 1 : BULK_UPLOAD_CHUNKS_PER_TICK;
+    const bufferLimit = BULK_UPLOAD_BUFFER_BYTES - VOICE_BUFFER_RESERVE;
+    for (let sent = 0; sent < chunkLimit && this.clock.now() - start < BULK_FRAME_BUDGET_S; sent++) {
+      const upload = this.upload;
+      if (!this.ready || !upload?.admitted || upload.offset === upload.data.length) break;
+      const count = Math.min(BULK_RECORD_BYTES - 12, upload.data.length - upload.offset);
+      if (upload.ackChunks) {
+        const window = dictating ? BULK_RECORD_BYTES - 12 : BULK_UPLOAD_ACK_WINDOW;
+        if (upload.offset - upload.acknowledged + count > window) break;
+      } else {
+        const buffered = this.bufferedBytes();
+        if (buffered === undefined) { this.fail("Bulk send buffer unavailable"); return; }
+        if (buffered + count + 12 > bufferLimit) break;
+      }
       const packet = new Uint8Array(count + 12), header = new DataView(packet.buffer);
       header.setUint32(0, BINARY_MAGIC, true); header.setUint32(4, upload.id, true); header.setUint32(8, upload.offset, true);
       packet.set(upload.data.subarray(upload.offset, upload.offset + count), 12);
       upload.offset += count;
+      if (upload.ackChunks) this.counters.maxUnacknowledgedUploadBytes = Math.max(
+        this.counters.maxUnacknowledgedUploadBytes, upload.offset - upload.acknowledged);
       try { this.port!.sendBinary(packet); }
       catch (error) { this.fail(error instanceof Error ? error.message : String(error)); return; }
       this.counters.sentBytes += packet.byteLength;
@@ -200,23 +323,23 @@ export class BulkTransfer {
     }
     this.counters.maxWorkMs = Math.max(this.counters.maxWorkMs, (this.clock.now() - start) * 1000);
   }
-  hydrate(input: RecordObject): { value: RecordObject; pending: boolean; deadline: number | null; unavailable: boolean; pendingRoutes: Readonly<{ preview?: boolean; active_goal?: boolean }> } {
-    const pendingRoutes: { preview?: boolean; active_goal?: boolean } = {};
+  hydrate(input: RecordObject): { value: RecordObject; pending: boolean; deadline: number | null; unavailable: boolean; pendingActiveRoute: boolean } {
+    let pendingActiveRoute = false;
     let pending = false, unavailable = false, deadline: number | null = null;
-    const visit = (value: RecordObject, scope = "active_goal"): RecordObject => {
+    const visit = (value: RecordObject): RecordObject => {
       const result = { ...value };
       for (const [field, kind] of [["model", "model"], ["plan", "trajectory"], ["route", "route"]] as const) {
         const raw = result[`${field}_ref`]; if (raw === undefined) continue;
         const ref = reference(raw); if (ref.epoch !== this.epoch) throw new Error("Bulk reference epoch mismatch");
         const id = key(ref);
-        this.pins.set(kind === "route" ? `route:${scope}` : field, id);
+        this.pins.set(field, id);
         const asset = this.entries.get(id);
         if (!asset?.value) {
           this.request(ref, kind);
           if (this.unavailable.has(id)) unavailable = true;
           else {
             pending = true;
-            if (kind === "route") pendingRoutes[scope === "preview" ? "preview" : "active_goal"] = true;
+            if (kind === "route") pendingActiveRoute = true;
             deadline = Math.max(deadline ?? 0, (this.wanted.get(id)?.started ?? asset?.started ?? this.clock.now()) + BULK_ASSET_WAIT_S);
           }
           continue;
@@ -229,26 +352,18 @@ export class BulkTransfer {
           else result.plan = asset.value;
         } else Object.assign(result, asset.value, value, { path_poses: asset.value.path_poses });
       }
-      if (result.preview && typeof result.preview === "object") {
-        const preview = visit(object(result.preview), "preview");
-        const failed = preview.route_ref && this.unavailable.has(key(reference(preview.route_ref)));
-        if (failed) {
-          delete preview.pose; preview.path_poses = [];
-        }
-        result.preview = preview.path_poses === undefined ? null : preview;
-      }
       if (result.active_goal && typeof result.active_goal === "object") {
-        const goal = visit(object(result.active_goal), "active_goal"); result.active_goal = { ...goal, path_poses: goal.path_poses ?? [] };
+        const goal = visit(object(result.active_goal)); result.active_goal = { ...goal, path_poses: goal.path_poses ?? [] };
       }
-      if (result.type === "nav_goal" && result.route_ref && result.path_poses === undefined && !result.preview) result.path_poses = [];
+      if (result.type === "nav_goal" && result.route_ref && result.path_poses === undefined) result.path_poses = [];
       if (result.type === "manipulation_state") {
         if (result.model_ref && !result.model) { result.available = false; result.message = unavailable ? "Robot model is unavailable" : "Loading robot model"; }
         if (result.plan_ref && !result.plan) result.plan = null;
       }
       return result;
     };
-    const value = visit(input, input.preview === true ? "preview" : "active_goal");
-    return { value, pending, deadline, unavailable, pendingRoutes };
+    const value = visit(input);
+    return { value, pending, deadline, unavailable, pendingActiveRoute };
   }
   private enqueue(text: string): void {
     for (const line of text.split("\n").filter(line => line.trim())) {
@@ -257,7 +372,7 @@ export class BulkTransfer {
       if (bytes < 1024) {
         try {
           const control = object(JSON.parse(line));
-          if (["bulk_hello", "bulk_upload_ready", "bulk_upload_result", "bulk_error"].includes(String(control.type))) { this.receive(control, bytes); continue; }
+          if (["bulk_hello", "bulk_upload_ready", "bulk_upload_ack", "bulk_upload_result", "bulk_error"].includes(String(control.type))) { this.receive(control, bytes); continue; }
         } catch (error) { this.fail(error instanceof Error ? error.message : String(error)); return; }
       }
       this.records.push(line); this.queueBytes += bytes; this.counters.maxQueueBytes = Math.max(this.counters.maxQueueBytes, this.queueBytes);
@@ -265,8 +380,13 @@ export class BulkTransfer {
   }
   private receive(raw: RecordObject, bytes: number): void {
     if (raw.type === "bulk_hello") {
-      if (raw.protocol_version !== 2 || raw.epoch !== this.epoch) throw new Error("Incompatible bulk handshake");
-      this.ready = true; this.changed(); return;
+      if (this.ready || raw.protocol_version !== 2 || raw.epoch !== this.epoch) throw new Error("Incompatible bulk handshake");
+      this.ready = true;
+      this.lastError = null;
+      const request = this.pendingSpeechStart;
+      this.pendingSpeechStart = null;
+      if (request) this.speech("speech_start", request);
+      this.changed(); return;
     }
     if (!this.ready) throw new Error("Bulk payload before handshake");
     if (raw.type === "bulk_error") {
@@ -282,6 +402,18 @@ export class BulkTransfer {
       this.changed(); return;
     }
     if (raw.type === "bulk_upload_ready") { if (this.upload && this.upload.id === raw.upload_id) this.upload.admitted = true; return; }
+    if (raw.type === "bulk_upload_ack") {
+      const upload = this.upload;
+      if (!upload?.ackChunks || upload.id !== raw.upload_id) return;
+      const offset = raw.received_bytes;
+      if (!upload.admitted || typeof offset !== "number" || !Number.isSafeInteger(offset) ||
+          offset <= 0 || offset > upload.offset) throw new Error("Invalid bulk upload acknowledgement");
+      if (offset > upload.acknowledged) {
+        this.counters.acknowledgedUploadBytes += offset - upload.acknowledged;
+        upload.acknowledged = offset;
+      }
+      return;
+    }
     if (raw.type === "bulk_upload_result") {
       const upload = this.upload;
       if (!upload || upload.id !== raw.upload_id) return;
@@ -292,11 +424,18 @@ export class BulkTransfer {
     }
     if (raw.type === "bulk_binary_begin") {
       if (raw.epoch !== this.epoch || !Number.isSafeInteger(raw.id) || Number(raw.id) < 0 ||
-          Number(raw.id) > 0xffffffff || !Number.isSafeInteger(raw.total_bytes) || Number(raw.total_bytes) < 0 || Number(raw.total_bytes) > 65536) {
+          Number(raw.id) > 0xffffffff || !Number.isSafeInteger(raw.total_bytes) || Number(raw.total_bytes) < 0 || Number(raw.total_bytes) > (raw.kind === "agent_audio" ? MAX_REPLY_PCM_BYTES : 65536)) {
         throw new Error("Invalid bulk binary header");
       }
       let map: NavigationMapHeader | undefined;
-      if (raw.kind === "navigation_map") {
+      if (raw.kind === "agent_audio") {
+        if (!Number.isSafeInteger(raw.request_id) || Number(raw.request_id) < 1 ||
+          Number(raw.request_id) > MAX_REPLY_REQUEST_ID || Number(raw.total_bytes) % 2) {
+          throw new Error("Invalid audio header");
+        }
+        if (!this.voice || this.voice.id !== raw.request_id) return;
+        if (!raw.total_bytes) { this.rejectReplyAudio(); return; }
+      } else if (raw.kind === "navigation_map") {
         try { map = decodeNavigationMapHeader(raw); }
         catch (error) { this.download = null; this.dropNavigationMap(error); return; }
         if (!this.wantsNavigationMap?.(map)) { this.download = null; return; }
@@ -311,6 +450,7 @@ export class BulkTransfer {
         }
       }
       this.download = { id: Number(raw.id), bytes: new Uint8Array(Number(raw.total_bytes)), offset: 0,
+        voiceId: raw.kind === "agent_audio" ? Number(raw.request_id) : undefined,
         started: this.clock.now(), shared_frame_id: String(raw.shared_frame_id),
         sourceGeneration: raw.source_generation as number | undefined, map };
       if (map && Number(raw.total_bytes) === 0) {
@@ -358,24 +498,33 @@ export class BulkTransfer {
     if (entry.next === entry.parts) {
       if (entry.kind === "trajectory" && !entry.first.length) throw new Error("Incomplete bulk asset");
       Object.freeze(entry.first); Object.freeze(entry.second);
-      entry.value = entry.kind === "model" ? { ...entry.metadata, links: entry.first, joints: entry.second }
+      const value = entry.kind === "model" ? { ...entry.metadata, links: entry.first, joints: entry.second }
         : { ...entry.metadata, [entry.kind === "trajectory" ? "trajectory" : "path_poses"]: entry.first };
-      if (entry.kind === "model") validateManipulationModel(entry.value);
-      Object.freeze(entry.value); validatedAssets.add(entry.value);
+      if (entry.kind === "model") validateManipulationModel(value);
+      entry.value = Object.freeze(value);
+      validatedAssets.add(value);
       validatedArrays.set(entry.first, { names: entry.kind === "trajectory" ? entry.metadata.joint_names as string[] : undefined, lastTime: entry.lastTime });
       this.wanted.delete(id); this.changed();
     }
   }
   private binary(data: Uint8Array): void {
     try {
-      if (!this.ready || data.byteLength < 12 || data.byteLength > BULK_RECORD_BYTES) throw new Error("Invalid bulk binary frame");
+      if (!this.ready || data.byteLength <= 12 || data.byteLength > BULK_RECORD_BYTES) throw new Error("Invalid bulk binary frame");
       const header = new DataView(data.buffer, data.byteOffset, data.byteLength), download = this.download;
-      if (!download || header.getUint32(4, true) !== download.id || !download.map && download.shared_frame_id !== this.sharedFrame) return;
-      if (header.getUint32(0, true) !== BINARY_MAGIC || header.getUint32(4, true) !== download.id || header.getUint32(8, true) !== download.offset || download.offset + data.byteLength - 12 > download.bytes.length) throw new Error("Invalid bulk binary ordering");
+      if (header.getUint32(0, true) !== BINARY_MAGIC) throw new Error("Invalid bulk binary magic");
+      if (!download || header.getUint32(4, true) !== download.id || !download.map && !download.voiceId && download.shared_frame_id !== this.sharedFrame) return;
+      if (header.getUint32(8, true) !== download.offset || download.offset + data.byteLength - 12 > download.bytes.length) throw new Error("Invalid bulk binary ordering");
       download.bytes.set(data.subarray(12), download.offset); download.offset += data.byteLength - 12;
       if (download.offset === download.bytes.length) {
         this.download = null;
-        if (download.map) {
+        if (download.voiceId) {
+          if (this.voice?.id !== download.voiceId) return;
+          const pcm = new DataView(download.bytes.buffer);
+          const samples = new Float32Array(pcm.byteLength / 2);
+          for (let i = 0; i < samples.length; i++) samples[i] = pcm.getInt16(i * 2, true) / 32768;
+          this.voice.resolve(samples);
+          this.voice = null;
+        } else if (download.map) {
           this.finishNavigationMap(download.map, download.bytes);
         } else this.lidar(download.bytes, download.sourceGeneration);
       }
@@ -442,9 +591,14 @@ export class BulkTransfer {
       this.navigationMap?.(snapshot);
     } catch (error) { this.dropNavigationMap(error); }
   }
-  private fail(reason: string): void { this.reset(); this.failed(reason); }
+  private fail(reason: string): void {
+    this.counters.failures++;
+    this.lastError = reason;
+    this.retireSocket();
+    this.changed();
+    this.failed(reason);
+  }
 }
-
 
 export type NavigationMapHeader = Omit<NavigationMapSnapshot, "cells" | "heights" | "route"> & {
   height_count: number;
@@ -492,7 +646,7 @@ export function decodeNavigationMapHeader(data: Record<string, unknown>): Naviga
     width, height, resolution, height_count, route_count, grid_id: data.grid_id, grid_included: data.grid_included,
     origin: vector("origin", 2),
     robot: vector("robot", 3),
-    target: data.target === null ? null : vector<readonly [number, number]>("target", 2),
+    target: data.target === null ? null : vector<readonly [number, number, number]>("target", 3),
   };
 }
 

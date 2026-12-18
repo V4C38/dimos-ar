@@ -283,6 +283,32 @@ it("keeps the captured laser endpoint on a moving local contact despite ray jitt
   interaction.dispose();
 });
 
+it("bends the sphere laser from the aiming direction to the moving sphere center", () => {
+  const f = fixture();
+  const interaction = new XRBlocksRayInteraction(f.input);
+  const sphere = new THREE.Mesh(new THREE.SphereGeometry(0.03), new THREE.MeshBasicMaterial());
+  f.scene.add(sphere);
+  sphere.position.set(0, 0, -1);
+  f.controller.inputSource = { targetRayMode: "tracked-pointer" };
+  f.controller.userData.connected = true;
+  interaction.setEnabled(true);
+  interaction.captureSphere(f.controller, sphere);
+  interaction.update();
+  sphere.position.set(0.4, 0.2, -1.3);
+  interaction.updateCapturedEndpoints();
+  const beam = interaction.beams.get(f.controller)!;
+  const { uP0, uP1, uP2 } = beam.mesh.material.uniforms;
+  expect(uP0.value.toArray()).toEqual([0, 0, -0.03]);
+  expect(uP1.value.x).toBeCloseTo(0);
+  expect(uP1.value.z).toBeLessThan(uP0.value.z);
+  expect(uP2.value.toArray()).toEqual(sphere.position.toArray());
+  expect(f.controller.reticle?.visible).toBe(true);
+  interaction.releaseCapture(f.controller);
+  interaction.update(1);
+  expect(beam.mesh.visible).toBe(false);
+  interaction.dispose();
+});
+
 it("does not retain robot hover from an inactive or captured source", () => {
   const f = fixture();
   const interaction = new XRBlocksRayInteraction(f.input);

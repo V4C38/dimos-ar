@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>dimOS ARModule</title>
-    <link rel="stylesheet" href="/static/app.css?v=launcher-controls-36" />
+    <link rel="stylesheet" href="/static/app.css?v=launcher-controls-45" />
   </head>
   <body>
     <div class="app">
@@ -13,7 +13,10 @@
           <section class="card status-card" id="statusCard">
             <div class="launcher-title-row">
               <div class="launcher-identity">
-                <h1 class="brand-title">dimOS ARModule</h1>
+                <div>
+                  <h1 class="brand-title">dimOS ARModule</h1>
+                  <small class="brand-version">v2.1.0 261217</small>
+                </div>
                 <span class="state-pill" id="statePill" data-phase="idle" role="status">
                   <span class="state-check" aria-hidden="true">✓</span>
                   <span id="stateValue">…</span>
@@ -30,7 +33,7 @@
         <div class="panel-scroll">
           <section class="controls" id="controlsCard">
             <div class="selector-group">
-              <h2 class="selector-label blueprint-setup-title" id="blueprintSetupTitle">dimOS setup</h2>
+              <h2 class="section-title selector-label" id="blueprintSetupTitle">dimOS setup</h2>
               <div class="blueprint-setup-group" role="group" aria-labelledby="blueprintSetupTitle">
                 <div class="blueprint-picker">
                   <select class="primary-config-control" id="blueprintSelect" aria-label="Blueprint">
@@ -100,8 +103,8 @@
               </div>
             </div>
             <div class="selector-group" role="group" aria-label="Robot">
-              <label class="selector-label" for="robotSource">Robot source</label>
-              <select class="primary-config-control" id="robotSource"><option value="auto">Auto (scan on start)</option><option value="simulated">Simulated Hardware</option></select>
+              <label class="section-title selector-label" for="robotSource">Robot source</label>
+              <select class="primary-config-control" id="robotSource"><option value="" disabled hidden>Select a physical Go2 source</option><option value="auto" selected>Auto (scan on start)</option><option value="simulated">Simulated Hardware</option></select>
               <div class="selector-children secondary-control" id="robotSourceDetails">
                 <div class="robot-setup-row" id="robotSetupRow">
                   <div class="robot-setup-field hidden" id="canCard">
@@ -135,7 +138,7 @@
               </div>
 
               <section class="robot-profile" aria-labelledby="robotProfileLabel">
-                <label class="selector-label" id="robotProfileLabel" for="robotProfileSelect">Robot config</label>
+                <label class="section-title selector-label" id="robotProfileLabel" for="robotProfileSelect">Robot config</label>
                 <div class="profile-selector"><select class="primary-config-control" id="robotProfileSelect" aria-label="Robot config"></select>
                 <button type="button" class="btn primary-config-control" id="profileEdit" aria-label="Edit robot config" aria-expanded="false">Edit</button></div>
                 <div id="profileEditor" class="profile-editor hidden">
@@ -253,6 +256,27 @@
                     </div>
                   </details>
 
+                  <details class="card config-card hidden" id="mapRecordingConfig">
+                    <summary class="config-summary robot-setup-field secondary-control">
+                      <span class="deps-summary-collapsed">
+                        <span class="label">LiDAR map settings</span>
+                        <span class="value" id="mapRecordingSummary"></span>
+                      </span>
+                    </summary>
+                    <div class="config-body settings-body">
+                      <div class="settings-row">
+                        <label class="settings-row-label" for="mapSavePath">Save map to</label>
+                        <div class="settings-row-main">
+                          <div class="path-picker">
+                            <input type="text" id="mapSavePath" placeholder="/path/to/apartment.map.db" autocomplete="off" />
+                            <button type="button" class="btn ghost" id="browseMapSave">Browse…</button>
+                          </div>
+                          <p class="settings-hint">Drive the Go2 through the area, then stop the blueprint to finish saving. Selecting an existing map extends it.</p>
+                        </div>
+                      </div>
+                    </div>
+                  </details>
+
                   <details class="card config-card hidden" id="agentConfig">
                     <summary class="config-summary robot-setup-field secondary-control">
                       <span class="deps-summary-collapsed">
@@ -262,7 +286,7 @@
                     </summary>
                     <div class="config-body settings-body">
                       <div class="settings-row">
-                        <label class="settings-row-label" for="apiKey">OpenAI API key</label>
+                        <label class="settings-row-label" for="apiKey">OpenAI API key for agent and voice</label>
                         <div class="secret-row">
                           <input type="password" id="apiKey" placeholder="sk-…" autocomplete="off" />
                           <button type="button" class="btn ghost" id="revealKey" aria-label="Show API key">Show</button>
@@ -276,7 +300,7 @@
 
           </section>
           <section class="connect-section hidden" id="ipCard" aria-labelledby="connectHeading">
-            <h2 id="connectHeading">Connection status</h2>
+            <h2 class="section-title" id="connectHeading">Connection status</h2>
             <div class="connection-access">
               <div class="status-row hidden" id="webxrNetworkRow"><span class="label">WebXR URL</span><span class="mono" id="webxrNetwork"></span>
                 <button type="button" class="btn ghost hidden" id="startWebxr">Start WebXR</button>
@@ -317,7 +341,7 @@
 
       <main class="log-panel hidden" id="logPanel" aria-label="Logs">
         <header class="log-header">
-          <h2>Log</h2>
+          <h2 class="section-title">Log</h2>
           <div class="log-actions">
             <svg class="log-filter-icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12L9 9v4l-2 1V9z" fill="none" stroke="currentColor" stroke-linejoin="round"/></svg>
             <select id="logFilterLevel" aria-label="Filter log by level">
@@ -337,6 +361,6 @@
         <pre class="log" id="log" aria-live="polite"></pre>
       </main>
     </div>
-    <script type="module" src="/static/app.js?v=launcher-replay-2"></script>
+    <script type="module" src="/static/app.js?v=launcher-replay-3"></script>
   </body>
 </html>

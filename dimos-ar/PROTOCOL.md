@@ -43,7 +43,11 @@ client opens the advertised bulk path with the matching hello credentials; see
 the complete [handshake example](#hello-server--client).
 
 The bulk connection has no independent robot authority. It is bound to the live
-control session and acknowledged with `bulk_hello`. Images, LiDAR, model topology,
+control session and acknowledged with `bulk_hello`. While control remains live,
+the client can reconnect bulk with the same hello credentials. The new authenticated
+peer replaces the old one. Incomplete transfers and speech streams are retired,
+and complete immutable assets can be reused in the same bulk epoch. An open map
+resubscribes and receives a full grid. Images, LiDAR, model topology,
 checked trajectories, and route points use that lane. A control record is at most
 16 KiB; a batch is at most 64 KiB and 32 commands. Critical commands are never silently
 dropped; control overload retires the connection and its authority.
@@ -76,8 +80,11 @@ The default aggregate 1 MiB/s token bucket and fair shares apply only to outgoin
 model/trajectory/route assets and LiDAR downloads. Incoming localization pixels
 do not wait on this optional-data budget: each client still has one upload of at
 most 4 MiB, each ARB2 record remains at most 16 KiB, and the server yields after
-every chunk so controls can run. Client upload pumping is bounded to 16 chunks
-per display tick, a 256 KiB socket high-water mark, and the same 2 ms work budget.
+every chunk so controls can run. Client upload pumping uses a 2 ms work budget and sends up to 16 chunks per display
+tick, or one while dictating. With socket buffer metrics, uploads stay below 192 KiB
+of the 256 KiB ceiling so microphone frames have room. Without those metrics,
+the client requests chunk acknowledgements and permits four chunks in flight, or
+one while dictating.
 Admitted JPEG chunks are pumped before optional asset-record parsing consumes
 that display tick's work budget.
 Existing image-age checks, localization timeouts, and pose acceptance rules are
@@ -112,22 +119,27 @@ chunks. Each starts with the 12-byte little-endian ARB2 header: four ASCII bytes
 Start at offset zero and advance by the payload bytes sent. Each chunk including
 the header is at most 16 KiB. The server allows one active upload per paired
 socket, up to 4 MiB, with a 30-second upload and 5-second progress limit.
+The declaration may include boolean `ack_chunks` (default `false`). With
+`ack_chunks:true`, each non-final chunk is acknowledged on bulk with
+`{"type":"bulk_upload_ack","upload_id":42,"received_bytes":16372}`.
+`received_bytes` is the cumulative number of inner payload bytes received. The
+final chunk receives the terminal result instead.
 
 The server returns `bulk_upload_result` with the upload ID and status
 `accepted` or `rejected` after processing the final chunk. An accepted upload
 only confirms transport acceptance. The localization outcome arrives separately
-on control. A retired capture can be rejected with `code: "capture_retired"`.
+on control. Rejection codes include
+`capture_retired`, `invalid_localization` and `localization_failed`.
 Send `{"type":"bulk_upload_cancel","upload_id":42}` to retire the matching
 upload and receive `status: "cancelled"`. Invalid or expired transfers can close
-the bulk socket with code 1008. Speech uses the same upload slot and framing
-with its own declaration and size limits.
+the bulk socket with code 1008.
 
 ## Transport
 
 - Plain WebSocket on port **8787**. The dimOS machine runs the server; AR devices
   connect as clients.
 - Control uses JSON text frames. The paired bulk socket carries JSON metadata
-  and binary records, including ARB2 upload chunks and LiDAR/map downloads.
+  and binary records, including ARB2 transfers and ARV1 microphone frames.
 - Every JSON message is an object with a `type` field.
 - **Text framing:** outbound JSON text frames end with a single newline (`\n`).
   Clients accumulate incoming text and split on `\n` to recover complete
@@ -229,21 +241,21 @@ metric scale. When the predictive marker and nominal odometry positions differ,
 
 A headset-placed Go2 destination is converted through the current headset
 alignment and the inverse of the robot movement estimate before native
-navigation admission. The headset projects its preview and route through the
-forward movement estimate. Native map taps, planner geometry, and the admitted
-native destination retain native coordinates.
+navigation admission. ARModule projects the headset-admitted active route
+through the forward movement estimate for display. Native map taps, planner
+geometry, and the admitted native destination retain native coordinates.
 
 ## Multiple clients and replication
 
 The collaboration protocol is version **2**, advertised as `hello.protocol_version`.
-ARModule owns the robot's shared targets, authority, manual/agent mode, accepted
-preview and active goal. Headset tracking origins, input capture and interpolation
+ARModule owns the robot's shared targets, authority, manual/agent mode and active
+goal. Headset tracking origins, input capture and interpolation
 remain local. The supported validation target is two to five simultaneous clients.
 
 `interaction_state` is a complete revisioned snapshot. It contains `epoch` (robot
 interaction reference), `revision`, `mode`, `motion_busy`, `authority`, `target` (last edited
 canonical target), `targets` (retained navigation and per-group manipulation targets),
-`preview`, and `active_goal`. Poses use shared-map metres and XYZW quaternions.
+and `active_goal`. Poses use shared-map metres and XYZW quaternions.
 Targets contain `domain`, optional `group_id`, `position`, `orientation`, `revision`,
 `phase` (`draft`, `live`, `committed`), `sample_ts`, `sequence`, `speed_scale` and
 optional `gripper`. `sample_ts` is a server monotonic interpolation sample time,
@@ -271,25 +283,42 @@ indicators, exclude them from grabs, and retain Emergency Stop.
 |---|---|---|
 | `snapshot` | None | Return current state. |
 | `acquire` | `epoch`, `kind`, `source_id`, `acquisition_id`; optional pose and `group_id` | First accepted acquisition owns the robot. |
-| `takeover` | Same fields as `acquire`, `kind: "live"` | Reserve a marker grab in Agent mode; fence the interrupted turn and stop native motion before atomically switching to Manual and granting the lease. |
+| `takeover` | Same fields as `acquire`, `kind: "live"` or the robot indicator joystick | Reserve a navigation circle or robot sphere grab in Agent mode. Retire the interrupted turn and wait for native motion to stop before granting temporary authority. The selected mode remains Agent. |
 | `renew` | `epoch`, `lease_id` | Extend the current lease. |
 | `update` | `epoch`, `lease_id`, increasing `sequence`, pose; optional speed/gripper | Accept an exact intended target. |
-| `release` | Same credentials, increasing sequence and final pose | Atomically retain final pose and release live authority; live navigation submits its final goal. |
-| `confirm` | Same credentials, increasing sequence and frozen final pose | Commit selected navigation and release planning authority. |
+| `release` | Same credentials, increasing sequence and final pose (omit pose for joystick) | Atomically retain final pose and release live authority; live navigation submits its final goal. |
+| `confirm` | Same credentials, increasing sequence and a map target | Submit the map goal and release map authority. |
 | `cancel` | `epoch`, `lease_id` | Retire this interaction without confirming its draft. |
 | `cancel_acquire` | `epoch`, `acquisition_id` | Cancel pending acquisition; a late grant cannot restore it. |
 | `mode` | `epoch`, `mode` (`manual` or `agent`) | Change shared robot mode only while no interaction/agent turn owns it. |
 
+When a link is retired, motion and pending agent turns are discarded. The selected mode persists while native control is paused.
+Agent input requires fresh telemetry, a connected client and confirmed native recovery.
+Reconnection never replays a prompt or goal. An explicit Emergency Stop selects Manual. A link-triggered controlled stop retains the selected mode and requires no Resume.
+
+The reserved source `robot-indicator` acquires `kind: "joystick"` without a pose,
+map target or manipulation settings. It requires `nav_joystick`. On the first
+manual grant the server retires existing navigation and initiates a controlled
+stop, even for a stationary grab. Agent mode uses takeover. The server discards
+velocity samples during native stop recovery. Renew the lease even at neutral.
+Use `nav_joystick_request` with zero angular velocity and no duration. The
+server limits the planar speed magnitude to 0.12 m/s. A zero sample stops
+movement without releasing authority. Release, cancellation, suspension, lease
+expiry, disconnect and Emergency Stop retire the grab and stop direct drive.
+Releasing never commits a goal or resumes interrupted navigation.
+
 A takeover cannot replace another human lease or bypass an operation stop or
 uncertain native motion. Only one transition is admitted at once. Cancellation,
 disconnect, source reset, or a newer stop retires the pending acquisition; a late
-native acknowledgement may confirm Manual mode but cannot grant that retired
-interaction. The previous agent goal and queued continuations stay retired.
-Agent mode requires an explicit later `mode: "agent"` request after obsolete
-native work has drained. An unavailable Agent capability rejects Agent selection.
+native acknowledgement cannot grant that retired interaction. The previous agent
+goal and queued continuations stay retired. Releasing the circle leaves its final
+goal active. Releasing the sphere ends direct drive. Agent input reopens after the
+lease ends and navigation has drained and native motion is ready. A fresh prompt
+can supersede a released takeover goal and queue until Agent input reopens. An
+unavailable Agent capability rejects Agent selection.
 
 Before navigation commands, acquire a matching interaction kind. For example,
-use `live` for a direct navigation goal (`navigation_planning` for selected preview,
+use `live` for a direct navigation goal (`navigation_planning` for a map goal,
 `joystick` for direct drive). The epoch comes from `interaction_state`:
 
 ```json
@@ -326,29 +355,24 @@ Wait for an accepted `interaction_result`, take its `lease_id`, and renew every
 lease and increasing sequences; placeholders must be replaced with actual grant
 values. A joystick example needs its own `joystick` acquisition. Stop needs no lease.
 
-Selected navigation is a two-gesture planning session. **Its first release keeps
-the planning lease** (with `held: false`) until confirmation, cancellation,
-deselection, tracking loss, disconnect or expiry. Only that client requests an
-advisory path; every client sees the accepted shared draft and preview. An
-advisory navigation preview survives target jitter below 0.2 m and 15 degrees of
-yaw relative to the canonical aim captured for that preview (the native safe-goal
-endpoint can be offset from that aim). A worker result from an earlier target
-revision may be accepted only within those bounds and the same live epoch and
-planning lease. Larger changes invalidate the route; handover or reference reset
-always rejects the old result. Arm checked plans retain exact revision matching.
-Planning
-does not overwrite a previously executing goal/route. Selected arm planning
-releases editing authority when the hand opens; checked plans bind to the shared
-target revision rather than remaining owned by their creating client.
+Dragging the floor marker uses a live lease. Release submits the final pose and
+releases authority. Robot selection does not change navigation. In Agent mode,
+selecting a robot starts hands-free dictation. In Manual mode, selection alone
+only highlights the robot.
+
+Selected arm planning releases editing authority when the hand opens. Checked
+plans bind to the exact shared target revision.
 
 Send `interaction_request` with `action:"cancel_navigation"`, unique `request_id`,
 current `epoch`, and finite `goal_ts` matching the active navigation goal's `ts`.
-A connected client may cancel that manual goal without holding its movement lease.
+A connected client may cancel a Manual goal without holding its movement lease.
+During an Agent navigation takeover, only the lease owner may cancel while a
+lease exists. After release, a connected client may cancel the takeover goal.
 The ordinary `interaction_result` acknowledges acceptance or rejection; clients
 must not display successful cancellation before acceptance. A stale epoch or goal
 cannot cancel a replacement goal. Repeated request IDs return the cached result
-without repeating native effects. Manipulation ownership and agent mode reject this
-operation. Accepted cancellation retires navigation authority, previews and the
+without repeating native effects. Manipulation ownership and Agent mode outside
+a navigation takeover reject this operation. Accepted cancellation retires navigation authority and the
 active goal, stops native navigation through its guarded recovery service, and
 broadcasts the resulting state. Native admission stays closed until stop recovery
 is confirmed. It does not latch E-stop or modify manipulation state. Dedicated
@@ -386,8 +410,7 @@ Request deduplication is bounded per connection. Ordinary target snapshots may
 coalesce; critical command results cannot be silently dropped on queue overflow.
 
 Navigation and joystick requests carry `epoch`, `lease_id`, and `sequence`.
-Preview work requires the selected planning owner. Bare legacy motion packets
-never reach native ports. The server validates authority separately from clients'
+The server validates authority separately from clients'
 optimistic prediction. Owner input renders immediately; accepted target updates
 replicate at up to 20 Hz independently from robot command throttling. Remote
 interpolation never changes authoritative target poses or native commands.
@@ -486,7 +509,7 @@ connection, and replies with `hello`.
     "navigation": {
       "available": true,
       "reason": null,
-      "nav_goal": { "available": true, "reason": null, "preview": false },
+      "nav_goal": { "available": true, "reason": null },
       "nav_joystick": { "available": true, "reason": null },
       "nav_map": { "available": true, "reason": null }
     },
@@ -515,12 +538,12 @@ connection, and replies with `hello`.
 | `robot.base_height_m` | float | Height of the odometry pose origin above the ground, so a client can place a ground marker under a `pose`. |
 | `capabilities.*.available` | bool | Feature gate for client UI. Keys are `lidar`, `navigation`, `localization`, `estop`, `agent`, `manipulation`, and `object_detection`; every key is required. |
 | `capabilities.*.reason` | string \| null | Human-readable, non-null exactly when `available` is `false`. |
-| `capabilities.navigation.nav_goal` | `{ available, reason, preview }` | Can send `nav_goal_request`. All fields are required; boolean `preview` advertises advisory planning. |
+| `capabilities.navigation.nav_goal` | `{ available, reason }` | Advertises whether the client can send `nav_goal_request`. |
 | `capabilities.navigation.nav_joystick` | `{ available, reason }` | Can send `nav_joystick_request`. Always present. |
 | `capabilities.navigation.nav_map` | `{ available, reason }` | Can subscribe to the Go2 map independently of motion availability. Always present. |
 | `localization.providers` | `("fiducial_marker" \| "vps")[]` | Required metadata with provider inventory in canonical order: fiducial marker, then VPS. An explicit empty array means unavailable; missing metadata is invalid. |
-| `speech_transcription` | boolean (optional) | Server accepts browser audio for draft-only local dictation. Missing means unsupported. Agent capability is still required. |
-| `speech_transcription_reason` | string (optional) | At most 512 characters. Actionable installation reason when local dictation is unavailable. Clients can still use native browser recognition. |
+| `speech_transcription` | boolean (optional) | Server advertises streaming draft dictation when agent capability is available and the server has an OpenAI API key. Missing means unsupported. |
+| `speech_transcription_reason` | string (optional) | At most 512 characters. Describes a missing server prerequisite. |
 
 `navigation.available` describes motion availability. A recording may advertise
 `nav_map.available: true` while motion is unavailable. Clients that
@@ -611,13 +634,19 @@ handshake to this process.
 
 Live Go2 sessions include the optional `robot_link` object in the initial snapshot
 and on link transitions. `status` is `waiting` before first odometry, `online`
-while odometry is current, and `offline` when odometry expires.
+while odometry is current and the peer is connected, and `offline` otherwise.
+A Go2 peer loss or stale odometry blocks new motion immediately. After one
+second without fresh connected odometry, ARModule aborts current work with
+a controlled stop. Repeated disconnect events never restart that interval.
+Once feedback and motion admission recover, new commands need no Resume.
+An explicit Emergency Stop bypasses the grace period and remains latched
+across reconnection until the operator resumes with the current stop identity.
 `source_generation` is a nonnegative integer that advances on retirement.
 `motion_ready` is the server's motion admission fact, and `reason` is a string
 when admission is inhibited or null when available. A client retains the last
 pose for display while offline. While `robot_link` is present, apply a `pose` only
 when the link is online and the pose's `source_generation` matches the link.
-Older servers, replay, and stationary sources may omit these fields.
+Replay and stationary sources may omit these fields.
 
 **`nav.state`:** `"idle"` | `"following_path"` | `"resolved"`
 
@@ -628,7 +657,7 @@ not on the wire until it can actually be emitted.
 **`nav.outcome`:** non-null exactly when `nav.state` is `"resolved"`:
 `"succeeded"` | `"failed"`
 
-Where the robot is going, use **`nav_goal`** (route + terminal pose) and **`pose`**
+Where the robot is going, use **`interaction_state.active_goal`** (route + terminal pose) and **`pose`**
 (robot). `state.nav` reflects any active navigation — `nav_goal_request`, MCP
 `set_goal`, or any other dimOS goal source:
 
@@ -644,7 +673,7 @@ processing. Always present, same shape as `state.nav`.
 
 ### `agent_message`
 
-Assistant text. Broadcast. Sent only for textual `AIMessage` content.
+Broadcast text from a textual `AIMessage` or a native navigation start acknowledgement.
 
 ```json
 {
@@ -655,9 +684,30 @@ Assistant text. Broadcast. Sent only for textual `AIMessage` content.
 
 | Field | Type | Notes |
 |-------|------|-------|
-| `text` | string | Non-blank assistant text. No inbound 4000-character cap. |
+| `text` | string | Non-blank assistant reply. ARModule forwards at most two sentences, 30 words and 240 characters. |
 
-Human, tool, tool-only, and empty messages are not forwarded.
+Human, tool, empty, and assistant messages that contain tool calls are not forwarded.
+For an active headset prompt, ARModule can broadcast “Navigation started.” once
+when native navigation confirms a matching active goal. This confirms goal admission.
+The server suppresses a subsequent identical model reply for that turn.
+
+### `agent_delivery`
+
+Sent on control to the client that submitted `user_message_request`.
+
+```json
+{"type":"agent_delivery","status":"accepted"}
+```
+
+| Status | Meaning |
+| --- | --- |
+| `accepted` | The prompt was published to native dimOS `human_input`. |
+| `queued` | The current turn's client has one pending prompt, which a later prompt by that client can replace. A fresh prompt may also be queued while a released takeover goal is cancelled and Agent input reopens. |
+| `rejected` | The prompt could not be dispatched or queued, or the pending prompt was discarded. |
+
+When the agent becomes idle, ARModule attempts to dispatch the pending prompt and
+sends another delivery status. Delivery reports prompt admission. Agent replies are
+broadcast separately as `agent_message`.
 
 ### `agent_skill`
 
@@ -860,6 +910,9 @@ required. There is no standing camera policy or additional camera-info message.
 `localization_tracking` (client → server) contains `tracking_reference_id` (nonempty,
 at most 128 characters), finite nonnegative cumulative `travel_m`, boolean `active`,
 and optional `alignment_id` identifying a previously accepted headset map fix.
+An active report may include both `tracking_position` (three finite coordinates in
+the headset tracking frame, in metres) and `tracking_ts` (finite sample timestamp
+in client time). Send the sample fields together and omit them when inactive.
 Send once per second while active and immediately on activation, reference changes,
 and accepted fixes. Travel is measured at 10 Hz in native headset tracking coordinates,
 with a 5 cm displacement deadband. Visibility loss or a sampling gap over 0.5 seconds
@@ -878,6 +931,15 @@ capture begins. If it expires, the headset captures the same tag batch without a
 geometry check. Once the batch starts, it runs to completion within the
 collection deadline, even when the projected pose moves outside the gate.
 Explicit re-localization requests a tag batch without a geometry check.
+
+With marker-only localization and an accepted tag alignment, a fresh tracking
+sample at a horizontal distance of at least 3 m from the robot arms an approach
+correction. Re-entering within 2 m triggers an ungated three-frame tag batch. The
+server uses the robot pose at the tracking sample time and requires a fresh sample
+for each new batch. The window ends at the first successful fix or after three
+total attempts. A miss or partial sighting can trigger a fresh batch after 0.5 seconds
+within that limit. After three unsuccessful attempts, ordinary drift correction
+resumes. Returning to at least 3 m rearms the approach.
 
 Without an accepted alignment, setup tries VPS first. Two unsuccessful actual robot
 or headset VPS queries allow a marker attempt. Unavailable runtime camera/pose data,
@@ -934,14 +996,18 @@ Clients ignore stale capture status and retire matching submission deadlines.
 `reason:"vps_failed_using_marker"` without an episode ID announces the marker
 fallback in the current context. Initial query failures reset with the tracking
 reference or an accepted alignment. Transient capture and processing failures
-retry automatically. Robot-only status can arrive without a capture identity.
+retry automatically. Manual tag detection and initial tag-only localization have
+a 0.5-second cooldown on a miss. Cloud admission and pose availability may
+delay the next request further. A partial tag sighting can trigger one ungated
+follow-up after 0.5 seconds. Normal aligned misses retry after two seconds.
+Robot-only status can arrive without a capture identity.
 
 Every robot/headset camera-query HTTP POST shares a limit of three dispatches per
 rolling 30 seconds. Authentication is excluded; a repeated query after token refresh
 counts again. Reserve at dispatch after local frame validation; dispatched failures
 and cancellation consume admission. One cloud task runs at a time, with fair turns
 between shared robot work and headset captures. A collecting headset owns its next
-cloud turn. Failed attempts retry after two seconds, subject to admission, without
+cloud turn. Failed cloud attempts retry after two seconds, subject to admission, without
 a retry-count ceiling. Images are recaptured after waits; tags remain available
 while cloud queries are rate-limited.
 
@@ -977,16 +1043,9 @@ fields may be added later (`speed_mps`, `yaw_rate_rad_s`); clients ignore unknow
 
 ### Navigation routes in `interaction_state`
 
-Nested boolean `preview: true` identifies an advisory path in the shared
-interaction snapshot. Omitted/false denotes active navigation. Store previews separately;
-they never replace active goal facts or change `state.nav`. Empty previews omit `pose`
-and use `path_poses: []` when the map/odometry is unavailable or planning fails.
-Preview coordinates use the same shared-map projection as active paths.
-
-Active navigation in shared `map`: the planned route plus the terminal pose where
-the robot intends to finish. Published through revisioned `interaction_state`
-facts and a `route_ref` that identifies bulk route records. The following
-examples show assembled route data.
+The revisioned `interaction_state.active_goal` contains the terminal pose in shared
+`map` and a `route_ref` when bulk route records are available. The following example
+shows assembled route data.
 
 ```json
 {
@@ -1007,8 +1066,8 @@ examples show assembled route data.
   places on position and 4 on yaw (~1 mm, ~0.006°). |
 | `ts` | dimOS `Path.ts` (same clock family as `pose.ts` / `ts_odom`). |
 
-Empty `path_poses` clears the visualization — navigation finished, was cancelled,
-or no plan exists. `pose` is omitted on clear:
+An empty native path clears the route geometry and omits the terminal `pose`.
+When navigation finishes or cancellation is accepted, `active_goal` becomes `null`.
 
 ```json
 {
@@ -1045,10 +1104,10 @@ The `bulk_binary_begin` envelope uses `kind:"navigation_map"` with standard
 (viewport sequence), `snapshot_sequence`, `odom_reference_id`,
 `source_generation`, `shared_frame_id`, `map_odom_rotation` (unit quaternion
 `[x,y,z,w]` rotating native odometry into the shared map frame), dimensions (`width`, `height`), metres-per-cell
-`resolution`, `origin:[x,y]`, `robot:[x,y,yaw]`, `target:[x,y] | null`,
+`resolution`, `origin:[x,y]`, `robot:[x,y,yaw]`, `target:[x,y,yaw] | null`,
 `height_count`, `route_count`, `grid_id` (64 lowercase hex characters) and
 `grid_included` (boolean). Positions are in native odometry metres, and yaw is
-in radians. Standard ARB2 chunks carry these concatenated bytes:
+in radians. Target yaw comes from the native path endpoint or the accepted goal before a path arrives. Standard ARB2 chunks carry these concatenated bytes:
 
 1. When `grid_included` is true, `width * height` signed 8-bit costs in row-major order with X increasing
    within a row and Y increasing between rows. The origin is the lower corner
@@ -1190,30 +1249,7 @@ RPC admission service, retaining the current authority epoch and revision.
 
 Gated on `hello.capabilities.navigation.nav_goal`.
 
-Optional boolean `preview: true` requests planning only. Clients MUST send it only
-when `hello.capabilities.navigation.nav_goal.preview === true`. Omitted/false
-keeps normal behavior.
-Preview computation runs off the WebSocket loop using raw odometry and the global
-costmap, and never publishes motion, cancels navigation, or mutates `state.nav`.
-Accepted previews are published in the revisioned `interaction_state.preview`.
-Active routes use `interaction_state.active_goal`; neither emits a standalone message.
-
-Clients keep at most one preview request outstanding, retain only the latest desired
-aim, and discard replies whose captured aim or interaction generation is obsolete.
-The optional finite `state.nav_preview_costmap_ts` is the latest global costmap timestamp;
-a change invalidates an outstanding preview and schedules a refresh. It is independent
-of `state.nav`. Preview requests use a 0.35 s minimum interval, 0.20 m movement gate,
-and also refresh after material heading changes or a new costmap. Confirmation sends
-a normal goal even if no preview path is available.
-
-A preview request may include `preview_id`, a non-empty string of at most 128
-characters, only alongside `preview: true`. The server echoes it on every preview
-response, including empty paths and responses while that client’s planner is busy.
-New clients supply an identifier and accept only the current matching reply.
-Navigation previews and routes use revisioned interaction snapshots and bulk references.
-A client retires a request after five seconds, discards late replies, and queues its
-latest aim under the normal throttle. A preview reply without an identifier disables
-preview for that connection. Neither condition prevents normal goal confirmation.
+Active routes arrive in `interaction_state.active_goal` with bulk route references.
 
 ### `nav_joystick_request`
 
@@ -1298,18 +1334,20 @@ losing the headset cannot leave the robot walking. This ordinary controlled Stop
 does not create the explicit Emergency Stop latch. Observer disconnects cannot
 cancel another owner's manipulation, and late owner retirement is generation
 fenced. A failure to confirm controlled cancellation retains the native stopped
-or uncertain guard.
+or uncertain guard. This guard blocks new motion without creating an operator stop identity.
 
-The repository's Go2 blueprints use `ARReplanningAStarPlanner`, a subclass of
-the installed native planner. Its private dimOS `ar_navigation_status` topic
+The two Go2 AR blueprints use `ARReplanningAStarPlanner`, a subclass of the
+installed native planner. Its `ARGlobalPlanner` uses the repository's
+[clearance-weighted grid search](../docs/armodule.md#go2-route-planning-and-customization).
+The private dimOS `ar_navigation_status` topic
 captures the immutable submitted goal timestamp and accepted/succeeded/failed
 phase under the native planner lock. ARModule ignores uncorrelated native Bool
 terminal messages after an AR goal has been issued. A delayed old-goal terminal
 therefore cannot clear a newer shared goal. Native stop also installs a timestamp
 tombstone under that lock: a queued goal created before the stop cannot restart
 motion, and a later explicit goal can resume it. This changes no WebSocket message.
-The native planning algorithm still owns obstacle avoidance, arrival detection,
-and cancellation: the adapter cannot guarantee that an upstream monitoring
+Native dimOS still owns route smoothing, local obstacle avoidance, arrival detection
+and cancellation. The adapter cannot guarantee that an upstream monitoring
 thread never makes an incorrect decision from its own stale internal samples.
 Hardware validation remains necessary for that backend behavior.
 
@@ -1397,8 +1435,9 @@ optional `code`/`message` plus action-specific fields. A `planned` result includ
 `plan_id`, `target_revision`, `joint_names`, `trajectory` (time/positions), and
 `duration`. The checked plan is robot-owned and replayed to late joiners. Editing
 release preserves a plan for an unchanged target; changing target settings
-retires it. Native execution remains robot-owned after editing release or client
-disconnect.
+retires it. Native execution remains robot-owned after editing release. Losing the last
+client triggers controlled cancellation. An observer leaving cannot cancel
+another client's work.
 
 `manipulation_state` is a compact native snapshot, normally sent at 10 Hz and
 replayed on connection. Model and checked trajectory data travel by revision on
@@ -1443,7 +1482,8 @@ Response: `state`.
 
 Client command (`*_request`). ARModule publishes the string on dimOS
 `human_input: Out[str]` when `hello.capabilities.agent` is available and the
-stream is wired. Last-command-wins; conversation is process-global.
+stream is wired, subject to runtime admission. The conversation is process-global.
+See `agent_delivery` for the submitting client's status.
 
 ### Passive multiplayer presence
 
@@ -1506,40 +1546,85 @@ stale returns `No client pose`.
 | Lane | Direction | Messages |
 | --- | --- | --- |
 | Control | Client → server | `hello_request`, `state_request`, `interaction_request`, `manipulation_request`, `navigation_map_request`, `nav_goal_request`, `nav_joystick_request`, `estop_request`, `resume_operation_request`, `lidar_settings_request`, `user_message_request`, `client_pose`, `client_presence`, `client_error`, `localization_start_request`, `localization_tracking`, `localization_capture_progress` |
-| Control | Server → client | `hello`, `state`, `interaction_state`, `interaction_result`, `manipulation_state`, `manipulation_result`, `pose`, `agent_message`, `agent_skill`, `presence_state`, `localization_observations_request`, `localization_context`, `localization_result`, `localization_status`, `speech_transcription_result` |
-| Bulk | Client → server | `bulk_hello_request`, `bulk_get`, `navigation_map_grid_ack`, `bulk_upload_begin`, `bulk_upload_cancel`, `speech_transcription_cancel`, ARB2 upload chunks |
-| Bulk | Server → client | `bulk_hello`, `bulk_record`, `bulk_error`, `bulk_upload_ready`, `bulk_upload_result`, binary LiDAR and navigation map records |
+| Control | Server → client | `hello`, `state`, `interaction_state`, `interaction_result`, `manipulation_state`, `manipulation_result`, `pose`, `agent_delivery`, `agent_message`, `agent_skill`, `presence_state`, `localization_observations_request`, `localization_context`, `localization_result`, `localization_status`, `speech_transcription_result` |
+| Bulk | Client → server | `bulk_hello_request`, `bulk_get`, `navigation_map_grid_ack`, `bulk_upload_begin`, `bulk_upload_cancel`, `agent_audio_request`, `agent_audio_cancel`, `speech_start`, `speech_commit`, `speech_cancel`, ARB2 upload chunks, ARV1 microphone frames |
+| Bulk | Server → client | `bulk_hello`, `bulk_record`, `bulk_error`, `bulk_upload_ready`, `bulk_upload_ack`, `bulk_upload_result`, `bulk_binary_begin`, ARB2 LiDAR, navigation map and agent audio chunks |
 
-**Browser dictation.** When `hello.speech_transcription` is true and agent capability
-is available, a browser can upload a recording on its authenticated bulk socket:
-`{type:"bulk_upload_begin",kind:"speech",upload_id,total_bytes,request_id,mime_type}`.
-The existing `bulk_upload_ready`, ARB2 chunks and `bulk_upload_result` framing applies.
-`request_id` is 1–128 characters; a recording is 6 bytes–2 MiB, at most 30 seconds.
-Allowed MIME containers are `audio/webm`, `audio/ogg`, `audio/mp4`, and `audio/wav`,
-with optional codec parameters. One upload slot is shared with localization: audio
-waits for an existing upload and cancelling localization cannot cancel audio.
-The server permits one pending recording per client and at most four across clients;
-the native transcriber admits only one operation and keeps admission after cancellation
-until that work actually finishes. It uses installed dimOS audio decoding and local
-Whisper. First use can prepare/download the configured model under normal dimOS behavior;
-preparation has a 180-second allowance and warm transcription has 45 seconds.
-Control remains responsive during both operations.
+### Agent reply audio
 
-The server advertises and admits local dictation only when PyAV
-and either `faster-whisper` or `openai-whisper` are
-installed. The focused `dimos-ar[speech]` extra supplies faster-whisper without
-requiring the full dimOS web or agent extras. Missing prerequisites are described
-by `hello.speech_transcription_reason`; probing availability never loads a model.
+Request a spoken reading on the paired bulk socket with the exact text of the latest
+`agent_message`.
 
-Correlated control replies use
-`{type:"speech_transcription_result",request_id,status,text?,message?}`. `status` is
-`preparing`, `transcribing`, `completed`, or `rejected`; only `completed` contains
-the transcript (`text`, at most 2000 characters). `message` is an optional error
-description, at most 512 characters. `{type:"speech_transcription_cancel",request_id}`
-on bulk retires the matching waiter; upload cancellation still uses its upload ID.
-Clients discard replies after cancellation, disconnection or replacement recording.
-Dictation only edits the wearer draft: it never publishes `human_input` or issues
-an agent goal until the wearer explicitly presses Send.
+```json
+{"type":"agent_audio_request","request_id":1,"text":"Heading to the kitchen."}
+```
+
+`request_id` is an integer from 1 through 2³¹ inclusive. `text` must be valid UTF-8,
+non-blank and 1–240 characters. Invalid requests can close bulk with code 1008.
+A newer request supersedes pending audio on that socket. The server shares one
+synthesis result per reply across clients. It releases audio only after the provider
+completes the response and the audio transcript matches the reply after Unicode NFC
+and whitespace normalization. If a reused provider connection drops, synthesis can
+retry once on a fresh connection within the same deadline.
+
+The server sends `bulk_binary_begin` with `kind:"agent_audio"`, the current bulk
+`epoch`, a uint32 transfer `id`, the original `request_id` and `total_bytes`.
+Audio is raw mono signed 16-bit little-endian PCM at 24,000 Hz. The byte count must
+be even and at most 720,000 bytes (15 seconds). Each binary WebSocket frame starts
+with the 12-byte ARB2 header: four ASCII bytes `ARB2`, the uint32 transfer ID and
+a uint32 byte offset, both little-endian. Payload offsets advance from zero with no
+gaps or overlaps. The frame including the header is at most 16,384 bytes.
+A zero-byte begin for the matching request signals unavailable audio or aborts
+a stale transfer. Display the text reply even when audio is unavailable.
+
+On interruption or timeout, send `{"type":"agent_audio_cancel","request_id":1}`
+on the paired bulk socket and discard any buffered audio for that request.
+The server stops sending queued chunks for the matching request on that socket
+and sends no acknowledgement. A stale ID has no effect, and cancellation leaves
+the shared synthesis available to other peers. Ignore chunks already in flight.
+
+### Streaming speech input
+
+When `hello.speech_transcription` is true, use the paired bulk socket to open one
+stream with `{"type":"speech_start","request_id":"draft-1"}`. The ID is a non-blank
+string of 1–128 characters. The server admits one stream per bulk socket and at
+most four across clients. Starting again with the same active ID is ignored.
+
+Wait for `ready` on control before sending audio. Each binary frame contains four
+ASCII bytes `ARV1` followed immediately by raw mono signed 16-bit little-endian
+PCM at 24,000 Hz. The frame must be even-length and 6–16,384 bytes including the
+header. The audio belongs to the ready stream on that socket and shares no
+localization upload slot. Malformed frames can close bulk with code 1008.
+
+Send `{"type":"speech_commit","request_id":"draft-1"}` to commit the audio since
+the previous commit. An empty commit is ignored. The stream stays open for more
+audio and commits under the same ID. Cancel with
+`{"type":"speech_cancel","request_id":"draft-1"}`. Cancellation and disconnect
+retire the stream. Ignore results for inactive request IDs.
+
+The server sends `speech_transcription_result` on control with the same
+`request_id` and one of these statuses.
+
+| Status | Payload and meaning |
+| --- | --- |
+| `ready` | Empty `text`. The stream can accept microphone frames. |
+| `partial` | Cumulative `text` for the current segment, up to 2,000 characters. Replace the interim text with each update. |
+| `completed` | Final `text` for one committed segment, up to 2,000 characters. Replace the interim text and retain the finalized segment. An empty string discards an unrecognized, failed or overlong segment without ending capture. Results follow commit order except that a standalone STOP token is forwarded immediately as a partial and fences earlier outstanding commands. |
+| `rejected` | `message` describes an admission or stream failure. |
+
+Transcription itself never moves the robot. In Agent mode with no selection,
+release commits a draft and only Send issues a `user_message_request`. With a
+selected robot, one second of silence commits a turn. The client sends each
+completed turn as a `user_message_request` automatically and keeps capturing
+during replies. A recognized standalone “stop” in a partial or final transcript
+requests emergency stop immediately and discards the turn. No transcript is
+available if the microphone, network or speech provider is unavailable.
+Clients cancel a congested stream or a stream whose oldest outstanding commit
+has waited ten seconds and discard late commands. While the robot is selected,
+transient capture failures retry after 0.5, 1 and 2 seconds. A nonempty final
+transcript resets that retry counter. Permission failures and exhausted automatic
+retries require manual microphone retry. An interrupted manual turn restores the
+draft from before that recording on STOP.
 
 ## Localization qualification and coordinate correction
 
@@ -1586,8 +1671,7 @@ in (0, 180], and preference is finite and nonnegative. Changes apply at restart.
 A robot clock/frame reset retires pending work and connections; AR navigation
 requires restarting dimOS mapping with a fresh map.
 
-See [metric source calibration](#metric-source-calibration) for the rigid metric
-boundary and [WebXR calibration](../clients/webxr/CALIBRATION.md) for headset camera setup.
+See [coordinate conventions](#coordinate-conventions) for the metric frame definitions and [WebXR calibration](../clients/webxr/CALIBRATION.md) for headset camera setup.
 
 ## Manipulation details
 

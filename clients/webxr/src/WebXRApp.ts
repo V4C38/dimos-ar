@@ -50,7 +50,7 @@ export class WebXRApp extends xb.Script {
   get sound() { return this.inputController.sound; }
   get mainMenu() { return this.inputController.menu; }
   get interaction() { return this.inputController.rays; }
-  get navigationFloor() { return this.inputController.floor; }
+
   get tracking() { return this.sessions.tracking; }
   get session() { return this.sessions.session; }
   get reference() { return this.sessions.referenceSpace; }
@@ -66,8 +66,8 @@ export class WebXRApp extends xb.Script {
     this.add(new THREE.HemisphereLight(0xffffff, 0x444444, 1.2));
     this.add(this.presence.object);
     this.add(client.manipulation.object, client.robot.object, client.lidar.object, client.route.object,
-      client.markers.object, client.navigation.marker.object, client.navigation.probeRoot,
-      client.navigation.draftMarker.object, client.previewRoute.object, client.notifications.object);
+      client.markers.object, client.navigation.marker.object,
+      client.notifications.object);
     this.environmentDepth = new EnvironmentDepthRenderer(xb.core.renderer);
     this.inputController.init({ input });
     client.start();
@@ -82,7 +82,7 @@ export class WebXRApp extends xb.Script {
     const current = this.sessions.sample(time, frame);
     if (!current || !frame) { this.client.session.presence.publish(() => ({ pointers: [], panel: null }), false); this.presence.update([]); return; }
     const { viewer, reference, deltaS } = current;
-    this.environmentDepth?.update(frame, viewer, [this.client.robot.object, this.client.route.object, this.client.previewRoute.object, this.client.manipulation.object]);
+    this.environmentDepth?.update(frame, viewer, [this.client.robot.object, this.client.route.object, this.client.manipulation.object]);
     const { position: p, orientation: q } = viewer.transform;
     this.client.tick({ position: [p.x, p.y, p.z], orientation: [q.x, q.y, q.z, q.w] }, this.inputController.readJoystick(), false);
     this.client.robot.orientFeedback(new THREE.Vector3(p.x, p.y, p.z));

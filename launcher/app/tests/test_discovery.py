@@ -55,7 +55,7 @@ async def test_selected_can_is_injected_without_profile_mutation(app_context, mo
     start = AsyncMock()
     monkeypatch.setattr(app_context.manager, "start_armodule", start)
     monkeypatch.setattr(app_context.manager, "snapshot", dict)
-    await app.api_armodule_start(app.StartBody(blueprint="openyam_ar_planner", profile_id="bench", source=app.SourceBody(mode="device", device_id="can2")), context=app_context)
+    await app.api_armodule_start(app.StartBody(blueprint="openyam_ar_teleop", profile_id="bench", source=app.SourceBody(mode="device", device_id="can2")), context=app_context)
     assert start.call_args.kwargs["can_port"] == "can2"
     assert start.call_args.kwargs["armodule_config"] == {"robot_display_name": "Bench"}
 
@@ -113,7 +113,7 @@ async def test_arm_recording_requires_file_and_never_falls_back_to_hardware(app_
     start = AsyncMock()
     monkeypatch.setattr(app_context.manager, "start_armodule", start)
     with pytest.raises(HTTPException, match="Choose an OpenYAM recording"):
-        await app.api_armodule_start(app.StartBody(blueprint="openyam_ar_planner",
+        await app.api_armodule_start(app.StartBody(blueprint="openyam_ar_teleop",
             profile_id="arm", source=app.SourceBody(mode="simulated", playback="recording")), context=app_context)
     start.assert_not_awaited()
 
@@ -132,7 +132,7 @@ async def test_arm_recording_passes_validated_stream_binding_to_process(app_cont
     monkeypatch.setattr(app_context.manager, "start_armodule", start)
     monkeypatch.setattr(app_context.manager, "snapshot", dict)
     monkeypatch.setattr(app_context.robot_profiles, "snapshot", lambda *args: {})
-    await app.api_armodule_start(app.StartBody(blueprint="openyam_ar_planner", profile_id="arm",
+    await app.api_armodule_start(app.StartBody(blueprint="openyam_ar_teleop", profile_id="arm",
         source=app.SourceBody(mode="simulated", playback="recording", replay=str(path), streams=streams)), context=app_context)
     validate.assert_awaited_once_with("/selected/python", str(path), "openyam", streams)
     assert start.call_args.kwargs["replay"] == str(path)

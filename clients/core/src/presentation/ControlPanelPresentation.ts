@@ -14,7 +14,7 @@ export const CONTROL_PANEL_LAYOUT = { width: 0.9, height: 0.76, margin: 0.05, co
 export const CONTROL_PANEL_SECTION = { left: -0.4, width: 0.8, height: 0.03, fontDp: 19, color: "#aeaeb2", depthM: 0.006 } as const;
 /** Metre-space design coordinates, before the calibrated host scale. */
 export const CONTROL_PANEL_CONTROLS = { height: 0.064, iconSize: 0.072, gap: 0.02 } as const;
-export const CONTROL_PANEL_MESSAGE = { height: 0.12, padding: 0.028, captionHeight: 0.02, captionY: 0.033, textY: -0.016, textHeight: 0.057 } as const;
+export const CONTROL_PANEL_MESSAGE = { height: 0.132, padding: 0.028, captionHeight: 0.02, captionY: 0.044, textY: -0.014, textHeight: 0.082 } as const;
 export const CONTROL_PANEL_SCALE = { setup: 0.432, runtime: 0.432 * 0.8 } as const;
 export const CONTROL_PANEL_TYPE = { dpToMetres: 0.000868, labelScale: 1.35, buttonDp: 26 } as const;
 export function controlPanelTab(count: number, index: number): { x: number; width: number } {
@@ -29,7 +29,7 @@ export const CONTROL_PANEL_COPY = {
   robot: "Robot", headset: "Headset", relocalize: "Re-localize", localizeRobot: "Localize robot", setup: "Setup",
   done: "Done", back: "Back", connect: "01 Connect", connected: "✓ Connected", localization: "02 Localization",
   continue: "Continue", skip: "Skip", reconnect: "Reconnect", tryAgain: "Try again", dismiss: "Dismiss",
-  manualGuidance: "Drag the marker, or select the robot and aim at the floor.\nPinch or click to preview, then again to move.",
+  manualGuidance: "Drag the circle marker to issue navigation goals\nOr open the map and place goals on it directly",
   alignmentTitle: "Check localization",
   alignmentGuidance: "Tracking resumed. Robot localization may have shifted.\nRe-localize if its displayed position looks incorrect.",
   localizationComplete: "Localization complete",
@@ -110,6 +110,14 @@ export function clampArmPanelScale(scale: number): number {
   return Math.max(ARM_PANEL_STYLE.minScale, Math.min(ARM_PANEL_STYLE.maxScale, scale));
 }
 
+export const HEADER_ICON_STEP = CONTROL_PANEL_CONTROLS.iconSize + CONTROL_PANEL_CONTROLS.gap / 2;
+export const PANEL_MAP_SEGMENTS: readonly (readonly [number, number])[] = [
+  [-.018,-.015],[-.006,-.010], [-.006,-.010],[.006,-.015], [.006,-.015],[.018,-.010],
+  [.018,-.010],[.018,.015], [.018,.015],[.006,.010], [.006,.010],[-.006,.015],
+  [-.006,.015],[-.018,.010], [-.018,.010],[-.018,-.015],
+  [-.006,-.010],[-.006,.015], [.006,-.015],[.006,.010],
+];
+
 /** Shared thumbtack icon, in design metres, as independent line-segment endpoints. */
 export const PANEL_PIN_SEGMENTS: readonly (readonly [number, number])[] = [
  [-.005,.007],[.005,.007], [-.005,.007],[-.003,.001],
@@ -160,23 +168,23 @@ export function robotConnectionLabel(phase: SessionLinkPhase): string {
   }
 }
 
-/** A robot can go offline while the headset's control socket stays connected. */
-export class Go2RecoveryReview {
-  private connected = false;
-  private interrupted = false;
+const ALIGNMENT_REVIEW_LOSS_S = 5;
 
-  observe(view: ARModuleSessionState): boolean {
-    const link = view.state?.robot_link;
-    if (view.connection !== "ready" || link?.status === "offline") {
-      if (this.connected) this.interrupted = true;
+/** Qualify an uninterrupted run of unavailable world tracking before offering review on recovery. */
+export class TrackingLossReview {
+  private loss: { atS: number; aligned: boolean } | null = null;
+
+  observe(tracking: boolean, aligned: boolean, nowS: number): boolean {
+    if (!tracking) {
+      this.loss ??= { atS: nowS, aligned };
       return false;
     }
-    if (link?.status !== "online") return false;
-    const recovered = this.interrupted;
-    this.connected = true;
-    this.interrupted = false;
-    return recovered;
+    const loss = this.loss;
+    this.clear();
+    return loss?.aligned === true && nowS - loss.atS >= ALIGNMENT_REVIEW_LOSS_S;
   }
+
+  clear(): void { this.loss = null; }
 }
 
 export type StatusTone = "error" | "warn" | "success" | "neutral" | "muted";
@@ -280,7 +288,7 @@ export interface CaptureStatusText {
 export function localizationCaptureStatus(
   sessionView: ARModuleSessionState,
   episodeView: LocalizationCaptureState,
-  nowS: number = 0,
+  _nowS?: number,
 ): CaptureStatusText {
   if (sessionView.connection !== "ready") {
     return { text: "Inactive — not ready", color: "muted" };
@@ -294,19 +302,22 @@ export function localizationCaptureStatus(
   }
   if (sessionView.localizationNotice) return { text: sessionView.localizationNotice, color: "warn" };
 
+  const elapsed = episodeView.elapsedS === undefined ? "" : ` · ${episodeView.elapsedS.toFixed(1)}s`;
   switch (episodeView.phase) {
     case "idle":
       return { text: "Ready to scan", color: "neutral" };
     case "waiting_for_geometric_gate":
       return { text: "Look toward the robot to scan", color: "warn" };
     case "waiting_for_retry":
-      return { text: "Localized — correction retry pending", color: "muted" };
+      return { text: episodeView.serverRetryInS === undefined
+        ? `Retrying${elapsed}` : `Retry in ${episodeView.serverRetryInS.toFixed(1)}s`, color: "neutral" };
     case "awaiting_result":
-      return { text: "Checking the capture…", color: "neutral" };
+      return { text: `${localizationKind(sessionView) === "marker" ? "Detecting tag" : "Localizing"}${elapsed}`, color: "neutral" };
     case "capturing":
-      return { text: `Scanning ${".".repeat(1 + Math.floor(nowS / 0.4) % 3)}\n${episodeView.purpose === "headset" ? "Look around the mapped room" : "Look at the marker"}`, color: "neutral" };
+      return { text: episodeView.observationCount && episodeView.capturedCount !== undefined
+        ? `Capturing image ${episodeView.capturedCount}/${episodeView.observationCount}` : "Capturing image", color: "neutral" };
     case "failed":
-      if (episodeView.retryInS != null) return { text: "Retrying scan automatically…", color: "neutral" };
+      if (episodeView.retryInS != null) return { text: `Retrying${elapsed}`, color: "neutral" };
       return {
         text: episodeView.lastError ? `Capture failed — ${episodeView.lastError}` : "Capture failed",
         color: "error",
@@ -325,14 +336,28 @@ export function operatingMode(view: ARModuleSessionState, fallback: OperatingMod
 /** Shared mode policy; native authority remains the source whenever it is available. */
 export class OperatingModeController {
   private fallback: OperatingMode = "manual";
+  private lastSharedMode: OperatingMode | null = null;
   constructor(private readonly options: { resetFallbackWithSharedState?: boolean } = {}) {}
-  effective(view: ARModuleSessionState): OperatingMode { return operatingMode(view, this.fallback); }
+  effective(view: ARModuleSessionState): OperatingMode {
+    return operatingMode(view, this.lastSharedMode === null ? this.fallback : "manual");
+  }
+  observe(view: ARModuleSessionState): void {
+    if (view.interaction) this.lastSharedMode = this.effective(view);
+  }
+  /** Keep the menu stable across a transport gap. Control paths use effective(). */
+  displayed(view: ARModuleSessionState): OperatingMode {
+    if (view.interaction || (view.connection === "ready" && view.capabilities?.agent.available === false)) {
+      return this.effective(view);
+    }
+    return this.lastSharedMode ?? this.fallback;
+  }
   set(view: ARModuleSessionState, mode: OperatingMode, requestMode: (mode: OperatingMode) => void): void {
     if (mode === "agent" && view.capabilities?.agent.available !== true) {
       throw new Error("hello.capabilities.agent is not available");
     }
-    if (view.interaction) requestMode(mode);
-    else this.fallback = mode;
+    if (view.interaction) {
+      if (view.interaction.mode !== mode) requestMode(mode);
+    } else if (this.lastSharedMode === null) this.fallback = mode;
   }
   reset(view: ARModuleSessionState): void {
     if (!view.interaction || this.options.resetFallbackWithSharedState) this.fallback = "manual";
@@ -349,7 +374,7 @@ export function isSelectionEligible(
 }
 
 export function isAgentEnabled(view: ARModuleSessionState, setupCompleted: boolean, mode: OperatingMode): boolean {
-  return setupCompleted && mode === "agent" && view.connection === "ready" && view.capabilities?.agent.available === true && view.state?.robot_link?.motion_ready !== false;
+  return setupCompleted && mode === "agent" && !view.state?.safety?.stopped && view.connection === "ready" && view.capabilities?.agent.available === true && view.state?.robot_link?.motion_ready !== false;
 }
 
 export function isManualControlEnabled(

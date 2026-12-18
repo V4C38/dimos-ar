@@ -8,6 +8,7 @@ export class IntegrationArmGolden {
   private state: any;
   private target: any;
   private plan: any = null;
+  private previewedPlanId: string | null = null;
   private executedPlanId: string | null = null;
   private serial = 0;
   private followSequence = 0;
@@ -33,7 +34,18 @@ export class IntegrationArmGolden {
     };
   }
   tick(): void {
+    // Observe the one-second preview during playback, even on a slow editor frame.
+    const arm = this.root.manipulation.core;
+    if (arm.presentation.previewRequested && arm.interaction.plan && this.state.execution === "idle") {
+      this.previewedPlanId = arm.interaction.plan.plan_id;
+    }
     this.state.ts = getTime(); this.state.observations.arm.measured_at = getTime(); this.peer.send(this.state);
+  }
+  resume(): void {
+    this.actions.add("resume_operation_request");
+    this.state.stopped = false;
+    this.state.execution = "idle";
+    this.tick();
   }
   command(command: any): boolean {
     if (command.type === "interaction_request") {
@@ -50,7 +62,7 @@ export class IntegrationArmGolden {
     if (command.type === "estop_request") { this.actions.add("estop_request"); this.state.stopped = true; this.state.following = false; this.state.plan = null; return false; }
     if (command.type !== "manipulation_request") return false;
     this.actions.add(command.action);
-    if (!["cancel", "release", "resume"].includes(command.action) && !this.peer.authorizes(command))
+    if (!["cancel", "release"].includes(command.action) && !this.peer.authorizes(command))
       throw new Error("Unfenced golden arm command");
     const reply: any = { type: "manipulation_result", request_id: command.request_id,
       group_id: command.group_id, action: command.action, status: "completed" };
@@ -80,7 +92,6 @@ export class IntegrationArmGolden {
     if (command.action === "release") { this.state.following = false; reply.status = "released"; }
     if (command.action === "cancel") { this.state.execution = "idle"; this.state.following = false; this.peer.setBusy(false); }
     if (command.action === "gripper") this.state.observations.arm.gripper = command.value;
-    if (command.action === "resume") { this.state.stopped = false; this.state.execution = "idle"; reply.status = "resumed"; }
     if (command.action === "reset_joints") { this.state.observations.arm.joints = { ...ARM_FIXTURE.joints }; this.state.execution = "idle"; }
     this.peer.send(reply); this.tick(); return true;
   }
@@ -88,6 +99,21 @@ export class IntegrationArmGolden {
     this.input.unhover();
     this.input.ray(this.root.cameraObject.getTransform().getWorldPosition(), button.interactable.getSceneObject().getTransform().getWorldPosition(), button.interactable);
     this.input.press(button, () => this.root.manipulation.input.tick(true));
+  }
+  // A slow Preview frame can make feedback stale between hover and render.
+  private pressPreviewControl(action: "plan" | "execute", remaining = 8): void {
+    const arm = this.root.manipulation, controls = arm.renderer.controls;
+    const button = controls.buttons.get(action).button;
+    const intent = arm.core.interaction.snapshot();
+    if (intent.fresh && !button.inactive && controls.previewMenu.isEnabledInHierarchy) {
+      this.press(button);
+      return;
+    }
+    if (remaining > 0) {
+      this.after(.1, () => this.pressPreviewControl(action, remaining - 1));
+      return;
+    }
+    throw new Error(`Golden ${action} unavailable after hover: ${JSON.stringify(intent)}`);
   }
   private handle(): any {
     const handle = this.root.manipulation.renderer.handle, interactable = handle.getComponent("ScriptComponent");
@@ -137,27 +163,22 @@ export class IntegrationArmGolden {
         });
       });
     } else if (id === "manipulation_preview") {
-      this.handle(); this.input.start(); arm.input.tick(true); this.dragStart = this.input.from;
-      move(progress => { if (progress < .45) { this.input.ray(this.dragStart.add(new vec3(progress * 15, 0, 0)), this.input.point, this.input.target); this.input.update(); } });
-      this.after(2, () => { this.input.end(); arm.input.tick(true); this.handle(); });
-      this.after(2.6, () => this.press(renderer.controls.buttons.get("plan").button));
-      this.after(3.2, () => this.check(!!arm.core.interaction.plan && arm.core.presentation.previewRequested && this.state.execution === "idle"));
+      const begin = (remaining: number) => {
+        if (!arm.core.interaction.snapshot().canManipulate && remaining > 0) {
+          this.after(.1, () => begin(remaining - 1));
+          return;
+        }
+        this.handle(); this.input.start(); arm.input.tick(true); this.dragStart = this.input.from;
+        move(progress => { if (progress < .45) { this.input.ray(this.dragStart.add(new vec3(progress * 15, 0, 0)), this.input.point, this.input.target); this.input.update(); } });
+        this.after(2, () => { this.input.end(); arm.input.tick(true); this.handle(); });
+        this.after(2.6, () => this.pressPreviewControl("plan"));
+        this.after(4.2, () => this.check(!!this.previewedPlanId && this.previewedPlanId === arm.core.interaction.plan?.plan_id && this.state.execution === "idle"));
+      };
+      begin(8);
     } else if (id === "manipulation_execute") {
       const reviewedPlanId = arm.core.interaction.plan?.plan_id;
       this.handle();
-      // Native near-EE controls are enabled by the next renderer frame after hover.
-      this.after(.4, () => {
-        const button = renderer.controls.buttons.get("execute").button;
-        if (button.inactive || !renderer.controls.previewMenu.isEnabledInHierarchy) {
-          print(`SPECS_REVIEW ${JSON.stringify({ type: "diagnostic", caseId: id,
-            name: "execute-control-not-ready", inactive: button.inactive,
-            visible: renderer.controls.previewMenu.isEnabledInHierarchy,
-            intent: arm.core.interaction.snapshot(), status: arm.core.interaction.status,
-            reviewedPlanId, currentPlanId: arm.core.interaction.plan?.plan_id, unixMs: Date.now() })}`);
-          throw new Error("Golden Execute control did not become ready after native hover");
-        }
-        this.press(button);
-      });
+      this.after(.4, () => this.pressPreviewControl("execute"));
       this.after(2.8, () => this.check(!!reviewedPlanId && this.executedPlanId === reviewedPlanId &&
         this.actions.has("execute") && this.state.execution === "completed" && !this.state.operation_id));
     } else if (id === "manipulation_following") {
@@ -171,7 +192,7 @@ export class IntegrationArmGolden {
       this.after(.5, () => { this.check(this.state.observations.arm.gripper !== opening); this.press(renderer.controls.buttons.get("reset").button); });
       this.after(1.2, () => { this.press(renderer.controls.buttons.get("stop").button); this.press(renderer.controls.buttons.get("estop").button); });
       this.after(1.8, () => { this.check(this.state.stopped); this.press(renderer.controls.buttons.get("estop").button); });
-      this.after(2.5, () => this.check(["gripper", "reset_joints", "cancel", "estop_request", "resume"].every(action => this.actions.has(action)) && !this.state.stopped && !arm.core.interaction.dragging));
+      this.after(2.5, () => this.check(["gripper", "reset_joints", "cancel", "estop_request", "resume_operation_request"].every(action => this.actions.has(action)) && !this.state.stopped && !arm.core.interaction.dragging));
     }
   }
 }

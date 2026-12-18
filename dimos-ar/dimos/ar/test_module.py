@@ -8,9 +8,9 @@ import sys
 import threading
 import time
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
-from dimos_lcm.std_msgs import String
+from dimos_lcm.std_msgs import Bool, String
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 import numpy as np
 import pytest
@@ -24,7 +24,7 @@ from dimos.ar.module import (
     LocalizationProviderConfig,
     profile_for_config,
 )
-from dimos.ar.navigation.control import TeleCmdVelPublisher
+from dimos.ar.navigation.control import NavGoalCoordinator, TeleCmdVelPublisher
 from dimos.ar.navigation.types import NavGoalRequest, NavJoystickRequest, NavState
 from dimos.ar.replication.interaction import InteractionRequest
 from dimos.ar.robot.agent_service import _textual_ai_message
@@ -33,6 +33,7 @@ from dimos.ar.robot.odometry import PoseBuffer, RobotOdometry
 from dimos.ar.robot.profiles.profile import FiducialMarkerMount, RobotName, RobotProfile
 from dimos.ar.robot.profiles.unitree_go2 import UNITREE_GO2_PROFILE
 from dimos.ar.websocket.protocol import (
+    EstopRequest,
     LocalizationObservation,
     ResumeOperationRequest,
     TimeSync,
@@ -66,13 +67,7 @@ def _anvil_openyam_profile() -> RobotProfile:
 
 def _authorized_request(module, message, client_id):
     """Explicitly model a granted lease in legacy handler-focused unit cases."""
-    kind = (
-        "joystick"
-        if isinstance(message, NavJoystickRequest)
-        else "navigation_planning"
-        if message.preview
-        else "live"
-    )
+    kind = "joystick" if isinstance(message, NavJoystickRequest) else "live"
     owner = module._interaction_controller.state
     owner.connect(client_id)
     if owner.authority is None:
@@ -744,11 +739,15 @@ async def test_handle_agent_forwards_textual_aimessage_only() -> None:
     await module.handle_agent(HumanMessage(content="ignore me"))
     await module.handle_agent(ToolMessage(content="tool", tool_call_id="1"))
     await module.handle_agent(AIMessage(content=""))
-    await module.handle_agent(AIMessage(content="  Heading out.  "))
+    await module.handle_agent(AIMessage(
+        content="Calling the tool.",
+        tool_calls=[{"id": "1", "name": "nav", "args": {}}],
+    ))
+    await module.handle_agent(AIMessage(content="  Heading out. I have the map. Extra detail.  "))
     broadcasts = module._ws_server.broadcasts  # type: ignore[union-attr]
     assert len(broadcasts) == 1
     assert '"type":"agent_message"' in broadcasts[0]
-    assert "Heading out." in broadcasts[0]
+    assert json.loads(broadcasts[0])["text"] == "Heading out. I have the map."
 
 
 @pytest.mark.asyncio
@@ -777,11 +776,174 @@ def test_user_message_request_requires_capability_and_transport() -> None:
 
     module.human_input = SimpleNamespace(transport=object(), publish=published.append)
     module._interaction_controller.state.connect("c1")
+    module._ws_server.active_client_ids = ("c1",)  # type: ignore[misc]
     module._interaction_controller.state.handle(
         "c1", InteractionRequest("agent-mode", "mode", module._interaction_controller.state.epoch, mode="agent")
     )
     module._on_user_message_request(UserMessageRequest(text="go"), None, "c1")  # type: ignore[arg-type]
     assert published == ["go"]
+
+
+def _prompt_module() -> tuple[ARModule, list[str]]:
+    module = _module_with_localization([], agent_available=True)
+    published: list[str] = []
+    module.human_input = SimpleNamespace(transport=object(), publish=published.append)
+    module._ws_server.active_client_ids = ("wearer", "observer")  # type: ignore[misc]
+    state = module._interaction_controller.state
+    for client_id in ("wearer", "observer"):
+        state.connect(client_id)
+    state.confirm_native_mode("agent")
+    return module, published
+
+
+def _agent_deliveries(module: ARModule) -> list[tuple[str, str]]:
+    return [
+        (client_id, frame["status"])
+        for client_id, text in module._ws_server.sent  # type: ignore[attr-defined]
+        if (frame := json.loads(text))["type"] == "agent_delivery"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_accepted_prompt_publishes_busy_before_native_feedback() -> None:
+    module, _ = _prompt_module()
+    module._dispatch_prompt("wearer", "first")
+    broadcasts = module._ws_server.broadcasts  # type: ignore[attr-defined]
+    assert json.loads(broadcasts[-1])["agent"]["idle"] is False
+    await module.handle_agent_idle(False)
+    await module.handle_agent_idle(True)
+    assert json.loads(broadcasts[-1])["agent"]["idle"] is True
+
+
+@pytest.mark.asyncio
+async def test_busy_agent_dispatches_only_the_latest_prompt_for_its_wearer() -> None:
+    module, published = _prompt_module()
+    module._dispatch_prompt("wearer", "first")
+    await module.handle_agent_idle(False)
+    module._dispatch_prompt("wearer", "second")
+    module._dispatch_prompt("observer", "other wearer")
+    module._dispatch_prompt("wearer", "latest")
+    await module.handle_agent(AIMessage(content="Superseded reply."))
+    await module.handle_agent_idle(True)
+    await module.handle_agent(AIMessage(content="Late reply before the next turn starts."))
+    await module.handle_agent_idle(True)
+
+    assert published == ["first", "latest"]
+    assert _agent_deliveries(module) == [
+        ("wearer", "accepted"),
+        ("wearer", "queued"),
+        ("observer", "rejected"),
+        ("wearer", "queued"),
+        ("wearer", "accepted"),
+    ]
+    assert not module._agent_service.idle
+    assert all(
+        json.loads(text)["type"] != "agent_message"
+        for text in module._ws_server.broadcasts  # type: ignore[attr-defined]
+    )
+    await module.handle_agent_idle(False)
+    await module.handle_agent(AIMessage(content="Latest reply."))
+    assert json.loads(module._ws_server.broadcasts[-1])["text"] == "Latest reply."  # type: ignore[attr-defined]
+
+
+def test_agent_dispatch_rejects_missing_wearer_and_failed_publish() -> None:
+    module, published = _prompt_module()
+    module._dispatch_prompt("disconnected", "old socket")
+    assert published == []
+    module.human_input.publish = Mock(side_effect=RuntimeError("transport failed"))
+    module._dispatch_prompt("wearer", "go")
+    assert module._agent_service.idle
+    assert module._agent_service.active_actor is None
+    assert not module._interaction_controller.state.agent_busy
+    assert _agent_deliveries(module) == [
+        ("disconnected", "rejected"),
+        ("wearer", "rejected"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event", ["stop", "takeover"])
+@pytest.mark.parametrize("started", [False, True])
+async def test_native_pause_retires_only_unstarted_agent_turn(event: str, started: bool) -> None:
+    module, published = _prompt_module()
+    controller = module._interaction_controller
+    state = controller.state
+    module._agent_control = Mock()
+    module._agent_control.ar_agent_takeover.return_value = True
+    module._dispatch_prompt("wearer", "first")
+    if started:
+        await module.handle_agent_idle(False)
+    module._dispatch_prompt("wearer", "queued")
+
+    if event == "stop":
+        module._on_estop_request(EstopRequest(), None)  # type: ignore[arg-type]
+    else:
+        module._on_interaction_request(
+            InteractionRequest("takeover", "takeover", state.epoch, kind="live"),
+            "observer",
+        )
+    task = controller.mode_task
+    assert task is not None
+    if not started:
+        await module.handle_agent_idle(True)
+    assert not module._agent_service.idle
+    await task
+
+    assert state.mode == ("manual" if event == "stop" else "agent")
+    if event == "takeover":
+        assert state.authority is not None
+        assert state.authority.client_id == "observer"
+    assert module._agent_service.idle is not started
+    assert state.agent_busy is started
+    assert published == ["first"]
+    assert _agent_deliveries(module)[-1] == ("wearer", "rejected")
+    if started:
+        await module.handle_agent_idle(True)
+        assert module._agent_service.idle
+        assert not state.agent_busy
+    await controller.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event", ["stop", "disconnect", "suspend", "mode", "link"])
+async def test_agent_prompt_retirement_discards_queued_prompt_and_stale_reply(event: str) -> None:
+    module, published = _prompt_module()
+    module._dispatch_prompt("wearer", "first")
+    await module.handle_agent_idle(False)
+    module._dispatch_prompt("wearer", "queued")
+
+    if event == "stop":
+        module._on_estop_request(EstopRequest(), None)  # type: ignore[arg-type]
+    elif event == "disconnect":
+        module._ws_server.connection_count = 2  # type: ignore[misc]
+        module._on_client_disconnect(None, "wearer")  # type: ignore[arg-type]
+    elif event == "suspend":
+        module._on_client_suspend("wearer", time.monotonic() + 1)
+    elif event == "mode":
+        state = module._interaction_controller.state
+        state.confirm_native_manual()
+        module._on_interaction_request(
+            InteractionRequest("manual", "mode", state.epoch, mode="manual"), "observer"
+        )
+    else:
+        module._monitor_live_go2 = True
+        module._live_odom_at = 0.0
+        module._link_offline = False
+        module._link_generation = 0
+        module._localization.retire_pending = Mock()
+        module._robot_observations = Mock()
+        module._retire_stale_link()
+
+    assert module._agent_service.active_actor is None
+    assert not module._agent_service.idle
+    await module.handle_agent(AIMessage(content="Stale reply."))
+    await module.handle_agent_idle(True)
+    assert published == ["first"]
+    assert _agent_deliveries(module)[-1] == ("wearer", "rejected")
+    assert all(
+        json.loads(text)["type"] != "agent_message"
+        for text in module._ws_server.broadcasts  # type: ignore[attr-defined]
+    )
 
 
 def test_ar_place_marker_validates_and_requires_fresh_pose() -> None:
@@ -833,6 +995,54 @@ def test_ar_remove_marker_and_clear_on_last_disconnect() -> None:
     module._on_client_disconnect(None, "c1")  # type: ignore[arg-type]
     assert module._agent_service.marker_ids == set()
     assert module.ar_get_client_pose() == "No client pose"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event", ["succeeded", "failed", "cancel", "stop"])
+async def test_navigation_retirement_clears_destination_for_connected_and_late_clients(
+    event: str,
+) -> None:
+    from dimos.ar.websocket.protocol import ClientPose
+
+    module, _ = _prompt_module()
+    module._agent_service.set_pose(
+        ClientPose(position=(0, 0, 0), orientation=(0, 0, 0, 1), ts=1), client_id="wearer"
+    )
+    assert module.ar_place_marker("destination", 1, 0, 0) == "ok"
+    assert module.ar_place_marker("door", 2, 0, 0) == "ok"
+    state = module._interaction_controller.state
+    state.confirm_native_manual()
+    state.set_active_goal({"type": "nav_goal", "pose": [1, 0, 0, 0], "path_poses": [], "ts": 1})
+
+    if event == "cancel":
+        module._on_interaction_request(
+            InteractionRequest("cancel", "cancel_navigation", state.epoch, goal_ts=1), "wearer"
+        )
+    elif event == "stop":
+        module._on_estop_request(EstopRequest(), None)  # type: ignore[arg-type]
+    else:
+        module._nav_goal_coordinator = NavGoalCoordinator(
+            frames=lambda: module._localization.frames, movement_projection=lambda: None
+        )
+        await module.handle_ar_navigation_status(String('{"goal_ts":1,"phase":"accepted"}'))
+        await module.handle_ar_navigation_status(String('{"goal_ts":2,"phase":"failed"}'))
+        assert module._agent_service.marker_ids == {"destination", "door"}
+        await module.handle_ar_navigation_status(String(json.dumps({"goal_ts": 1, "phase": event})))
+
+    assert module._agent_service.marker_ids == {"door"}
+    removals = [
+        frame["args"]["id"]
+        for text in module._ws_server.broadcasts  # type: ignore[attr-defined]
+        if (frame := json.loads(text)).get("name") == "ar_remove_marker"
+    ]
+    assert removals == ["destination"]
+    module._on_client_connect(None, "late")  # type: ignore[arg-type]
+    replayed = [
+        frame["args"]["id"]
+        for client, text in module._ws_server.sent  # type: ignore[attr-defined]
+        if client == "late" and (frame := json.loads(text)).get("name") == "ar_place_marker"
+    ]
+    assert replayed == ["door"]
 
 
 def test_ar_get_client_pose_empty_stale_fresh() -> None:
@@ -918,108 +1128,6 @@ def test_estop_and_last_disconnect_cancel_tele_cmd_vel() -> None:
     assert cancelled == [True]
 
 
-@pytest.mark.parametrize("failure", ["missing_odom", "missing_map", "exception"])
-def test_preview_returns_empty_without_changing_motion_or_state(failure: str) -> None:
-    module = _module_with_localization([])
-    if failure != "missing_odom":
-        module._odometry.accept(PoseStamped(ts=time.time(), position=[1, 2, 0]))
-    module._previews._planner = Mock()
-    module._previews._planner.plan.return_value = None
-    if failure == "exception":
-        module._previews._planner.plan.side_effect = RuntimeError("planner failed")
-    module.goal_request = SimpleNamespace(transport=object(), publish=Mock())
-    before = module._state_snapshot()
-    frame = module._previews.compute(
-        NavGoalRequest((4, 6, 0), (0, 0, 0, 1), preview=True), module._odometry.latest(), module._localization.frames
-    )
-    assert frame.preview is True
-    assert frame.pose is None
-    assert frame.path_poses == []
-    assert module._state_snapshot() == before
-    module.goal_request.publish.assert_not_called()
-    assert module._ws_server.broadcasts == []
-
-
-async def test_preview_is_shared_off_loop_and_does_not_submit_motion() -> None:
-    module = _module_with_localization([])
-    module._odometry.accept(PoseStamped(ts=time.time(), position=[1, 2, 0]))
-    module._previews._tasks = {}
-    module.goal_request = SimpleNamespace(transport=object(), publish=Mock())
-    loop_thread = threading.get_ident()
-    worker_threads = []
-    release = threading.Event()
-
-    def plan(start, goal):
-        worker_threads.append(threading.get_ident())
-        assert release.wait(2)
-        assert start == (1, 2)
-        assert goal == (4, 6)
-        return [(1, 2, 0), (4, 6, 0)]
-
-    module._previews._planner = SimpleNamespace(plan=plan)
-    before = module._state_snapshot()
-    request = NavGoalRequest((4, 6, 0.5), (0, 0, 0, 1), preview=True, preview_id="aim")
-    module._on_nav_goal_request(
-        _authorized_request(module, request, "requester"), None, "requester"
-    )
-    task = module._previews._tasks["requester"]
-    module._on_nav_goal_request(
-        _authorized_request(module, request, "requester"), None, "requester"
-    )
-    assert module._previews._tasks["requester"] is task
-    await module._previews._busy_replies["requester"]
-    busy = json.loads(module._ws_server.interaction_broadcasts[-1])["preview"]
-    assert busy["path_poses"] == [] and busy["preview_id"] == "aim"
-    release.set()
-    await task
-    assert worker_threads and worker_threads[0] != loop_thread
-    assert list(module._previews._tasks) == []
-    assert module._ws_server.sent == []
-    response = json.loads(module._ws_server.interaction_broadcasts[-1])["preview"]
-    assert response["preview"] is True
-    assert response["preview_id"] == "aim"
-    assert response["path_poses"] == [[1, 2, 0.5, 0], [4, 6, 0.5, 0]]
-    assert response["pose"] == [4, 6, 0.5, 0]
-    assert module._ws_server.broadcasts == []
-    module.goal_request.publish.assert_not_called()
-    assert module._state_snapshot() == before
-
-
-def test_hello_advertises_preview_support() -> None:
-    module = _module_with_localization([])
-    assert module._hello_body("client").nav_goal_preview is True
-
-
-@pytest.mark.asyncio
-async def test_disconnect_cancels_preview_delivery_while_worker_finishes() -> None:
-    module = _module_with_localization([])
-    module._previews._tasks = {}
-    module._odometry.accept(PoseStamped(ts=time.time(), position=[0, 0, 0]))
-    started = threading.Event()
-    release = threading.Event()
-
-    def plan(_start, _goal):
-        started.set()
-        release.wait(timeout=5)
-        return [(0, 0, 0), (1, 1, 0)]
-
-    module._previews._planner = SimpleNamespace(plan=plan)
-    request = NavGoalRequest((1, 1, 0), (0, 0, 0, 1), preview=True, preview_id="retired")
-    module._on_nav_goal_request(
-        _authorized_request(module, request, "retired-client"), None, "retired-client"
-    )
-    task = module._previews._tasks["retired-client"]
-    try:
-        assert await asyncio.to_thread(started.wait, 5)
-        module._on_client_disconnect(None, "retired-client")
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        assert module._previews._tasks == {}
-        assert module._ws_server.sent == []
-    finally:
-        release.set()
-
-
 def test_new_goal_broadcasts_cleared_state_after_admission() -> None:
     module = _module_with_localization([])
     order: list[str] = []
@@ -1076,6 +1184,85 @@ async def test_changed_robot_frame_retires_origins_and_keeps_navigation_availabl
         "client",
     )
     module.goal_request.publish.assert_called_once()
+
+
+@pytest.mark.parametrize("duration", [0.99, 1.0, 3.0])
+async def test_go2_peer_grace_retires_once_without_latching_and_preserves_agent(monkeypatch, duration):
+    import dimos.ar.module as ar_module
+
+    now = [10.0]
+    monkeypatch.setattr(ar_module, "live_time", lambda: now[0])
+    module = _module_with_localization([], agent_available=True)
+    module._monitor_live_go2 = True
+    module._live_odom_at = now[0]
+    module._link_offline = False
+    module._link_generation = 0
+    module._localization.retire_pending = Mock()
+    module._state_publisher = Mock()
+    module._robot_observations = Mock()
+    module._agent_control = SimpleNamespace()
+    controller = module._interaction_controller
+    controller._native_mode_rpc = SimpleNamespace(call=AsyncMock(return_value=True), wait_idle=AsyncMock())
+    controller.state.connect("wearer")
+    controller.state.confirm_native_mode("agent")
+    await module.handle_go2_peer_online(Bool(False))
+    now[0] += 0.5
+    await module.handle_go2_peer_online(Bool(False))
+    module._retire_stale_link()
+    assert not module._safety.stopped and module._link_generation == 0
+    assert controller.mode_task is None
+    module._broadcast_state()
+    assert json.loads(module._ws_server.broadcasts[-1])["robot_link"]["status"] == "offline"
+    now[0] = 10.0 + duration
+    if duration > 1:
+        module._retire_stale_link()
+        module._retire_stale_link()
+    await module.handle_go2_peer_online(Bool(True))
+    assert controller.state.mode == "agent"
+    assert module._state_snapshot().safety == {"stopped": False, "can_resume": False}
+    if duration < 1:
+        assert module._link_generation == 0
+        assert controller.agent_input_available
+        assert json.loads(module._ws_server.broadcasts[-1])["robot_link"]["status"] == "online"
+        return
+    assert module._link_generation == 1
+    await controller.mode_task
+    assert not controller.agent_input_available
+    await module.handle_odom(PoseStamped(ts=time.time(), frame_id="world", position=[1, 0, 0]))
+    controller._recover_agent()
+    await controller.mode_task
+    assert controller.agent_input_available and controller.state.mode == "agent"
+    state = json.loads(module._ws_server.broadcasts[-1])
+    assert state["robot_link"]["motion_ready"]
+    assert state["safety"] == {"stopped": False, "can_resume": False}
+    assert controller.state.active_goal is None
+
+
+async def test_peer_drop_never_extends_odometry_deadline_or_clears_user_stop(monkeypatch):
+    import dimos.ar.module as ar_module
+
+    now = [10.9]
+    monkeypatch.setattr(ar_module, "live_time", lambda: now[0])
+    module = _module_with_localization([])
+    module._monitor_live_go2 = True
+    module._live_odom_at = 10.0
+    module._link_generation = 0
+    module._link_offline = False
+    module._localization.retire_pending = Mock()
+    module._state_publisher = Mock()
+    module._robot_observations = Mock()
+    await module.handle_go2_peer_online(Bool(False))
+    module._on_estop_request(EstopRequest(), None)
+    identity = module._state_snapshot().safety["stop_id"]
+    assert not module._state_snapshot().safety["can_resume"]
+    now[0] = 11.0
+    module._retire_stale_link()
+    assert module._link_generation == 1
+    await module.handle_go2_peer_online(Bool(True))
+    await module.handle_odom(PoseStamped(ts=time.time(), frame_id="world", position=[1, 0, 0]))
+    assert module._state_snapshot().safety == {
+        "stopped": True, "can_resume": True, "stop_id": identity,
+    }
 
 
 async def test_live_go2_long_outage_recovers_navigation_on_fresh_odometry(
@@ -1394,3 +1581,66 @@ def test_navigation_recovery_blocks_both_goal_state_and_joystick_motion(blocked)
     module._nav_goal_coordinator.prepare_shared_goal.assert_not_called()
     module._broadcast_state.assert_not_called()
     assert module._interaction_controller.state.active_goal is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["release", "suspend", "estop"])
+async def test_indicator_velocity_is_planar_capped_and_stopped(end: str) -> None:
+    module = _module_with_localization([])
+    state = module._interaction_controller.state
+    state.connect("owner")
+    published = []
+    module.tele_cmd_vel = SimpleNamespace(transport=object(), publish=published.append)
+    module._tele_cmd_vel_publisher = TeleCmdVelPublisher(
+        publish=published.append, max_linear_mps=1.5, max_angular_rps=2.0,
+        loop=asyncio.get_running_loop(),
+    )
+    module._on_interaction_request(InteractionRequest(
+        "grab", "acquire", state.epoch, kind="joystick", source_id="robot-indicator",
+    ), "owner")
+    assert state.authority is not None
+    lease = state.authority.lease_id
+    command = NavJoystickRequest(
+        linear=(0.3, -0.4, 0.0), angular=(0.0, 0.0, 0.0),
+        epoch=state.epoch, lease_id=lease, sequence=3,
+    )
+    for invalid in [replace(command, sequence=1, duration=1),
+                    replace(command, sequence=2, angular=(0.0, 0.0, 0.1))]:
+        module._on_nav_joystick_request(invalid, None, "owner")
+    assert not published
+    module._on_nav_joystick_request(command, None, "owner")
+    assert len(published) == 1
+    assert published[0].linear.x == pytest.approx(0.072)
+    assert published[0].linear.y == pytest.approx(-0.096)
+    assert published[0].angular.z == 0
+    if end == "release":
+        module._on_interaction_request(InteractionRequest(
+            "end", "release", state.epoch, lease_id=lease, sequence=4,
+        ), "owner")
+    elif end == "suspend":
+        module._on_client_suspend("owner", time.monotonic() + 1)
+    else:
+        module._on_estop_request(EstopRequest(), None)
+    assert state.authority is None
+    module._on_nav_joystick_request(replace(command, sequence=5), None, "owner")
+    assert len(published) == 2 and published[-1].is_zero()
+
+
+@pytest.mark.asyncio
+async def test_agent_navigation_start_requires_matching_native_goal() -> None:
+    module, _ = _prompt_module()
+    module._nav_goal_coordinator = NavGoalCoordinator(
+        frames=lambda: module._localization.frames, movement_projection=lambda: None
+    )
+    module._dispatch_prompt("wearer", "go ahead")
+    await module.handle_agent_idle(False)
+    stamp = time.time()
+    for ts, phase in (
+        (stamp, "accepted"),
+        (stamp - 1, "agent_started"),
+        (stamp, "agent_started"),
+        (stamp, "agent_started"),
+    ):
+        await module.handle_ar_navigation_status(String(json.dumps({"goal_ts": ts, "phase": phase})))
+    messages = [json.loads(text) for text in module._ws_server.broadcasts]  # type: ignore[attr-defined]
+    assert [m["text"] for m in messages if m["type"] == "agent_message"] == ["Navigation started."]

@@ -43,13 +43,6 @@ export class SpecsCameraSource implements CameraTrackingSource, CameraCaptureSou
 
   clearTracking(): void { this.poseHistory.clear(); }
 
-  trackingPosition(): Vec3 {
-    const sample = this.poseHistory.latest();
-    const latest = sample ? nativePoseSample(sample) : null;
-    if (!latest || getTime() - latest.t > STALE_POSE_S) throw new Error("no current headset pose");
-    return specsWorldPoseToTracking(latest.position, latest.rotation).position;
-  }
-
   cameraOptical(): { position: Vec3; orientation: Quat } {
     if (!this.poseHistory.latest()) {
       throw new Error("no camera pose sample");

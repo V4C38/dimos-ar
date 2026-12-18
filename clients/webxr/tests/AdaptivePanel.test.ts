@@ -15,13 +15,16 @@ afterEach(() => { for (const view of views) view.dispose(); views.length = 0; })
 function harness() {
   const noop = () => {};
   const estop = vi.fn();
+  let soundEnabled = true;
+  const toggleSound = vi.fn(() => { soundEnabled = !soundEnabled; });
   const view = new MainMenuView({ onSetup: noop, onBack: noop, onRetry: noop, onRestart: noop, onMenu: noop, onMode: noop,
-    onRobot: noop, onDebug: noop, onLocalize: noop, onRealign: noop, onEstop: estop, onDraft: noop, onAgentText: () => true });
+    onRobot: noop, onDebug: noop, onLocalize: noop, onRealign: noop, onEstop: estop, onDraft: noop, onAgentText: () => true,
+    soundEnabled: () => soundEnabled, onSound: toggleSound });
   views.push(view);
   const snap: WebXRUISnapshot = {
     setupCompleted: true, menuOpen: true, wizardStep: "connect", robotName: "Go2", robotSelected: true, robotSelectable: true,
     robotConnectionText: "Connected", connectionText: "Connected", connectionTone: "success", operatingMode: "manual", debugEnabled: false,
-    agentAvailable: true, lidarAvailable: true, estopAvailable: true, estopReason: null, activity: "Idle", hasTrackingOrigin: true, lidarMode: "off", debugText: "Diagnostics",
+    agentAvailable: true, agentInputEnabled: true, lidarAvailable: true, estopAvailable: true, estopReason: null, activity: "Idle", hasTrackingOrigin: true, lidarMode: "off", debugText: "Diagnostics",
     wizardTitle: "", wizardDescription: "", wizardCardTitle: "Connected", wizardCardBody: "Ready", nextLabel: "Continue", localizationIssue: null,
     captureText: "", captureTone: "muted", backVisible: false, agentMessage: null, hudText: null, hudTone: null,
   };
@@ -39,8 +42,42 @@ function harness() {
   const emergencyButton = () => textViews().find(node => node instanceof xb.TextButton &&
     view.isEmergencyTarget(node.mesh)) as xb.TextButton;
   const textView = (text: string) => textViews().find(node => node.text === text)!;
-  return { view, snap, internals, apply, settle, top, estop, emergencyButton, textView, textViews };
+  return { view, snap, internals, apply, settle, top, estop, emergencyButton, textView, textViews, toggleSound };
 }
+
+it("right-aligns the compact Agent controls and shares the Settings sound toggle", () => {
+  const f = harness();
+  const agent = { operatingMode: "agent" } as const;
+  f.apply(agent); f.settle();
+  const chat = f.internals.chat;
+  const send = f.textView("Send to agent");
+  const clear = f.textView("Clear");
+  const sound = chat.getObjectByName("Toggle sound") as xb.TextButton;
+  const rightEdge = (control: xb.TextView) => (control.position.x + control.width / 2) * 0.76;
+  expect(rightEdge(send)).toBeCloseTo(0.4);
+  expect(clear.width * 0.76).toBeCloseTo(0.195);
+  expect(send.width).toBeGreaterThan(clear.width);
+  expect(rightEdge(clear)).toBeCloseTo(rightEdge(send) - send.width * 0.76 - 0.02);
+  expect(rightEdge(sound)).toBeCloseTo(0.4);
+  expect(sound.text).toBe("Agent voice");
+  for (const control of [sound, clear, send]) expect(control.height * 0.76).toBeCloseTo(0.064);
+  expect(chat.getObjectByName("Message icon")?.position.y).toBeCloseTo(send.position.y);
+  expect(chat.getObjectByName("Clear icon")?.position.y).toBeCloseTo(clear.position.y);
+  sound.onTriggered(0);
+  f.apply(agent);
+  expect(f.toggleSound).toHaveBeenCalledOnce();
+  expect(chat.getObjectByName("Sound off icon")?.visible).toBe(true);
+
+  f.internals.page = "settings";
+  f.apply(agent); f.settle();
+  const toggles = f.textViews().filter(node => node.name === "Toggle sound") as xb.TextButton[];
+  const settingsSound = toggles.find(node => node !== sound)!;
+  expect(settingsSound.userData.accessibilityLabel).toBe("Enable sound");
+  settingsSound.onTriggered(0);
+  f.apply(agent);
+  expect(f.toggleSound).toHaveBeenCalledTimes(2);
+  expect(chat.getObjectByName("Sound on icon")?.visible).toBe(true);
+});
 
 it("keeps the world top and header stationary while resizing a rotated, scaled panel", () => {
   const f = harness(); f.apply(); f.settle();
@@ -143,7 +180,8 @@ it.each(["settings", "sensors", "diagnostics", "alignment"] as const)("fits the 
 
 it.each([false, true].flatMap(localizationAvailable =>
   [false, true].flatMap(manipulationAvailable =>
-    [false, true].map(lidarAvailable => ({ localizationAvailable, manipulationAvailable, lidarAvailable }))))
+    [false, true].flatMap(lidarAvailable =>
+      [false, true].map(navMapAvailable => ({ localizationAvailable, manipulationAvailable, lidarAvailable, navMapAvailable })))))
 )("keeps space above Emergency Stop through every runtime page resize with %j", capabilities => {
   const f = harness(); Object.assign(f.snap, capabilities); f.apply(); f.settle();
   for (const page of ["agent", "settings", "sensors", "diagnostics", "alignment", "manual", "agent"] as const) {
@@ -201,4 +239,17 @@ it.each([true, false])("allocates complete two-line localization status space (p
   const bottom = title.position.y - title.rangeY * title.scale.y / 2;
   const bodyTop = body.position.y + body.rangeY * body.scale.y / 2;
   expect(bottom - bodyTop).toBeGreaterThan(0.015 / 0.76);
+});
+
+it("docks the map below the tallest menu throughout page transitions", () => {
+  const f = harness();
+  f.apply(); f.settle();
+  const dock = f.view.navigationMapDock().lowerEdge;
+  for (const operatingMode of ["agent", "manual"] as const) {
+    f.apply({ operatingMode });
+    for (let frame = 0; frame < 20; frame++) {
+      f.view.updateHover([], 1 / 60);
+      expect(f.view.navigationMapDock().lowerEdge.distanceTo(dock)).toBeLessThan(1e-6);
+    }
+  }
 });

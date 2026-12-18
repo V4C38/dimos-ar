@@ -10,6 +10,7 @@ export class PairedBulk implements BindableWebSocketTransport {
   createSibling(): PairedBulk { throw new Error("Bulk connections do not open siblings"); }
   connect() { this.handlers.onTransportOpen(); }
   close() {}
+  bufferedAmount() { return 0; }
   sendText(text: string) {
     const request = JSON.parse(text);
     if (request.type === "bulk_hello_request") this.receive({ type: "bulk_hello", protocol_version: 2, epoch: "fixture-epoch" });

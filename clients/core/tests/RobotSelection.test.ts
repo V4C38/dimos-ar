@@ -20,3 +20,27 @@ it("prioritizes shared E-stop above navigation, agent, and voice activity and cl
   view.state.safety.stopped = false;
   expect(getRobotActivityState(view as never, voice)).toBe("Executing");
 });
+
+it("restores selection only for the same wearer, robot and confirmed mode", () => {
+  const selection = new RobotSelection();
+  const ready = (client = "a", robot = "Go2", mode = "agent") => selection.sync({
+    connection: "ready", hello: { client_id: client, robot: { display_name: robot } },
+    interaction: mode ? { mode } : null,
+  } as never, true);
+  ready();
+  selection.toggle();
+  selection.sync({ connection: "failed" } as never, false);
+  expect(selection.isSelected()).toBe(false);
+  ready("a", "Go2", "");
+  expect(selection.isSelected()).toBe(false);
+  ready();
+  expect(selection.isSelected()).toBe(true);
+  ready("b");
+  expect(selection.isSelected()).toBe(false);
+  selection.toggle();
+  ready("b", "Arm");
+  expect(selection.isSelected()).toBe(false);
+  selection.toggle();
+  ready("b", "Arm", "manual");
+  expect(selection.isSelected()).toBe(false);
+});

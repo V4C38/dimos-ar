@@ -102,7 +102,7 @@ def test_running_timestamp_survives_repeated_readiness(tmp_path: Path, monkeypat
     assert mgr.snapshot()["running_since_ms"] is None
 
 
-def test_snapshot_includes_host_ip_not_spectacles(tmp_path: Path) -> None:
+def test_snapshot_includes_host_ip_not_specs(tmp_path: Path) -> None:
     mgr = ProcessManager(root=tmp_path)
     mgr.dependencies.update_status(check_ok=True)
     mgr.observe_host_ip("192.168.1.9")
@@ -112,7 +112,7 @@ def test_snapshot_includes_host_ip_not_spectacles(tmp_path: Path) -> None:
     snap = mgr.snapshot()
     assert snap["check_ok"] is True
     assert snap["host_ip"] == "192.168.1.9"
-    assert "spectacles_ip" not in snap
+    assert "specs_ip" not in snap
     assert snap["webxr_local_url"] == "https://localhost:5173"
     assert snap["webxr_url"] == "https://192.168.1.9:5173"
     assert "default_clone_dir" in snap
@@ -225,3 +225,13 @@ def test_connection_rows_replace_the_previous_snapshot(tmp_path: Path, monkeypat
         'DIMOS_AR_CONNECTIONS [{"kind":"robot","status":"waiting","name":"Go2"}]'
     )
     assert mgr.snapshot()["connections"] == (robot,)
+
+
+def test_map_recording_becomes_ready_without_ar_listener(tmp_path: Path) -> None:
+    mgr = ProcessManager(root=tmp_path)
+    mgr.runtime.update_status(phase=Phase.STARTING, blueprint="unitree_go2_map")
+
+    mgr.runtime._parse_armodule_line("Blueprint started deploy_s=1.2")
+
+    assert mgr.status.phase == Phase.RUNNING
+    assert mgr.status.websocket_url is None

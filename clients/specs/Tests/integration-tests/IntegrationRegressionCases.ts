@@ -63,18 +63,24 @@ export function runRegressionCase(scenario: ReviewScenario, id: string): void {
     }
     case "connection_recovery": {
       scenario.runtime();
-      scenario.after(0.3, () => scenario.press(root.robotPresenter.worldVisuals));
-      let cleared = false;
-      scenario.after(0.6, () => { root.session.onTransportClose(); cleared = !root.selection.isSelected(); });
-      scenario.after(1, () => scenario.ready(scenario.caps, true));
-      scenario.later(1.5, () => cleared && root.session.view().connection === "ready" && !root.selection.isSelected());
+      scenario.after(0.3, () => { if (!root.selection.isSelected()) scenario.press(menu.robot.button); });
+      scenario.after(0.6, () => {
+        scenario.check("selected_before_disconnect", root.selection.isSelected(), id);
+        root.session.onTransportClose();
+      });
+      scenario.after(0.85, () => scenario.check("paused_during_disconnect", !root.selection.isSelected(), id));
+      scenario.after(1.2, () => scenario.ready(scenario.caps, true));
+      scenario.later(1.8, () => root.session.view().connection === "ready" && root.selection.isSelected());
+      scenario.after(2, () => { if (root.selection.isSelected()) scenario.press(menu.robot.button); });
       break;
     }
     case "capabilities_unavailable": {
       root.session.stop();
       scenario.ready(Object.fromEntries(Object.entries(scenario.caps).map(([key, value]) => [key,
-        key === "navigation" ? { available: false, reason: "Fixture unavailable", nav_goal: { preview: false, available: false, reason: "Fixture unavailable" }, nav_joystick: { available: false, reason: "Hand only" }, nav_map: { available: false, reason: "Map unavailable" } } : { available: false, reason: "Fixture unavailable" }])));
+        key === "navigation" ? { available: false, reason: "Fixture unavailable", nav_goal: { available: false, reason: "Fixture unavailable" }, nav_joystick: { available: false, reason: "Hand only" }, nav_map: { available: false, reason: "Map unavailable" } } : { available: false, reason: "Fixture unavailable" }])));
       scenario.runtime();
+      // Recompute runtime eligibility now that a connected tracking origin is restored.
+      ui.finishWizard();
       const before = scenario.sent.length;
       scenario.after(0.5, () => { scenario.press(menu.modeButtons[1]); scenario.press(menu.stop); scenario.press(menu.lidarButtons[2]); });
       scenario.later(0.9, () => ui.getOperatingMode() === "manual" && menu.modeButtons[1].inactive && menu.stop.inactive &&
@@ -141,24 +147,68 @@ export function runRegressionCase(scenario: ReviewScenario, id: string): void {
     case "tracking_recovery": {
       scenario.runtime();
       scenario.worldOnly();
-      scenario.after(0.4, () => { if (!root.selection.isSelected())
-        scenario.press(root.robotPresenter.worldVisuals); scenario.aim(); scenario.input!.start(null); });
-      const before = scenario.count("interaction_request", row => row.action === "confirm");
-      let lost = false;
-      scenario.after(0.9, () => { scenario.input!.active = false; scenario.input!.held = false; });
-      scenario.after(1.2, () => { lost = !root.navigationController.isAiming(); scenario.aim(); });
-      scenario.after(1.4, () => scenario.input!.start(null));
-      scenario.after(1.7, () => scenario.input!.end());
-      scenario.later(2, () => lost && root.navigationController.isAiming() && scenario.count("interaction_request", row => row.action === "confirm") === before);
-      scenario.after(2.2, () => { scenario.input!.active = false; scenario.input!.cancel(); });
+      const releases = () => scenario.count("interaction_request", row => row.action === "release" && !!row.position);
+      const before = releases();
+      let dragged = false, lost = false, recovered = false;
+      scenario.after(0.35, () => { scenario.aimMarker(); scenario.input!.start(); });
+      scenario.after(0.6, () => scenario.aimMarker(20));
+      scenario.after(0.85, () => {
+        dragged = root.navigationController.interaction.snapshot().dragging;
+        scenario.input!.active = false;
+      });
+      scenario.after(1.15, () => {
+        lost = !root.navigationController.interaction.snapshot().dragging;
+        scenario.aimMarker();
+      });
+      scenario.after(1.35, () => {
+        recovered = !root.navigationController.interaction.snapshot().dragging;
+        scenario.input!.end();
+      });
+      scenario.later(1.6, () => dragged && lost && recovered && releases() === before);
+      scenario.after(1.8, () => { scenario.input!.active = false; scenario.input!.cancel(); });
+      break;
+    }
+    case "agent_circle_takeover": {
+      scenario.runtime();
+      scenario.after(0.2, () => scenario.press(menu.modeButtons[1]));
+      scenario.after(0.55, () => scenario.press(menu.robot.button));
+      let firstCommand = 0;
+      const agentSelected = () => ui.getOperatingMode() === "agent" && root.selection.isSelected();
+      let held = false;
+      scenario.after(0.85, () => {
+        scenario.check("selected_before_takeover", agentSelected(), id);
+        firstCommand = scenario.sent.length;
+        scenario.worldOnly();
+        scenario.startGoal();
+      });
+      scenario.after(1.25, () => {
+        held = agentSelected() && root.navigationController.interaction.snapshot().dragging &&
+          root.session.collaboration.snapshot().ownsAuthority;
+      });
+      scenario.after(2, () => {
+        scenario.check("agent_drag_held", held, id);
+        const released = agentSelected() && !root.session.collaboration.snapshot().ownsAuthority &&
+          !!root.session.collaboration.navigationGoal();
+        scenario.check("agent_goal_released", released, id);
+        scenario.press(root.navigationController.marker.cancelButton);
+        scenario.later(0.2, () => {
+          const commands = scenario.sent.slice(firstCommand);
+          return held && released && agentSelected() &&
+            commands.filter(row => row.action === "takeover" && row.kind === "live").length === 1 &&
+            commands.filter(row => row.action === "cancel_navigation").length === 1 &&
+            !commands.some(row => row.action === "mode" || row.type === "estop_request") &&
+            root.navigationController.flash() === "cancelled" && root.session.collaboration.navigationGoal() === null;
+        }, id);
+      });
       break;
     }
     case "interaction_safety": {
       scenario.runtime();
+      scenario.after(0.15, () => scenario.press(menu.modeButtons[0]));
       const before = scenario.count("interaction_request", row => row.action === "confirm");
       scenario.after(0.4, () => { scenario.input!.active = true; scenario.input!.hover(menu.robot.button.interactable); scenario.input!.start(); });
       scenario.after(0.9, () => scenario.input!.cancel());
-      scenario.later(1.3, () => scenario.count("interaction_request", row => row.action === "confirm") === before && !root.navigationController.isAiming() && !root.speechController.asrRunning);
+      scenario.later(1.3, () => scenario.count("interaction_request", row => row.action === "confirm") === before && !root.navigationController.interaction.snapshot().dragging && !root.speechController.asrRunning);
       break;
     }
     case "navigation_failure":
@@ -178,8 +228,15 @@ export function runRegressionCase(scenario: ReviewScenario, id: string): void {
         scenario.check("stop_before_release", scenario.count("estop_request") === before + 1, id);
         scenario.input!.end();
         scenario.input!.unhover();
-        scenario.check(id, scenario.count("estop_request") === before + 1, id);
+        scenario.check("single_stop", scenario.count("estop_request") === before + 1, id);
       });
+      const resumes = scenario.count("resume_operation_request");
+      scenario.after(1.15, () => {
+        scenario.check("stop_confirmed", root.session.view().state?.safety?.stopped === true, id);
+        scenario.press(menu.stop);
+      });
+      scenario.later(1.7, () => scenario.count("resume_operation_request") === resumes + 1 &&
+        root.session.view().state?.safety?.stopped === false);
       break;
     }
     case "speech_lifecycle": {
@@ -194,17 +251,33 @@ export function runRegressionCase(scenario: ReviewScenario, id: string): void {
     }
     case "speech_errors": {
       scenario.runtime();
+      root.speechController.reset();
       scenario.after(0.3, () => scenario.press(menu.modeButtons[1]));
       let visible = false, recovered = false;
       scenario.after(0.9, () => { scenario.input!.active = true; scenario.input!.hover(menu.draft.window.interactable); scenario.input!.start(); scenario.recognitionError?.("network"); scenario.input!.cancel(); });
-      scenario.after(1.3, () => { visible = menu.status.text.includes("Speech unavailable"); scenario.input!.active = true; scenario.input!.hover(menu.draft.window.interactable); scenario.input!.start(); recovered = root.speechController.asrRunning; scenario.recognitionText?.("Recovered message", false); scenario.input!.end(); scenario.input!.unhover(); scenario.wire({ type: "agent_message", text: "No client pose: requested action is unavailable." }); });
-      scenario.later(1.9, () => visible && recovered && root.speechController.snapshot().severity === "error" && menu.reply.text.text.includes("No client pose"));
+      scenario.after(1.3, () => {
+        visible = menu.status.text.includes("Speech unavailable: network");
+        scenario.input!.hover(menu.draft.window.interactable);
+        scenario.input!.start();
+        recovered = root.speechController.asrRunning && root.speechController.snapshot().error === null;
+        scenario.recognitionText?.("Recovered message", false);
+        scenario.input!.end();
+        scenario.input!.unhover();
+        scenario.wire({ type: "agent_message", text: "No client pose: requested action is unavailable." });
+      });
+      scenario.later(1.9, () => {
+        const speech = root.speechController.snapshot();
+        return visible && recovered && speech.prompt === "Recovered message" &&
+          speech.severity === "error" && menu.reply.text.text.includes("No client pose");
+      });
       break;
     }
     case "audio_reset": {
-      const generation = root.tts.generation;
+      root.speechController.setDraft("Draft to clear");
+      const stops = scenario.synthesisStops;
       root.speechController.reset();
-      scenario.check(id, !root.speechController.asrRunning && root.speechController.snapshot().prompt === "" && root.tts.generation > generation && !root.tts.isPlaying);
+      scenario.check(id, !root.speechController.asrRunning && root.speechController.snapshot().prompt === "" &&
+        scenario.synthesisStops === stops + 1 && !root.tts.isPlaying);
       break;
     }
     case "sensor_limits": {

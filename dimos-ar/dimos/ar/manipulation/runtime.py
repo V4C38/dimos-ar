@@ -37,6 +37,8 @@ from dimos.utils.logging_config import setup_logger
 
 logger = setup_logger()
 
+_CONFIRMED_CANCEL = frozenset({"IDLE", "NO_EXECUTION", "COMPLETED", "ABORTED"})
+
 
 class ManipulationRuntime:
     def __init__(self, adapter: ManipulationBackend) -> None:
@@ -60,6 +62,8 @@ class ManipulationRuntime:
         self._control_epoch: str | None = None
         self._control_deadline = 0.0
         self._control_revision = -1
+        self._protection_retired = False
+        self._emergency_stopping = False
         self._retired_control_epochs: set[str] = set()
 
     def start(self) -> None:
@@ -83,23 +87,20 @@ class ManipulationRuntime:
         if deadline <= now:
             return
         with self.lock:
-            if epoch in self._retired_control_epochs:
-                return
-            prior = self._control_epoch
-            changed = prior is not None and prior != epoch
-        if changed:
-            self.emergency_stop()
-        with self.lock:
             prior = self._control_epoch
             if epoch in self._retired_control_epochs:
                 return
+            cancellation = None
             if prior is not None and prior != epoch:
                 self._retired_control_epochs.add(prior)
                 self._authority = ManipulationAuthorityFence()
+                cancellation = self.begin_cancel()
             if prior == epoch and revision < self._control_revision:
                 return
             self._control_epoch, self._control_revision = epoch, revision
             self._control_deadline = deadline
+        if cancellation is not None:
+            self.finish_cancel(cancellation)
 
     def revoke_authority(
         self, epoch: str, lease: str, revision: int, reason: str = "released"
@@ -110,7 +111,7 @@ class ManipulationRuntime:
                 if self.authority().supersede(epoch, revision):
                     if self.session.token is not None or self.following_tail:
                         retire_generation = self.session.generation
-                    else:
+                    elif not self.session.cancelling and not self._emergency_stopping:
                         self.session.generation += 1
             else:
                 was_current = self.authority().lease == lease
@@ -137,6 +138,7 @@ class ManipulationRuntime:
                         and fresh
                     ):
                         group, body, joints, target_revision = cached
+                        owner = self.session.owner
                         self.session.retire()
                         self.following_tail = FollowingTail(
                             revision,
@@ -148,6 +150,7 @@ class ManipulationRuntime:
                             time.monotonic(),
                             joint_tolerance=self.config.joint_arrival_tolerance_rad,
                             target_pose=self.pose(body),
+                            client_id=owner,
                             continuous_joints=frozenset(
                                 joint["name"]
                                 for joint in (self.descriptor or {}).get("joints", [])
@@ -157,10 +160,17 @@ class ManipulationRuntime:
                         self._following_target = None
                     else:
                         retire_generation = self.session.generation
-                elif reason not in {"released", "target_changed"}:
+                elif (
+                    reason not in {"released", "target_changed"}
+                    and not self.session.cancelling
+                    and not self._emergency_stopping
+                ):
                     self.session.generation += 1
         if retire_generation is not None:
-            self.retire_following(retire_generation)
+            if reason == "disconnect":
+                self.cancel(None, expected_generation=retire_generation)
+            else:
+                self.retire_following(retire_generation)
 
     def fresh(self, group: str) -> Any:
         state = self.adapter.get_state()
@@ -201,6 +211,8 @@ class ManipulationRuntime:
             or client_id in self.session.retired
             or self.session.stopped
             or self.session.cancelling
+            or not self.session.cancellation_confirmed
+            or self.protection_blocked
         ):
             raise ManipulationError("retired", "connection retired or manipulation stopped")
         if self.session.owner not in (None, client_id) or self.session.group_id not in (
@@ -210,6 +222,28 @@ class ManipulationRuntime:
             raise ManipulationError(
                 "ownership", "manipulation is owned by another connection or group"
             )
+
+    @property
+    def protection_blocked(self) -> bool:
+        return (self.adapter.protection or {}).get("state") in {"paused", "fault"}
+
+    @property
+    def stop_confirmed(self) -> bool:
+        return (
+            self.session.hold_confirmed
+            and self.session.cancellation_confirmed
+            and not self.session.cancelling
+        )
+
+    def has_work(self) -> bool:
+        return bool(
+            self.session.token is not None
+            or self.following_tail is not None
+            or self.operation.id is not None
+            or self.operation.plan is not None
+            or self._pending_native is not None
+            or self.planning.locked()
+        )
 
     def retire(self) -> None:
         self._pending_native = None
@@ -233,7 +267,9 @@ class ManipulationRuntime:
 
     def retire_following(self, expected_generation: int | None = None) -> bool:
         with self.lock:
-            if expected_generation is not None and expected_generation != self.session.generation:
+            if self.session.cancelling or self._emergency_stopping or (
+                expected_generation is not None and expected_generation != self.session.generation
+            ):
                 return False
             self.retire()
             generation = self.session.generation
@@ -243,7 +279,7 @@ class ManipulationRuntime:
             self.clear_following()
         except Exception:
             logger.exception("Following release failed; stopping native manipulation")
-            self.emergency_stop()
+            self.cancel(None, expected_generation=generation)
             raise
         finally:
             with self.lock:
@@ -253,26 +289,31 @@ class ManipulationRuntime:
 
     def skip_zero(self, shutdown: bool) -> dict[str, Any] | None:
         with self.lock:
-            if not shutdown or not (self.session.stopped or self.session.cancelling):
+            if not shutdown or (
+                not self.session.stopped and self.stop_confirmed and not self.protection_blocked
+            ):
                 return None
             self.session.request_shutdown()
-            generation = self.session.generation
-            quiesce = self.session.stop_confirmed
-        if quiesce:
-            self.adapter.quiesce()
-            with self.lock:
-                if generation == self.session.generation:
-                    self.session.confirm_quiesced(generation)
+            generation = (
+                self.begin_cancel() if self.protection_blocked and self.has_work() else None
+            )
+        if generation is not None:
+            self.finish_cancel(generation)
+        else:
+            self.quiesce_if_stopped()
         return {
             "status": "skipped",
-            "message": "Emergency stop active; automatic motion skipped",
+            "message": "Manipulation stopped or unavailable; automatic motion skipped",
             "quiescent": self.session.quiesced,
         }
 
     def begin_zero(self, client_id: str, group: str, shutdown: bool) -> int:
         self.fresh(group)
         with self.lock:
-            if not shutdown:
+            if shutdown:
+                if self.session.stopped or not self.stop_confirmed or self.protection_blocked:
+                    raise ManipulationError("stopped", "Manipulation stopped or unavailable")
+            else:
                 self.require_owner(client_id, group)
                 if self.operation.id is not None:
                     raise ManipulationError("busy", "execution active or outcome uncertain")
@@ -291,6 +332,7 @@ class ManipulationRuntime:
                 self.session.generation != generation
                 or self.session.stopped
                 or self.session.cancelling
+                or self.protection_blocked
             ):
                 raise ManipulationError(
                     "ownership", "Reset interrupted by stop or ownership change"
@@ -300,7 +342,6 @@ class ManipulationRuntime:
         with self.lock:
             self.require_zero_current(generation)
             if not ready.succeeded:
-                self.session.latch_stop()
                 raise ValueError(ready.message)
 
     def quiesce_zero(self, generation: int) -> None:
@@ -308,28 +349,6 @@ class ManipulationRuntime:
         with self.lock:
             self.require_zero_current(generation)
             self.session.confirm_quiesced(generation)
-
-    def fail_zero(self, generation: int, shutdown: bool) -> None:
-        with self.lock:
-            current = self.session.generation == generation and not self.session.stopped
-        if not current:
-            return
-        try:
-            ready = self.adapter.reset()
-        except Exception:
-            with self.lock:
-                if self.session.generation == generation:
-                    self.session.latch_stop()
-            raise
-        with self.lock:
-            current = self.session.generation == generation
-            if current and not ready.succeeded:
-                self.session.latch_stop()
-        if current and ready.succeeded and shutdown:
-            self.adapter.quiesce()
-            with self.lock:
-                if self.session.generation == generation:
-                    self.session.confirm_quiesced(generation)
 
     def finish_zero(self, generation: int) -> None:
         with self.lock:
@@ -340,7 +359,7 @@ class ManipulationRuntime:
     def retire_for_teardown(self) -> None:
         with self.lock:
             self.started = False
-            self.session.stopped = True
+            self.session.request_shutdown()
             self.retire()
 
     def dispatch(self, client_id: str, request: dict[str, Any]) -> dict[str, Any]:
@@ -402,30 +421,59 @@ class ManipulationRuntime:
         *,
         epoch: str | None = None,
         revision: int | None = None,
+        expected_generation: int | None = None,
     ) -> dict[str, Any]:
         with self.lock:
+            if expected_generation is not None and expected_generation != self.session.generation:
+                return {"status": "retired"}
             if client_id is not None and self.session.owner not in (None, client_id):
                 raise ManipulationError("ownership", "cannot cancel another owner's operation")
             if epoch is not None and revision is not None:
                 if epoch != self._control_epoch or revision < self.authority().revision:
                     raise ManipulationError("retired", "controlled stop authority retired")
                 self.authority().stop(epoch, revision)
-            was_stopped = self.session.begin_cancel()
-            self.retire()
-            generation = self.session.generation
+            generation = self.begin_cancel()
+        if generation is None:
+            return {"status": "uncertain", "message": "Cancellation already pending"}
+        return self.finish_cancel(generation)
+
+    def begin_cancel(self) -> int | None:
+        # Caller holds the state lock through validation and retirement.
+        if self.session.cancelling or self._emergency_stopping:
+            return None
+        self.session.cancelling = True
+        self.session.cancellation_confirmed = False
+        self.retire()
+        return self.session.generation
+
+    def cancel_native(self) -> tuple[str, str, bool]:
         try:
             self.clear_following()
+        finally:
             result = self.adapter.cancel()
+        status = result.status.name
+        return status.lower(), result.message, status in _CONFIRMED_CANCEL
+
+    def finish_cancel(self, generation: int) -> dict[str, Any]:
+        confirmed = False
+        try:
+            status, message, confirmed = self.cancel_native()
         finally:
             with self.lock:
                 self.session.cancelling = False
+                if generation == self.session.generation:
+                    self.session.cancellation_confirmed = confirmed
+            self.quiesce_if_stopped()
+        return {"status": status, "message": message}
+
+    def quiesce_if_stopped(self) -> None:
         with self.lock:
-            self.session.finish_cancel(
-                generation,
-                was_stopped=was_stopped,
-                confirmed=result.status.name not in {"UNCERTAIN", "FAULT"},
-            )
-        return {"status": result.status.name.lower(), "message": result.message}
+            if not self.session.shutdown or not self.stop_confirmed or self.session.quiesced:
+                return
+            generation = self.session.generation
+        self.adapter.quiesce()
+        with self.lock:
+            self.session.confirm_quiesced(generation)
 
     def plan_or_evaluate(
         self,
@@ -577,25 +625,25 @@ class ManipulationRuntime:
             if self._pending_native is not None:
                 raise ManipulationError("busy", "native command pending")
             if action == "resume":
-                if client_id in self.session.retired or self._pending_native is not None:
+                if client_id in self.session.retired or self.session.shutdown:
                     raise ManipulationError("retired", "connection retired or command pending")
                 if not self.session.stopped or self.session.owner is not None:
                     raise ManipulationError(
                         "ownership", "resume requires stopped, unowned manipulation"
                     )
-                if not self.session.stop_confirmed:
+                if not self.stop_confirmed:
                     raise ManipulationError("stopped", "stop was not confirmed")
             else:
                 self.require_owner(client_id, group)
                 if self.operation.id is not None:
+                    raise ManipulationError("stopped", "execution active or outcome uncertain")
+                if execution in {"ACCEPTED", "EXECUTING", "UNCERTAIN", "FAULT"}:
                     raise ManipulationError("stopped", "execution active or outcome uncertain")
                 if action == "acquire":
                     if self.session.token is not None:
                         raise ManipulationError(
                             "rejected", "release following before another operation"
                         )
-                    if execution in {"ACCEPTED", "EXECUTING", "UNCERTAIN", "FAULT"}:
-                        raise ManipulationError("stopped", "execution active or outcome uncertain")
                     if group not in self.config.following_tasks:
                         raise ManipulationError(
                             "rejected", "following is unavailable for this group"
@@ -605,7 +653,8 @@ class ManipulationRuntime:
                     self.operation.plan = None
             self.session.generation += 1
             generation = self.session.generation
-            self._pending_native = NativeAdmission(action, generation)
+            pending = NativeAdmission(action, generation, client_id)
+            self._pending_native = pending
         try:
             if action == "resume":
                 result = self.adapter.reset()
@@ -620,6 +669,10 @@ class ManipulationRuntime:
                     raise ManipulationError("stopped", "native resume was not confirmed")
             elif action == "gripper":
                 self.adapter.clear_planned_path()
+                with self.lock:
+                    if generation != self.session.generation or self.protection_blocked:
+                        raise ExecutionNotStartedError("retired", "gripper command retired")
+                    self.require_admission(admission)
                 result = self.adapter.set_gripper_position(body["value"], planning_group=group)
             else:
                 result = self.adapter.cancel()
@@ -635,8 +688,7 @@ class ManipulationRuntime:
                             "status": "completed" if result.succeeded else "rejected",
                             "message": result.message,
                         }
-                    if result.status.name in {"UNCERTAIN", "FAULT"}:
-                        self.session.latch_stop()
+                    if result.status.name not in _CONFIRMED_CANCEL:
                         raise ManipulationError("rejected", "could not retire prior motion")
                     self.operation.clear()
                     self._following_failure = None
@@ -648,9 +700,15 @@ class ManipulationRuntime:
             if action == "resume":
                 self.adapter.set_estop(True)
             raise ManipulationError("retired", "native command retired")
+        except ExecutionNotStartedError:
+            raise
+        except Exception:
+            if action != "resume":
+                self.cancel(None, expected_generation=generation)
+            raise
         finally:
             with self.lock:
-                if self._pending_native == (action, generation):
+                if self._pending_native == pending:
                     self._pending_native = None
 
     def execute(
@@ -683,6 +741,7 @@ class ManipulationRuntime:
                 raise ManipulationError("retired", "reviewed plan was retired or replaced")
             self.session.generation += 1
             generation = self.session.generation
+            self.session.claim(client_id, group)
             self.operation.begin(uuid4().hex, "executing", admitting=True)
         try:
             endpoint = dict(
@@ -692,21 +751,23 @@ class ManipulationRuntime:
             with self.lock:
                 if generation != self.session.generation or self.session.stopped:
                     raise ExecutionNotStartedError("retired", "execution admission retired")
+                if self.protection_blocked:
+                    raise ExecutionNotStartedError("stopped", "Arm protection active")
                 self.require_admission(admission, allow_released=True)
             result = self.adapter.execute(blocking=False, plan_id=body["plan_id"])
         except ExecutionNotStartedError:
             with self.lock:
                 if generation == self.session.generation:
                     self.operation.clear()
+                    self.session.release_owner()
             raise
         except Exception:
-            with self.lock:
-                current = generation == self.session.generation
-            if current:
-                self.emergency_stop(expected_generation=generation)
+            self.cancel(None, expected_generation=generation)
             raise
-        if result.status.name in {"UNCERTAIN", "FAULT"}:
-            self.emergency_stop(expected_generation=generation)
+        if result.status.name in {"UNCERTAIN", "FAULT", "TIMED_OUT"}:
+            cancelled = self.cancel(None, expected_generation=generation)
+            if cancelled["status"] == "retired":
+                raise ManipulationError("retired", "execution admission retired")
             return {
                 "status": result.status.name.lower(),
                 "message": result.message,
@@ -722,6 +783,7 @@ class ManipulationRuntime:
                 )
             else:
                 self.operation.reject_execution()
+                self.session.release_owner()
             return {
                 "status": result.status.name.lower(),
                 "message": result.message,
@@ -771,15 +833,19 @@ class ManipulationRuntime:
             if time.time() - body["ts"] > 0.5:
                 return {"status": "following"}
         task = self.config.following_tasks[group]
-        failure = self.adapter.task_invoke(
-            task,
-            "set_target",
-            {
-                "pose": self.pose(body),
-                "value": body["speed_scale"],
-                "t_now": None,
-            },
-        )
+        try:
+            failure = self.adapter.task_invoke(
+                task,
+                "set_target",
+                {
+                    "pose": self.pose(body),
+                    "value": body["speed_scale"],
+                    "t_now": None,
+                },
+            )
+        except Exception:
+            self.cancel(None, expected_generation=epoch)
+            raise
         with self.lock:
             if epoch != self.session.generation or self.session.stopped:
                 return {"status": "rejected", "sequence": body["sequence"], "code": "retired"}
@@ -892,18 +958,14 @@ class ManipulationRuntime:
         if feedback is None or not measurement_is_fresh(
             feedback.ts, time.time(), self.config.feedback_max_age_s
         ):
-            protection = self.adapter.protection
-            faulted = isinstance(protection, dict) and protection.get("state") in {
-                "paused",
-                "fault",
-            }
-            return {
-                "available": False,
-                "message": "Waiting for arm feedback",
-                "protection": protection,
-                "stopped": self.session.stopped or faulted,
-                "stop_confirmed": self.session.stop_confirmed,
-            }
+            with self.lock:
+                return {
+                    "available": False,
+                    "message": "Waiting for arm feedback",
+                    "protection": self.adapter.protection,
+                    "stopped": self.session.stopped,
+                    "stop_confirmed": self.stop_confirmed,
+                }
         state = self.adapter.get_state()
         groups = self.adapter.list_planning_groups()
         if self.descriptor is None:
@@ -915,6 +977,11 @@ class ManipulationRuntime:
                 gripper_joint_names=self.config.gripper_joint_names,
             )
         with self.lock:
+            gripper_target = (
+                self.adapter.gripper_target
+                if self.stop_confirmed and not self.session.stopped and not self.protection_blocked
+                else None
+            )
             goal = self.session.target_key
             tracking = (
                 self.adapter.following_status.get(self.session.group_id)
@@ -971,7 +1038,7 @@ class ManipulationRuntime:
                         "measured_at": feedback.ts if value.joints else None,
                         "pose": self.pose_wire(value.end_effector_pose),
                         "gripper": value.gripper_position,
-                        "gripper_target": self.adapter.gripper_target,
+                        "gripper_target": gripper_target,
                         "joint_velocities": dict(
                             zip(value.joints.name, value.joints.velocity, strict=True)
                         )
@@ -980,7 +1047,9 @@ class ManipulationRuntime:
                     }
                     for key, value in state.groups.items()
                 },
-                "execution": "aborted"
+                "execution": "uncertain"
+                if self.session.cancelling or not self.session.cancellation_confirmed
+                else "aborted"
                 if self.operation.failed_id
                 else "completed"
                 if self.operation.completed_id
@@ -1008,7 +1077,7 @@ class ManipulationRuntime:
                 "following_tail": (tail.wire() if tail is not None else None),
                 "evaluation": self.evaluation.wire() if self.evaluation is not None else None,
                 "stopped": self.session.stopped,
-                "stop_confirmed": self.session.stop_confirmed,
+                "stop_confirmed": self.stop_confirmed,
                 "plan": self.operation.plan,
                 "operation": self.operation.kind
                 if self.operation.kind in {"resetting", "parking"}
@@ -1064,13 +1133,14 @@ class ManipulationRuntime:
     def disconnect(self, client_id: str) -> None:
         with self.lock:
             self.session.retire_client(client_id)
-            owned = self.session.owner == client_id and self.session.token is not None
+            owned = (
+                self.session.owner == client_id
+                or (self.following_tail is not None and self.following_tail.client_id == client_id)
+                or (self._pending_native is not None and self._pending_native.client_id == client_id)
+            )
             generation = self.session.generation
         if owned:
-            # A lost editor retires only its following generation. Accepted
-            # executions belong to the robot, and another editor may already
-            # have taken over by the time this callback reaches native code.
-            self.retire_following(generation)
+            self.cancel(None, expected_generation=generation)
 
     def emergency_stop(
         self,
@@ -1084,66 +1154,72 @@ class ManipulationRuntime:
                 raise ManipulationError("retired", "execution generation retired")
             if epoch is not None and revision is not None:
                 self.authority().stop(epoch, revision)
+            if self._emergency_stopping:
+                return
+            self._emergency_stopping = True
             self.session.latch_stop()
             self.retire()
             generation = self.session.generation
-        failures: list[Exception] = []
-        confirmed = False
         held = False
+        confirmed = False
         try:
             held = self.adapter.set_estop(True) is not False
         except Exception:
             logger.exception("Failed to assert manipulation emergency stop")
         try:
-            self.clear_following()
-        except Exception as exc:
-            logger.exception("Failed to stop manipulation following")
-            failures.append(exc)
-        try:
-            result = self.adapter.cancel()
-            confirmed = result.status.name not in {"UNCERTAIN", "FAULT"}
-        except Exception as exc:
-            logger.exception("Failed to cancel manipulation execution")
-            failures.append(exc)
-        with self.lock:
-            current = generation == self.session.generation
-            if current:
-                self.session.confirm_stop(generation, confirmed=held and confirmed and not failures)
-            quiesce = current and self.session.shutdown and self.session.stop_confirmed
-        if quiesce:
-            self.adapter.quiesce()
+            _, _, confirmed = self.cancel_native()
+        finally:
             with self.lock:
-                if generation == self.session.generation:
-                    self.session.confirm_quiesced(generation)
-        if failures:
-            raise failures[0]
+                self._emergency_stopping = False
+                if self.session.confirm_hold(generation, confirmed=held):
+                    self.session.cancellation_confirmed = confirmed
+            self.quiesce_if_stopped()
 
     def check_control_lease(self) -> None:
         with self.lock:
-            active = (
-                self.session.token is not None
-                or self.following_tail
-                or self.operation.id is not None
+            if (
+                not self.has_work()
+                or self._control_epoch is None
+                or not 0 < self._control_deadline <= time.monotonic()
+            ):
+                return
+            self.authority().stop(
+                self._control_epoch, max(self._control_revision, self.authority().revision)
             )
-            expired = (
-                active
-                and self._control_epoch is not None
-                and time.monotonic() >= self._control_deadline
-            )
-            epoch, revision = self._control_epoch, self._control_revision
-        if expired:
-            self.emergency_stop(epoch=epoch, revision=revision)
+            self._control_deadline = 0
+            generation = self.begin_cancel()
+        if generation is not None:
+            self.finish_cancel(generation)
 
     def advance(self) -> None:
-        protection = self.adapter.protection
         with self.lock:
-            protection_stop = (
-                isinstance(protection, dict)
-                and protection.get("state") in {"paused", "fault"}
+            protection = self.adapter.protection or {}
+            blocked = protection.get("state") in {"paused", "fault"}
+            generation = None
+            if blocked and not self._protection_retired and self.stop_confirmed:
+                self._protection_retired = True
+                if self.has_work():
+                    generation = self.begin_cancel()
+            if not blocked:
+                self._protection_retired = False
+            feedback = self.adapter.feedback
+            recover = (
+                blocked
+                and self._protection_retired
+                and protection.get("state") == "paused"
+                and protection.get("resumable") is True
+                and feedback is not None
+                and measurement_is_fresh(feedback.ts, time.time(), self.config.feedback_max_age_s)
                 and not self.session.stopped
+                and not self.session.shutdown
+                and self.stop_confirmed
+                and generation is None
             )
-        if protection_stop:
-            self.emergency_stop()
+        if generation is not None:
+            self.finish_cancel(generation)
+        if recover:
+            self.adapter.recover_protection()
+        if blocked:
             return
         self.check_control_lease()
         with self.lock:
@@ -1203,8 +1279,13 @@ class ManipulationRuntime:
                             and self.following_tail is not None
                         ):
                             self.following_tail = tail
-            except ValueError:
-                self.retire_following(generation)
+            except ManipulationError as exc:
+                self.cancel(None, expected_generation=generation)
+                if exc.code != "stale_feedback":
+                    raise
+            except Exception:
+                self.cancel(None, expected_generation=generation)
+                raise
         with self.lock:
             generation = self.session.generation
             expired = (
@@ -1212,17 +1293,37 @@ class ManipulationRuntime:
                 and time.monotonic() - self.session.updated_at > 0.5
             )
         if expired:
-            self.retire_following(generation)
+            self.cancel(None, expected_generation=generation)
         with self.lock:
-            if not self.operation.id or self.operation.admitting:
+            if not self.operation.id or self.operation.admitting or self.session.cancelling:
                 return
             operation = self.operation.copy_for_observation()
             operation_id = operation.id
             generation = self.session.generation
             stopped = self.session.stopped
-        finished = operation.advance(
-            self.adapter, stopped=stopped, feedback_max_age_s=self.config.feedback_max_age_s
-        )
+
+        def require_current() -> None:
+            with self.lock:
+                if (
+                    generation != self.session.generation
+                    or operation_id != self.operation.id
+                    or self.session.stopped
+                    or self.protection_blocked
+                ):
+                    raise ExecutionNotStartedError("retired", "Operation retired")
+
+        try:
+            finished = operation.advance(
+                self.adapter,
+                stopped=stopped,
+                feedback_max_age_s=self.config.feedback_max_age_s,
+                require_current=require_current,
+            )
+        except ExecutionNotStartedError:
+            return
+        except Exception:
+            self.cancel(None, expected_generation=generation)
+            raise
         with self.lock:
             if generation == self.session.generation and operation_id == self.operation.id:
                 self.operation = operation

@@ -13,6 +13,7 @@ export interface LaserPointer {
   id: number;
   active: boolean;
   origin: Vec3;
+  direction?: Vec3;
   cursor: Vec3;
   shown: boolean;
   opacity: number;
@@ -25,7 +26,7 @@ export interface LaserFrame {
   opacity: number;
 }
 
-/** A straight line to the rendered cursor, with no independent smoothing or reveal animation. */
+/** Aim along the targeting ray during capture and end at the live cursor. */
 export function cursorLaserFrame(pointer: LaserPointer): LaserFrame | null {
   if (!pointer.active || !pointer.shown || !pointer.origin.every(Number.isFinite) ||
     !pointer.cursor.every(Number.isFinite) || !Number.isFinite(pointer.opacity) || pointer.opacity <= 0.01) return null;
@@ -33,8 +34,16 @@ export function cursorLaserFrame(pointer: LaserPointer): LaserFrame | null {
   const distance = Math.hypot(...delta);
   if (distance < 0.5) return null;
   const offset = Math.min(CURSOR_LASER_STYLE.startOffsetCm, distance - 0.5);
-  const start = pointer.origin.map((v, axis) => v + delta[axis] * offset / distance) as Vec3;
-  return { start, control: start.map((v, axis) => (v + pointer.cursor[axis]) / 2) as Vec3,
+  const direction = pointer.direction?.every(Number.isFinite) && Math.hypot(...pointer.direction) > 0
+    ? pointer.direction : null;
+  const aim = direction ?? delta;
+  const length = Math.hypot(...aim);
+  const start = pointer.origin.map((v, axis) => v + aim[axis] * offset / length) as Vec3;
+  const bend = Math.hypot(...pointer.cursor.map((v, axis) => v - start[axis])) * 0.5;
+  const control = direction
+    ? start.map((v, axis) => v + aim[axis] * bend / length)
+    : start.map((v, axis) => (v + pointer.cursor[axis]) * 0.5);
+  return { start, control: control as Vec3,
     end: [...pointer.cursor], opacity: Math.min(1, pointer.opacity) * CURSOR_LASER_STYLE.opacity };
 }
 

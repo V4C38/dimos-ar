@@ -188,6 +188,7 @@ class SettingsBody(BaseModel):
     vps_vendor: Literal["multiset"] = "multiset"
     map_code: str | None = None
     native_map_file: str | None = None
+    map_save_path: str | None = None
     mounts: list[MountBody] | None = None
     dimos_log_level: str | None = Field(
         default=None, json_schema_extra={"enum": [*sorted(LOG_LEVELS), None]}
@@ -225,6 +226,7 @@ def settings_payload(profile_id: str | None = None, *, context: LauncherContext)
         "vps_vendor": ui["vps_vendor"],
         "map_code": ui["map_code"],
         "native_map_file": ui["native_map_file"],
+        "map_save_path": (profile or {}).get("map_save_path") or "",
         "mounts": ui["mounts"],
         **{key: ui[key] for key in LOCALIZATION_POLICY_DEFAULTS},
         "defaults": {
@@ -326,24 +328,38 @@ async def api_browse_native_map(body: BrowseInstallBody) -> dict[str, str | None
     )}
 
 
+@setup_routes.post("/api/browse-map-save")
+async def api_browse_map_save(body: BrowseInstallBody) -> dict[str, str | None]:
+    current = Path(body.path.strip()).expanduser()
+    directory = current.parent if current.is_absolute() and current.parent.is_dir() else Path.home()
+    return {"path": await _choose_path(
+        "Save dimOS LiDAR map", directory=directory,
+        save_name=current.name or "map_go2.map.db",
+    )}
+
+
 async def _choose_path(
     title: str, *, directory: Path | None = None, file_filter: str | None = None,
-    folders: bool = False,
+    folders: bool = False, save_name: str | None = None,
 ) -> str | None:
     if not _has_display():
         raise HTTPException(status_code=409, detail="Enter a local path; no desktop chooser is available")
     if sys.platform == "darwin":
         kind = "folder" if folders else "file"
         location = f" default location (POSIX file {json.dumps(str(directory), ensure_ascii=False)})" if directory else ""
-        script = f"POSIX path of (choose {kind} with prompt {json.dumps(title)}{location})"
+        choice = f"choose {kind}" if save_name is None else "choose file name"
+        name = f" default name {json.dumps(save_name)}" if save_name is not None else ""
+        script = f"POSIX path of ({choice} with prompt {json.dumps(title)}{location}{name})"
         command = ["osascript", "-e", script]
     else:
         chooser = shutil.which("zenity")
         if not chooser:
             raise HTTPException(status_code=501, detail="Enter a local path or install zenity")
         command = [chooser, "--file-selection", f"--title={title}"]
+        if save_name is not None:
+            command.append("--save")
         if directory is not None:
-            command.append(f"--filename={directory}/")
+            command.append(f"--filename={directory}/{save_name or ''}")
         if folders:
             command.append("--directory")
         if file_filter:
@@ -472,7 +488,7 @@ async def api_settings_put(body: SettingsBody, context: ContextDependency) -> di
         elif body.profile_id:
             context.robot_profiles.update(body.profile_id, settings=settings)
         elif body.model_fields_set & {
-            "fiducial_marker", "vps", "vps_vendor", "map_code", "native_map_file", "mounts",
+            "fiducial_marker", "vps", "vps_vendor", "map_code", "native_map_file", "map_save_path", "mounts",
             *LOCALIZATION_POLICY_DEFAULTS,
         }:
             raise ValueError("Calibration settings require a robot profile")
@@ -576,6 +592,8 @@ async def prepare_and_start(body: StartBody, context: LauncherContext) -> dict[s
             can_port=can_port,
             replay=replay,
             replay_streams=replay_streams if replay else None,
+            **({"map_save_path": context.robot_profiles.get(body.profile_id).get("map_save_path") or ""}
+               if blueprint_definition(body.blueprint).map_recording else {}),
         )
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"Could not start ARModule: {exc}") from exc
@@ -664,10 +682,12 @@ async def api_robot_profiles(context: ContextDependency) -> dict[str, Any]:
         "profiles": [
             {
                 **profile,
-                "settings": ui_from_armodule_config(
-                    profile["armodule"],
-                    default_mount=default_mount(profile["robot"]),
-                ),
+                "settings": {
+                    **ui_from_armodule_config(
+                        profile["armodule"], default_mount=default_mount(profile["robot"]),
+                    ),
+                    "map_save_path": profile.get("map_save_path") or "",
+                },
             }
             for profile in context.robot_profiles.all()
         ]

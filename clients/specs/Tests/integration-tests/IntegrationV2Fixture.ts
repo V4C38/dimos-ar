@@ -9,18 +9,19 @@ export class IntegrationV2Fixture implements BindableWebSocketTransport {
   private attached = false;
   private assets = new Map<string, Value[]>();
   private waiting: Value[][] = [];
-  private upload: { id: number; bytes: Uint8Array; offset: number; captureId: string } | null = null;
+  private upload: { id: number; bytes: Uint8Array; offset: number; captureId: string; ackChunks: boolean } | null = null;
   private captureId: string | null = null;
   private serial = 0;
   private generation = 0;
   private mapSerial = 0;
+  private takeoverNavigation = false;
   private interaction: Value = this.empty();
   onUpload: (bytes: Uint8Array) => void = () => {};
   onGoal: (pose: Value) => void = () => {};
   onMapGoal: (target: Value) => void = () => {};
   onNavigationCancel: () => void = () => {};
   onFollowingRelease: (target: Value) => Value | null = () => null;
-  onTakeover: () => void = () => {};
+  onTakeover: (agentTakeover: boolean) => void = () => {};
 
   constructor(private readonly output: (value: Value) => void,
     private readonly clientId: string, private readonly now: () => number) {}
@@ -29,7 +30,6 @@ export class IntegrationV2Fixture implements BindableWebSocketTransport {
   createSibling(): IntegrationV2Fixture { throw new Error("Bulk connections do not open siblings"); }
   connect(): void { this.handlers.onTransportOpen(); }
   close(): void { this.attached = false; this.upload = null; }
-  bufferedAmount(): number { return 0; }
   sendText(text: string): void {
     const request = JSON.parse(text);
     if (request.type === "bulk_hello_request") {
@@ -48,7 +48,7 @@ export class IntegrationV2Fixture implements BindableWebSocketTransport {
         this.bulk({ type: "bulk_upload_result", upload_id: request.upload_id, status: "rejected" });
         return;
       }
-      this.upload = { id: request.upload_id, bytes: new Uint8Array(request.total_bytes), offset: 0, captureId: request.capture_id };
+      this.upload = { id: request.upload_id, bytes: new Uint8Array(request.total_bytes), offset: 0, captureId: request.capture_id, ackChunks: request.ack_chunks === true };
       this.bulk({ type: "bulk_upload_ready", upload_id: request.upload_id });
     }
   }
@@ -60,11 +60,13 @@ export class IntegrationV2Fixture implements BindableWebSocketTransport {
       const accepted = upload.captureId === this.captureId;
       if (accepted) this.onUpload(upload.bytes);
       this.bulk({ type: "bulk_upload_result", upload_id: upload.id, status: accepted ? "accepted" : "rejected" });
+    } else if (upload?.ackChunks) {
+      this.bulk({ type: "bulk_upload_ack", upload_id: upload.id, received_bytes: upload.offset });
     }
   }
   send(value: Value): void {
     if (value.type === "nav_goal") {
-      this.interaction[value.preview ? "preview" : "active_goal"] = value;
+      this.interaction.active_goal = value;
       this.bump(); return;
     }
     const message = this.prepare(value);
@@ -77,24 +79,16 @@ export class IntegrationV2Fixture implements BindableWebSocketTransport {
     }
     this.output(message);
   }
-  reset(): void { this.interaction = this.empty(); this.publish(); }
+  reset(): void { this.takeoverNavigation = false; this.interaction = this.empty(); this.publish(); }
   publish(): void { this.send(this.interaction); }
-  clearGoal(): void { this.interaction.active_goal = null; this.interaction.preview = null; this.bump(); }
-  setGoal(goal: Value): void { this.interaction.active_goal = goal; this.interaction.preview = null; this.bump(); }
+  clearGoal(): void { this.takeoverNavigation = false; this.interaction.active_goal = null; this.bump(); }
+  setGoal(goal: Value): void { this.interaction.active_goal = goal; this.bump(); }
   setFollowingTail(tail: Value | null): void { this.interaction.following_tail = tail; this.bump(); }
   setBusy(busy: boolean): void { this.interaction.motion_busy = busy; this.bump(); }
   authorizes(request: Value): boolean {
     const authority = this.interaction.authority;
     return !!authority && request.epoch === this.interaction.epoch && request.lease_id === authority.lease_id;
   }
-  setPreview(goal: Value, requestedPose: Value, leaseId?: string): void {
-    const target = this.interaction.target;
-    const authority = this.interaction.authority;
-    if (!target || authority?.kind !== "navigation_planning" || leaseId && authority.lease_id !== leaseId ||
-      !this.near(target, requestedPose)) return;
-    this.interaction.preview = goal; this.previewAim = requestedPose; this.bump();
-  }
-  private previewAim: Value | null = null;
   command(request: Value): boolean {
     if (request.type !== "interaction_request") return false;
     const state = this.interaction, action = request.action;
@@ -104,24 +98,36 @@ export class IntegrationV2Fixture implements BindableWebSocketTransport {
     if (action === "snapshot") { this.publish(); result(); return true; }
     if (action === "cancel_navigation") {
       if (request.epoch !== state.epoch) { result("stale", "epoch_changed"); return true; }
-      if (state.mode !== "manual" || state.motion_busy || state.authority?.kind?.startsWith("manipulation_")) {
+      if ((state.mode !== "manual" && !this.takeoverNavigation) || state.motion_busy || state.authority?.kind?.startsWith("manipulation_")) {
         result("busy", "robot_busy"); return true;
       }
       if (!state.active_goal || state.active_goal.ts !== request.goal_ts) { result("stale", "goal_changed"); return true; }
-      state.authority = null; state.preview = null; this.previewAim = null;
+      state.authority = null;
       state.active_goal = null;
+      this.takeoverNavigation = false;
       state.targets = state.targets.filter((target: Value) => target.domain !== "navigation");
       if (state.target?.domain === "navigation") state.target = state.targets[state.targets.length - 1] ?? null;
       this.bump(); this.onNavigationCancel(); result("accepted", "navigation_cancelled"); return true;
     }
     if (action === "mode") {
-      state.mode = request.mode; state.authority = null; state.preview = null; this.previewAim = null;
+      this.takeoverNavigation = false;
+      state.mode = request.mode; state.authority = null;
       this.clearDraft();
       this.bump(); result(); return true;
     }
-    if (action === "acquire") {
-      if (state.authority || state.motion_busy || state.mode !== "manual") { result("busy", "owned"); return true; }
-      this.onTakeover(); state.following_tail = null; state.preview = null; this.previewAim = null;
+    if (action === "acquire" || action === "takeover") {
+      const takeover = action === "takeover";
+      const takeoverKind = request.kind === "live" || request.kind === "joystick" && request.source_id === "robot-indicator";
+      if (state.authority || state.motion_busy || state.mode !== (takeover ? "agent" : "manual") || takeover && !takeoverKind) {
+        result("busy", "owned"); return true;
+      }
+      if (takeover) {
+        this.takeoverNavigation = request.kind === "live";
+        state.active_goal = null;
+        state.targets = state.targets.filter((target: Value) => target.domain !== "navigation");
+        if (state.target?.domain === "navigation") state.target = state.targets[state.targets.length - 1] ?? null;
+      }
+      this.onTakeover(takeover); state.following_tail = null;
       state.authority = { client_id: this.clientId, source_id: request.source_id,
         acquisition_id: request.acquisition_id, lease_id: `native-lease-${++this.generation}`,
         kind: request.kind, group_id: request.group_id ?? null, held: true, sequence: 0, expires_at: this.now() + .5 };
@@ -130,7 +136,7 @@ export class IntegrationV2Fixture implements BindableWebSocketTransport {
     }
     const authority = state.authority;
     if (action === "cancel_acquire") {
-      if (authority?.acquisition_id === request.acquisition_id) { state.authority = null; state.preview = null; this.clearDraft(); this.bump(); }
+      if (authority?.acquisition_id === request.acquisition_id) { state.authority = null; this.clearDraft(); this.takeoverNavigation = false; this.bump(); }
       result(); return true;
     }
     if (!authority || request.epoch !== state.epoch || request.lease_id !== authority.lease_id) {
@@ -141,23 +147,17 @@ export class IntegrationV2Fixture implements BindableWebSocketTransport {
     if (request.sequence !== undefined && request.sequence <= authority.sequence) { result("stale", "sequence"); return true; }
     if (request.position) this.target(request);
     if (request.sequence !== undefined) authority.sequence = request.sequence;
-    if (action === "release" && authority.kind === "navigation_planning") authority.held = false;
-    else if (action === "release" || action === "confirm") {
+    if (action === "release" || action === "confirm") {
       const target = state.target;
       if (action === "confirm" && request.map_target) this.onMapGoal(request.map_target);
       if (target) target.phase = "committed";
-      if (target && (action === "confirm" || authority.kind === "live")) this.onGoal(target);
+      if (target && authority.kind === "live" && action === "release" && request.position) this.onGoal(target);
       if (target && authority.kind === "manipulation_following") state.following_tail = this.onFollowingRelease(target);
       state.authority = null;
-    } else if (action === "cancel") { state.authority = null; state.preview = null; this.previewAim = null; this.clearDraft(); }
+    } else if (action === "cancel") { state.authority = null; this.clearDraft(); this.takeoverNavigation = false; }
     this.bump(); result(); return true;
   }
   canonical(): Value | null { return this.interaction.target; }
-  previewOwner(request: Value): boolean {
-    const authority = this.interaction.authority;
-    return !!authority && authority.kind === "navigation_planning" &&
-      request.epoch === this.interaction.epoch && request.lease_id === authority.lease_id;
-  }
   lidar(data: Uint8Array): void {
     const id = ++this.serial;
     this.bulk({ type: "bulk_binary_begin", kind: "lidar", shared_frame_id: "fixture-map", epoch: "fixture-epoch", id, total_bytes: data.length });
@@ -178,7 +178,7 @@ export class IntegrationV2Fixture implements BindableWebSocketTransport {
     this.bulk({ type: "bulk_binary_begin", kind: "navigation_map", epoch: "fixture-epoch", id, total_bytes: data.length,
       subscription_id: request.subscription_id, sequence: request.sequence, snapshot_sequence: ++this.mapSerial,
       odom_reference_id: odomReference, source_generation: 0, shared_frame_id: "fixture-map", map_odom_rotation: [0, 0, 0, 1],
-      width, height, resolution, origin: [x - 6, y - 6], robot: [0, 0, 0], height_count: 1, route_count: target ? 1 : 0, target,
+      width, height, resolution, origin: [x - 6, y - 6], robot: [0, 0, 0], height_count: 1, route_count: target ? 1 : 0, target: target ? [...target, 0] : null,
       grid_included: true, grid_id: "a".repeat(64) });
     for (let offset = 0; offset < data.length; offset += 16372) {
       const payload = data.subarray(offset, offset + 16372), packet = new Uint8Array(payload.length + 12), header = new DataView(packet.buffer);
@@ -187,7 +187,7 @@ export class IntegrationV2Fixture implements BindableWebSocketTransport {
     }
   }
   private empty(): Value { return { type: "interaction_state", epoch: "native-fixture", revision: 0,
-    mode: "manual", authority: null, target: null, targets: [], preview: null, active_goal: null, following_tail: null, motion_busy: false }; }
+    mode: "manual", authority: null, target: null, targets: [], active_goal: null, following_tail: null, motion_busy: false }; }
   private bump(): void { this.interaction.revision++; this.publish(); }
   private clearDraft(): void {
     this.interaction.targets = this.interaction.targets.filter((target: Value) => target.phase !== "draft");
@@ -210,11 +210,6 @@ export class IntegrationV2Fixture implements BindableWebSocketTransport {
       sample_ts: this.now(), sequence: request.sequence ?? 0 };
     state.target = target;
     state.targets = [...state.targets.filter((item: Value) => item.domain !== domain || item.group_id !== target.group_id), target];
-    if (state.preview && this.previewAim && !this.near(target, this.previewAim)) { state.preview = null; this.previewAim = null; }
-  }
-  private near(a: Value, b: Value): boolean {
-    return Math.hypot(...a.position.map((v: number, i: number) => v - b.position[i])) < .2 &&
-      2 * Math.acos(Math.min(1, Math.abs(a.orientation.reduce((sum: number, v: number, i: number) => sum + v * b.orientation[i], 0)))) < Math.PI / 12;
   }
   private prepare(value: Value): Value {
     const { target: _currentTarget, ...message } = value;
@@ -223,7 +218,6 @@ export class IntegrationV2Fixture implements BindableWebSocketTransport {
     if (message.plan) { message.plan_ref = this.asset("trajectory", message.plan); delete message.plan; }
     if (message.type === "manipulation_result" && message.trajectory) { message.plan_ref = this.asset("trajectory", message); delete message.trajectory; }
     if (message.type === "nav_goal" && message.path_poses?.length) { message.route_ref = this.asset("route", message); delete message.path_poses; }
-    if (message.preview && typeof message.preview === "object") message.preview = this.prepare(message.preview);
     if (message.active_goal && typeof message.active_goal === "object") message.active_goal = this.prepare(message.active_goal);
     return message;
   }

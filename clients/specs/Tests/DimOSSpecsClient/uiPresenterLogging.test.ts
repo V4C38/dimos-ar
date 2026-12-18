@@ -1,16 +1,41 @@
 import { describe, expect, it, vi } from "vitest";
+import type { ARModuleSessionState } from "DimOSARClient.lspkg/Scripts/DimOSARClient/websocket/ARModuleSession";
 
 vi.mock("../../Assets/Scripts/DimOSSpecsClient/presentation/SetupWizardController", () => ({
   SetupWizardController: class {},
 }));
 
-vi.mock("../../Assets/Scripts/DimOSSpecsClient/presentation/MainMenuView", () => ({ MainMenuView: class {} }));
+vi.mock("../../Assets/Scripts/DimOSSpecsClient/presentation/MainMenuView", () => ({
+  MainMenuView: class {
+    constructor(_panel: SceneObject, readonly callbacks: { onRealign: () => void }) {}
+    setVisible() {}
+  },
+}));
 
 import { UIPresenter } from "../../Assets/Scripts/DimOSSpecsClient/presentation/UIPresenter";
 import { scaleIn, scaleOut } from "../../Assets/Scripts/DimOSSpecsClient/utilities/AnimationUtilities";
 import { flushAnimations } from "../mocks/animate";
 
 describe("HUD logging", () => {
+  it("reports robot and socket reconnection without opening alignment review", () => {
+    const presenter = new UIPresenter();
+    const review = vi.spyOn(presenter, "requestAlignmentReview");
+    const show = vi.fn();
+    Object.assign(presenter, { setupFlow: { completed: true }, uiLogger: { show } });
+    const online = { connection: "ready", hasTrackingOrigin: true, robotTelemetry: "available",
+      state: { robot_link: { status: "online" } } } as ARModuleSessionState;
+    const offline = { ...online, robotTelemetry: "unavailable",
+      state: { robot_link: { status: "offline" } } } as ARModuleSessionState;
+    const disconnected = { ...online, connection: "disconnected", state: null } as const;
+    presenter.onSessionView(online, null);
+    presenter.onSessionView(offline, online);
+    presenter.onSessionView(online, offline);
+    presenter.onSessionView(disconnected, online);
+    presenter.onSessionView(online, disconnected);
+    expect(show).toHaveBeenCalled();
+    expect(review).not.toHaveBeenCalled();
+  });
+
   it("keeps debug pose updates out of the console", () => {
     const presenter = new UIPresenter();
     const view = {
@@ -136,6 +161,41 @@ it("restarts on the next tick without stale scale animations reopening or hiding
   expect(menuTick).not.toHaveBeenCalled();
 });
 
+it("opens the runtime localization wizard on the next tick from the menu callback and preserves Agent mode", () => {
+  const presenter = new UIPresenter();
+  const flow = { completed: true };
+  const main = { enabled: true, getTransform: () => ({ setLocalScale: vi.fn() }) };
+  const realign = vi.fn(() => {
+    flow.completed = false;
+    expect(main.enabled).toBe(false);
+  });
+  const requestCorrection = vi.fn(), setMode = vi.fn();
+  const view = { connection: "ready", hasTrackingOrigin: true, interaction: null,
+    capabilities: { agent: { available: true } } };
+  const controller = vi.fn();
+  Object.assign(presenter, {
+    mainUIFrame: main, setupWizardPanel: {}, setupFlow: flow,
+    setupWizardController: { realign, start: controller, tick: vi.fn() },
+    uiLogger: { tick: vi.fn() }, configureMenuMotion: vi.fn(),
+    deps: { session: { view: () => view, collaboration: { setMode } },
+      onModeChanged: vi.fn(), robotPresenter: { reset: vi.fn() }, episode: { requestCorrection } },
+  });
+  (presenter as any).selectMode("agent");
+  (presenter as any).bindRuntimeHud();
+  (presenter as any).mainMenuView.callbacks.onRealign();
+
+  expect(main.enabled).toBe(true);
+  expect(realign).not.toHaveBeenCalled();
+  expect(requestCorrection).not.toHaveBeenCalled();
+  presenter.tick(0.016);
+
+  expect(realign).toHaveBeenCalledOnce();
+  expect(controller).not.toHaveBeenCalled();
+  expect(presenter.isSetupCompleted()).toBe(false);
+  expect(presenter.getOperatingMode()).toBe("agent");
+  expect(setMode).not.toHaveBeenCalled();
+});
+
 it.each([false, true])("returns to the main page when setup finishes with alignment=%s", hasTrackingOrigin => {
   const presenter = new UIPresenter();
   const showPage = vi.fn();
@@ -224,6 +284,30 @@ it("derives effective mode from shared facts without storing a host mirror", () 
   expect(shared.mode).toBe("agent");
 });
 
+it("keeps the Agent menu during disconnect and uses the next authoritative mode on reconnect", () => {
+  const presenter = new UIPresenter(), setMode = vi.fn();
+  const agent = { connection: "ready", state: null, nav: null,
+    interaction: { mode: "agent" }, capabilities: { agent: { available: true },
+      localization: { available: true }, navigation: { nav_map: { available: false }, nav_goal: { available: false } },
+      lidar: { available: false }, estop: { available: false } } } as unknown as ARModuleSessionState;
+  const offline = { ...agent, connection: "disconnected", interaction: null, capabilities: null } as const;
+  const manual = { ...agent, interaction: { ...agent.interaction!, mode: "manual" } } as const;
+  let view: ARModuleSessionState = agent;
+  Object.assign(presenter, { setupFlow: { completed: true }, deps: {
+    session: { view: () => view, collaboration: { setMode } }, selection: new RobotSelection(),
+    episode: { view: () => ({ phase: "idle" }), timing: () => ({}) },
+  } });
+  presenter.onSessionView(view, null);
+  expect(presenter.snapshot().operatingMode).toBe("agent");
+  view = offline;
+  presenter.onSessionView(view, agent);
+  expect(presenter.snapshot()).toMatchObject({ operatingMode: "agent", agentInputEnabled: false });
+  view = manual;
+  presenter.onSessionView(view, offline);
+  expect(presenter.snapshot().operatingMode).toBe("manual");
+  expect(setMode).not.toHaveBeenCalled();
+});
+
 it("does not derive expensive diagnostics while their page is hidden", () => {
   const presenter = new UIPresenter(), timing = vi.fn(() => ({})), diagnostics = vi.fn(() => "arm");
   let visible = false;
@@ -252,7 +336,7 @@ it.each([true, false])("restart preserves the shared owner and resets only fallb
   if (interaction) expect(interaction.mode).toBe("agent");
 });
 
-it("keeps the map open for a read-only replay without enabling navigation", () => {
+it("keeps the map open for an unselected read-only replay without enabling navigation", () => {
   vi.stubGlobal("getDeltaTime", () => 1 / 60);
   try {
     const presenter = new UIPresenter(), update = vi.fn(), animate = vi.fn(() => true);
@@ -260,18 +344,55 @@ it("keeps the map open for a read-only replay without enabling navigation", () =
     const view = { connection: "ready", hasTrackingOrigin: false, navigationMap: null, nav_goal: null,
       state: { robot_link: { motion_ready: false }, safety: { stopped: false } },
       capabilities: { navigation: { ...unavailable, nav_map: capability, nav_goal: unavailable } } };
-    const visual = { animate, place: vi.fn(), setRotation: vi.fn(), loading: vi.fn(), draw: vi.fn() };
+    const visual = { animate, setControls: vi.fn(), place: vi.fn(), setRotation: vi.fn(), loading: vi.fn(), draw: vi.fn() };
     Object.assign(presenter, {
       setupFlow: { completed: true }, uiState: 1, navMapEnabled: true, navMapClickToWalk: true,
-      initialMapHeading: null, navigationMap: { update, gesture: { diameterM: .22, compassEnabled: true, manualRotation: 0 } },
+      initialMapHeading: null, navigationMap: { update, gesture: { viewport: { followingRobot: true }, diameterM: .22, compassEnabled: true, rotation: (angle: number) => angle } },
       navigationMapView: visual, navigationMapInput: { setEnabled: vi.fn(), layout: vi.fn(), tick: vi.fn() },
       mainMenuView: { navigationMapDock: () => ({ position: new vec3(), yaw: 0 }) },
       getOperatingMode: () => "manual", deps: { session: { view: () => view, collaboration: { snapshot: () => ({ blocked: true }) } },
-        selection: { snapshot: () => ({ selected: true }) }, clientTrackingOriginStore: { T_map_tracking: null },
+        selection: { snapshot: () => ({ selected: false }) }, clientTrackingOriginStore: { T_map_tracking: null },
         cameraObject: { getTransform: () => ({ getWorldRotation: () => quat.quatIdentity() }) } },
     });
     (presenter as any).tickNavigationMap();
     expect(update).toHaveBeenCalledWith(true, null, false, true, expect.any(Number));
     expect(animate).toHaveBeenCalledWith(true, 1 / 60); expect(visual.loading).toHaveBeenCalled();
+    view.connection = "disconnected";
+    (presenter as any).tickNavigationMap();
+    expect(update).toHaveBeenLastCalledWith(false, null, false, true, expect.any(Number));
+    expect(animate).toHaveBeenLastCalledWith(true, 1 / 60);
+    expect(visual.loading).toHaveBeenLastCalledWith(.22, false);
   } finally { vi.unstubAllGlobals(); }
+});
+
+it("retains the Agent row without granting control during a transport gap", () => {
+  const presenter = new UIPresenter();
+  const view = { connection: "disconnected", interaction: null };
+  Object.assign(presenter, { deps: { session: { view: () => view } } });
+  (presenter as any).modeController.observe({ interaction: { mode: "agent" }, capabilities: { agent: { available: true } } });
+  expect(presenter.getAgentLabel()).toBe("Agent idle");
+  expect(presenter.getOperatingMode()).toBe("manual");
+});
+
+it.each([
+  { skippedSetup: true, debugEnabled: false },
+  { skippedSetup: false, debugEnabled: true },
+])("opens Agent locally without claiming robot authority with %o", flags => {
+  const presenter = new UIPresenter(), setMode = vi.fn();
+  const view = { connection: flags.skippedSetup ? "disconnected" : "ready",
+    interaction: { mode: "manual" }, capabilities: { agent: { available: false } } };
+  Object.assign(presenter, flags, { setupFlow: { completed: true },
+    deps: { session: { view: () => view, collaboration: { setMode } }, onModeChanged: vi.fn() } });
+  (presenter as any).selectMode("agent");
+  expect(presenter.getOperatingMode()).toBe("agent");
+  (presenter as any).selectMode("manual");
+  expect(presenter.getOperatingMode()).toBe("manual");
+  expect(setMode).not.toHaveBeenCalled();
+  view.connection = "ready";
+  view.capabilities.agent.available = true;
+  (presenter as any).selectMode("agent");
+  expect(setMode).toHaveBeenCalledOnce(); expect(setMode).toHaveBeenCalledWith("agent");
+  expect(presenter.getOperatingMode()).toBe("manual");
+  view.interaction.mode = "agent";
+  expect(presenter.getOperatingMode()).toBe("agent");
 });

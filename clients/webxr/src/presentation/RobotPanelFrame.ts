@@ -46,7 +46,11 @@ export class RobotPanelFrame {
   dispose():void {disposeObjectTrees([this.object,this.pinLines,this.scanLines]);}
 }
 
-export function panelIcon(segments: readonly (readonly [number, number])[]): THREE.Mesh {
+export function panelStrokeIcon(segments: readonly (readonly [number, number, number, number])[], scale: number) {
+  return panelIcon(segments.flatMap(([x1, y1, x2, y2]) => [[x1 * scale, y1 * scale], [x2 * scale, y2 * scale]]));
+}
+
+export function panelIcon(segments: readonly (readonly [number, number])[]): THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial> {
     const vertices: number[] = [], indices: number[] = [];
     for (let i = 0; i < segments.length; i += 2) {
       const a = segments[i], b = segments[i + 1];

@@ -11,7 +11,7 @@
 #
 # Environment (optional):
 #   CI_PYTHON   Python 3.12 interpreter (default: python3.12, python3)
-#   CI_VENV     Path to reuse/create for dimos-ar deps (default: /tmp/spectacles-dimensional-os-ci-venv)
+#   CI_VENV     Path to reuse/create for dimos-ar deps (default: /tmp/specs-dimensional-os-ci-venv)
 #   CI_DIMOS_REVISION  Explicit compatibility probe (default: .dimos-revision)
 #   CI_DIMOS_SOURCE    Reuse a clean local checkout at that exact revision
 #   CI_PLANNING_VENV   Isolated environment for the official mock contract
@@ -27,7 +27,7 @@ CORE_CLIENT="${ROOT}/clients/core"
 LENS_TESTS="${ROOT}/clients/specs/Tests"
 WEBXR_CLIENT="${ROOT}/clients/webxr"
 REVIEW_DATA="${ROOT}/Review Data"
-CI_VENV="${CI_VENV:-/tmp/spectacles-dimensional-os-ci-venv}"
+CI_VENV="${CI_VENV:-/tmp/specs-dimensional-os-ci-venv}"
 CI_DIMOS_REVISION="${CI_DIMOS_REVISION:-$(cat "${ROOT}/.dimos-revision")}"
 CI_DIMOS_REQUIREMENT="dimos @ git+https://github.com/dimensionalOS/dimos.git@${CI_DIMOS_REVISION}"
 CI_DIMOS_PLANNING_REQUIREMENT="dimos[planning] @ git+https://github.com/dimensionalOS/dimos.git@${CI_DIMOS_REVISION}"
@@ -39,8 +39,8 @@ if [[ -n "${CI_DIMOS_SOURCE:-}" ]]; then
   CI_DIMOS_REQUIREMENT="${CI_DIMOS_SOURCE}"
   CI_DIMOS_PLANNING_REQUIREMENT="${CI_DIMOS_SOURCE}[planning]"
 fi
-LAUNCHER_VENV="${LAUNCHER_VENV:-/tmp/spectacles-dimensional-os-launcher-ci-venv}"
-CI_PLANNING_VENV="${CI_PLANNING_VENV:-/tmp/spectacles-dimensional-os-planning-ci-venv}"
+LAUNCHER_VENV="${LAUNCHER_VENV:-/tmp/specs-dimensional-os-launcher-ci-venv}"
+CI_PLANNING_VENV="${CI_PLANNING_VENV:-/tmp/specs-dimensional-os-planning-ci-venv}"
 
 find_ci_python() {
   local candidate=""

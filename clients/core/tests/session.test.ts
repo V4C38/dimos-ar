@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { ClientTrackingOriginStore } from "../src/localization/ClientTracking";
 import { LIDAR_FOURCC } from "../src/websocket/protocol";
 import { AR_MODULE_CLIENT_CONFIG, type Capabilities, type Hello, type LocalizationObservationsRequest } from "../src/ClientContracts";
+import { RobotSelection } from "../src/robot/RobotPresentation";
 import { ARModuleSession } from "../src/websocket/ARModuleSession";
 
 
@@ -66,7 +67,7 @@ describe("session handshake", () => {
   it("sends Resume only for the current canonical stop and source epoch", () => {
     const { session, transport } = makeSession(); handshake(session, transport);
     session.onTransportText(JSON.stringify({ type: "interaction_state", shared_frame_id: "fixture-map", epoch: "source", revision: 1,
-      mode: "manual", authority: null, target: null, targets: [], preview: null, active_goal: null,
+      mode: "manual", authority: null, target: null, targets: [], active_goal: null,
       following_tail: null, motion_busy: false }) + "\n");
     session.onTransportText(JSON.stringify({ ...STATE, safety: { stopped: true, can_resume: true, stop_id: "stop-a" } }) + "\n"); session.tick();
     session.requestResumeOperation();
@@ -145,7 +146,7 @@ describe("session handshake", () => {
 });
 
 describe("session facts and tracking origin", () => {
-  it("clears an accepted goal and preview when their authoritative snapshot clears them", () => {
+  it("clears an accepted goal when its authoritative snapshot clears it", () => {
     const { session, transport, clock } = makeSession(); handshake(session, transport, clock);
     const interaction = {
       targets: [],
@@ -153,12 +154,11 @@ describe("session facts and tracking origin", () => {
       following_tail: null,
       type: "interaction_state", shared_frame_id: "fixture-map", epoch: "robot", revision: 1, mode: "manual", authority: null, target: null,
       active_goal: { type: "nav_goal", pose: [2,0,0,0], path_poses: [], ts: 1 },
-      preview: { type: "nav_goal", preview: true, pose: [2,0,0,0], path_poses: [[0,0,0,0],[2,0,0,0]], ts: 1 } };
+    };
     session.onTransportText(JSON.stringify(interaction) + "\n"); session.tick();
     expect(session.view().nav_goal?.pose).toEqual([2,0,0,0]);
-    expect(session.view().nav_preview).not.toBeNull();
-    session.onTransportText(JSON.stringify({ ...interaction, revision: 2, active_goal: null, preview: null }) + "\n"); session.tick();
-    expect(session.view().nav_goal).toBeNull(); expect(session.view().nav_preview).toBeNull();
+    session.onTransportText(JSON.stringify({ ...interaction, revision: 2, active_goal: null }) + "\n"); session.tick();
+    expect(session.view().nav_goal).toBeNull();
   });
   it("stores telemetry and routes localization_result to the origin store", () => {
     const { session, transport, clock, originStore } = makeSession();
@@ -314,6 +314,31 @@ describe("session facts and tracking origin", () => {
 });
 
 describe("disconnect and reconnect", () => {
+  it.each(["agent", "manual"])("waits for the resumed %s snapshot before restoring hands-free selection", mode => {
+    const { session, transport, clock } = makeSession();
+    const selection = new RobotSelection();
+    handshake(session, transport, clock);
+    const snapshot = { type: "interaction_state", shared_frame_id: "fixture-map", epoch: "source", revision: 1,
+      mode: "agent", authority: null, target: null, targets: [], active_goal: null, following_tail: null, motion_busy: false };
+    session.onTransportText(JSON.stringify(snapshot) + "\n"); session.tick();
+    selection.sync(session.view(), true);
+    selection.toggle();
+    expect(selection.isSelected()).toBe(true);
+    session.onTransportClose();
+    selection.sync(session.view(), false);
+    clock.nowS = 0.5;
+    session.tick();
+    session.onTransportOpen();
+    session.onTransportText(JSON.stringify(helloAt(clock.nowS)) + "\n"); session.tick();
+    selection.sync(session.view(), true);
+    expect(selection.isSelected()).toBe(false);
+    session.onTransportText(JSON.stringify({ ...snapshot, mode, revision: mode === "agent" ? 1 : 2 }) + "\n");
+    session.tick();
+    selection.sync(session.view(), true);
+    expect(session.view().interactionPending).toBeUndefined();
+    expect(selection.isSelected()).toBe(mode === "agent");
+  });
+
   it("clears live facts and restores same-reference localization on reconnect", () => {
     const { session, transport, clock, originStore } = makeSession();
     handshake(session, transport, clock);
@@ -390,6 +415,25 @@ describe("session control", () => {
     expect(transport.texts[transport.texts.length - 1]).toBe('{"type":"state_request"}\n');
   });
 
+  it("preserves reply and idle boundaries when acceptance and a coalesced idle arrive in one batch", () => {
+    const { session, transport, clock } = makeSession();
+    handshake(session, transport, clock, { agent: { available: true, reason: null } });
+    const before = session.view();
+    const batch = [
+      { type: "agent_message", text: "Previous reply" },
+      { type: "agent_delivery", status: "accepted" },
+      STATE,
+    ];
+    session.onTransportText(batch.map(frame => JSON.stringify(frame) + "\n").join(""));
+    session.tick();
+    const after = session.view();
+    expect(after.agentDelivery).toBe("accepted");
+    expect(after.agentDeliveryMessageRevision).toBe(before.agentMessageRevision + 1);
+    expect(after.agentDeliveryIdleRevision).toBe(before.agentIdleRevision);
+    expect(after.agentIdleRevision).toBe((before.agentIdleRevision ?? 0) + 1);
+    expect(after.state?.agent.idle).toBe(true);
+  });
+
   it("caches latest agent text and exposes idle from the state frame", () => {
     const { session, transport, clock } = makeSession();
     handshake(session, transport, clock, {
@@ -462,16 +506,15 @@ describe("session config", () => {
   });
 });
 
-it("stores preview replies separately from active navigation and clears both on disconnect", () => {
+it("clears active navigation on disconnect", () => {
   const { session, transport } = makeSession(); handshake(session, transport);
   const active = { type: "nav_goal", pose: [1, 2, 0, 0], path_poses: [[1, 2, 0, 0]], ts: 1 };
-  const preview = { type: "nav_goal", preview: true, pose: [3, 4, 0, 0], path_poses: [[3, 4, 0, 0]], ts: 2 };
-  session.onTransportText(JSON.stringify(navigationSnapshot(navigationSnapshot(session.view().interaction ?? null, active), preview)) + "\n"); session.tick();
+
+  session.onTransportText(JSON.stringify(navigationSnapshot(session.view().interaction ?? null, active)) + "\n"); session.tick();
   expect(session.view().nav_goal).toEqual(active);
-  expect(session.view().nav_preview).toEqual(preview);
   expect(session.view().nav).toEqual({ state: "idle", outcome: null });
   session.onTransportClose();
-  expect(session.view().nav_goal).toBeNull(); expect(session.view().nav_preview).toBeNull();
+  expect(session.view().nav_goal).toBeNull();
 });
 
 for (const reference of ["room-a", "room-b", undefined]) {
@@ -506,52 +549,33 @@ it("assigns distinct monotonic revisions to identical agent messages across conn
 });
 
 describe("bulk isolation and capture replacement", () => {
-  it("waits for a slow advisory asset without losing control and retires it on estop", () => {
+  it("waits for a slow active-route asset without losing control and retires it on estop", () => {
     const { session, transport, clock } = makeSession();
     handshake(session, transport, clock);
-    const ref = { epoch: "fixture-epoch", id: "route:preview", revision: "slow" };
-    session.onTransportText(JSON.stringify(navigationSnapshot(session.view().interaction ?? null, { type: "nav_goal", preview: true, preview_id: "slow-preview", pose: [1, 0, 0, 0], ts: 100, route_ref: ref })) + "\n"); session.tick();
+    const ref = { epoch: "fixture-epoch", id: "route:active", revision: "slow" };
+    session.onTransportText(JSON.stringify(navigationSnapshot(session.view().interaction ?? null, { type: "nav_goal", pose: [1, 0, 0, 0], ts: 100, route_ref: ref })) + "\n"); session.tick();
     transport.bulk.receive({ type: "bulk_record", ...ref, kind: "route", part: 0, parts: 2,
       data: { metadata: { shared_frame_id: "fixture-map", ts: 100, pose: [1, 0, 0, 0] } } });
     session.tick();
     clock.nowS += 6;
     session.tick();
-    expect(session.assetTransferDeadline("slow-preview")).toBeGreaterThan(clock.nowS);
+    expect(session.assetTransferDeadline("interaction_state")).toBeGreaterThan(clock.nowS);
     session.requestEstop();
     expect(JSON.parse(transport.texts.at(-1)!).type).toBe("estop_request");
     transport.bulk.receive({ type: "bulk_record", ...ref, kind: "route", part: 1, parts: 2,
       data: { points: [[0, 0, 0, 0], [1, 0, 0, 0]] } });
     session.tick();
     expect(session.view().connection).toBe("ready");
-    expect(session.view().nav_preview).toBeNull();
+    expect(session.view().nav_goal?.path_poses).toEqual([]);
   });
 
   it("keeps the control session available after an ordinary asset cache miss", () => {
     const { session, transport, clock } = makeSession();
     handshake(session, transport, clock);
-    const ref = { epoch: "fixture-epoch", id: "route:preview", revision: "evicted" };
-    session.onTransportText(JSON.stringify(navigationSnapshot(session.view().interaction ?? null, { type: "nav_goal", preview: true, preview_id: "missing-preview", pose: [1, 0, 0, 0], ts: 100, route_ref: ref })) + "\n"); session.tick();
+    const ref = { epoch: "fixture-epoch", id: "route:active", revision: "evicted" };
+    session.onTransportText(JSON.stringify(navigationSnapshot(session.view().interaction ?? null, { type: "nav_goal", pose: [1, 0, 0, 0], ts: 100, route_ref: ref })) + "\n"); session.tick();
     transport.bulk.receive({ type: "bulk_error", code: "asset_unavailable", kind: "route", ...ref });
     session.tick();
-    expect(session.view().connection).toBe("ready");
-    session.requestEstop();
-    expect(JSON.parse(transport.texts.at(-1)!).type).toBe("estop_request");
-  });
-
-  it("retires an unavailable preview after bounded retries without disabling control or arm health", () => {
-    const { session, transport, clock } = makeSession(); handshake(session, transport, clock);
-    const ref = { epoch: "fixture-epoch", id: "permanently-missing-preview", revision: "1" };
-    const preview = { type: "nav_goal", preview: true, preview_id: "unavailable", pose: [1, 0, 0, 0], ts: 100, route_ref: ref };
-    session.onTransportText(JSON.stringify(navigationSnapshot(session.view().interaction ?? null, preview)) + "\n"); session.tick();
-    for (const time of [0, 2, 6]) {
-      clock.nowS = time; session.tick();
-      transport.bulk.receive({ type: "bulk_error", code: "asset_unavailable", kind: "route", ...ref });
-      session.tick();
-    }
-    expect(session.view().connection).toBe("ready");
-    expect(session.view().nav_preview).toMatchObject({ preview: true, preview_id: "unavailable", pose: null, path_poses: [] });
-    expect(session.view().manipulationError).toBeNull();
-    session.onTransportText(JSON.stringify(navigationSnapshot(session.view().interaction ?? null, { ...preview, preview_id: "same-unavailable-asset" })) + "\n"); session.tick();
     expect(session.view().connection).toBe("ready");
     session.requestEstop();
     expect(JSON.parse(transport.texts.at(-1)!).type).toBe("estop_request");
@@ -566,7 +590,7 @@ describe("bulk isolation and capture replacement", () => {
       motion_busy: false,
       following_tail: null,
       type: "interaction_state", shared_frame_id: "fixture-map", epoch: "robot", revision: 1, mode: "manual",
-      authority: null, target: null, preview: null, active_goal: { ...goal, path_poses: [] } }) + "\n"); session.tick();
+      authority: null, target: null, active_goal: { ...goal, path_poses: [] } }) + "\n"); session.tick();
     session.onTransportText(JSON.stringify(navigationSnapshot(session.view().interaction ?? null, goal)) + "\n"); session.tick();
     expect(session.view().nav_goal).toMatchObject({ pose: [3, 0, 0, 0], path_poses: [] });
     expect(session.assetTransferDeadline("interaction_state")).not.toBeNull();
@@ -610,7 +634,7 @@ describe("deferred asset state ordering", () => {
     motion_busy: false,
     following_tail: null,
     type: "interaction_state", shared_frame_id: "fixture-map", epoch, revision,
-    mode: "manual", authority: null, target: null, targets: [], preview: null, active_goal: null });
+    mode: "manual", authority: null, target: null, targets: [], active_goal: null });
   const wire = (session: ARModuleSession, value: object) => session.onTransportText(JSON.stringify(value) + "\n");
   const finishRoute = (transport: FakeTransport) => {
     transport.bulk.receive({ type: "bulk_record", ...routeRef, kind: "route", part: 0, parts: 2,
@@ -667,14 +691,6 @@ describe("deferred asset state ordering", () => {
     finishRoute(transport); session.tick();
     expect(session.view().nav_goal?.pose).toEqual([3, 0, 0, 0]);
     expect(session.view().nav_goal?.path_poses).toEqual([]);
-  });
-
-  it("does not restore a pending preview after the planning reservation is cancelled", () => {
-    const { session, transport } = makeSession(); handshake(session, transport);
-    wire(session, navigationSnapshot(session.view().interaction ?? null, { type: "nav_goal", preview: true, preview_id: "cancelled", pose: [1, 0, 0, 0], ts: 1, route_ref: routeRef })); session.tick();
-    wire(session, interaction(2)); session.tick();
-    finishRoute(transport); session.tick();
-    expect(session.view().nav_preview).toBeNull();
   });
 
   it("retires pending canonical snapshot assets immediately when requesting estop", () => {
@@ -784,22 +800,18 @@ it("exposes navigation facts through the canonical interaction snapshot", () => 
     motion_busy: false,
     following_tail: null,
     type: "interaction_state", shared_frame_id: "fixture-map", epoch: "robot", revision: 1, mode: "manual",
-    authority: null, target: null, active_goal: null, preview: null };
+    authority: null, target: null, active_goal: null };
   session.onTransportText(JSON.stringify(interaction) + "\n"); session.tick();
   const active = { type: "nav_goal", pose: [2, 0, 0, 0], path_poses: [[0, 0, 0, 0], [2, 0, 0, 0]], ts: 1 };
   session.onTransportText(JSON.stringify(navigationSnapshot(session.view().interaction ?? null, active)) + "\n"); session.tick();
   let view = session.view();
   expect(view.nav_goal).toBe(view.interaction!.active_goal);
   expect(session.collaboration.snapshot().activeGoal).toBe(view.nav_goal);
-  const preview = { ...active, preview: true, preview_id: "canonical-preview" };
-  session.onTransportText(JSON.stringify(navigationSnapshot(session.view().interaction ?? null, preview)) + "\n"); session.tick();
-  view = session.view();
-  expect(view.nav_preview).toBe(view.interaction!.preview);
-  expect(session.collaboration.snapshot().preview).toBe(view.nav_preview);
+
   session.onTransportText(JSON.stringify({ ...interaction, revision: 4 }) + "\n"); session.tick();
   view = session.view();
-  expect(view.nav_goal).toBeNull(); expect(view.nav_preview).toBeNull();
-  expect(view.interaction!.active_goal).toBeNull(); expect(view.interaction!.preview).toBeNull();
+  expect(view.nav_goal).toBeNull();
+  expect(view.interaction!.active_goal).toBeNull();
 });
 
 it("drains preceding coalesced facts before immediate messages", () => {

@@ -36,7 +36,6 @@ from dimos.ar.navigation.control import (
     TeleCmdVelPublisher,
 )
 from dimos.ar.navigation.map_feed import NavigationGeometry, NavigationMapFeed
-from dimos.ar.navigation.preview import NavigationPreviewService, PreviewPlanner
 from dimos.ar.navigation.types import NavGoalRequest, NavJoystickRequest, NavState
 from dimos.ar.numeric import quaternion_yaw
 from dimos.ar.pose_recorder import PoseRecorder
@@ -85,6 +84,7 @@ from dimos.ar.websocket.protocol import (
     StateSnapshot,
     TimeSync,
     UserMessageRequest,
+    encode_agent_delivery,
     encode_state,
     encode_text,
     navigation_payload,
@@ -109,13 +109,15 @@ from dimos.robot.unitree.config import connection_type
 from dimos.utils.logging_config import setup_logger
 
 logger = setup_logger()
+
+INDICATOR_MAX_SPEED_MPS = 0.12
 EPISODE_TIMEOUT_S = 12.0
+GO2_LINK_GRACE_S = 1.0
 
 
 class LocalizationProviderConfig(BaseModel):
     type: Literal["fiducial_marker", "vps"]
     map_code: str | None = None
-
 
 class LocalizationConfig(BaseModel):
     providers: list[LocalizationProviderConfig] = Field(default_factory=list)
@@ -138,7 +140,6 @@ class LocalizationConfig(BaseModel):
         allow_inf_nan=False,
     )
     episode_timeout_s: float = Field(default=EPISODE_TIMEOUT_S, gt=0, allow_inf_nan=False)
-
 
 class ARModuleConfig(ModuleConfig):  # type: ignore[misc]
     robot_display_name: str | None = Field(default=None, min_length=1, max_length=80)
@@ -204,7 +205,6 @@ def profile_for_config(config: ARModuleConfig) -> RobotProfile:
         fiducial_dictionary=profile.fiducial_dictionary or "DICT_APRILTAG_36h11",
     )
 
-
 class ARModule(Module):  # type: ignore[misc]
     dedicated_worker: ClassVar[bool] = True
     _recording_source: ClassVar[bool] = False
@@ -239,7 +239,6 @@ class ARModule(Module):  # type: ignore[misc]
     _tele_cmd_vel_publisher: TeleCmdVelPublisher | None
     _lidar_settings: LidarSettings
     _odometry: RobotOdometry
-    _previews: NavigationPreviewService
     _agent_service: ARAgentService
     _agent_control: ARAgentControlSpec | None = None
     _navigation_control: ARNavigationControlSpec | None = None
@@ -359,17 +358,11 @@ class ARModule(Module):  # type: ignore[misc]
                 available=lambda: self._has_navigation_map() and self._live_motion_ready(),
                 recording=self._recording_source,
             )
-            self._previews = NavigationPreviewService(
-                PreviewPlanner(global_config),
-                frames=lambda: self._localization.frames,
-                odometry=self._odometry.latest,
-                movement_projection=lambda: self._localization.movement_projection(),
-                on_preview=self._on_navigation_preview,
-            )
             self._agent_service = ARAgentService(
                 frames=lambda: self._localization.frames,
                 connection_count=lambda: self._ws_server.connection_count,
                 broadcast=self._ws_server.schedule_broadcast_text,
+                publish_reply=self._ws_server.schedule_agent_reply,
             )
             self._state_publisher = RobotStatePublisher(
                 self._ws_server,
@@ -442,18 +435,23 @@ class ARModule(Module):  # type: ignore[misc]
                 manipulation=lambda: self._manipulation_service,
                 agent_control=lambda: self._agent_control,
                 agent_idle=lambda: self._agent_service.idle,
-                previews=lambda: self._previews,
+                agent_paused=self._agent_service.finish_unstarted_turn_after_pause,
                 commit_target=self._commit_shared_target,
                 commit_map=self._commit_map_target,
                 submit_goal=self._submit_navigation_goal,
                 cancel_joystick=self._cancel_tele_cmd_vel,
                 stop_navigation=lambda: self._safety.controlled_stop(),
+                clear_navigation=self._clear_navigation,
+                navigation_ready=self._navigation_ready_for_takeover,
+                navigation_pending=lambda: self._nav_goal_coordinator.goal_pending,
+                client_connected=lambda: self._ws_server.connection_count > 0,
                 operation_stopped=lambda: self._safety.stopped or not self._live_motion_ready(),
-                retire_navigation=lambda: self._nav_goal_coordinator.on_estop(),
-                broadcast_state=self._broadcast_state,
+                retire_navigation=self._retire_navigation,
+                retire_agent_context=self._discard_agent_prompts,
+                agent_resumed=self._dispatch_pending_prompt,
+                broadcast_state=self._broadcast_state_after_interaction,
                 send=lambda client, text: self._ws_server.schedule_send_to_client(client, text),
                 broadcast=lambda text: self._ws_server.schedule_broadcast_text(text),
-                prepare_outbound=lambda body: self._ws_server.prepare_outbound_async(body),
             )
         )
 
@@ -540,6 +538,8 @@ class ARModule(Module):  # type: ignore[misc]
             return
         self._ar_stopping = True
         logger.info("ARModule stopping")
+        if agent_service := getattr(self, "_agent_service", None):
+            agent_service.retire_context()
         self._cancel_tele_cmd_vel()
         link_task = getattr(self, "_link_task", None)
         if link_task is not None:
@@ -561,7 +561,6 @@ class ARModule(Module):  # type: ignore[misc]
                 else None,
             ),
             ("manipulation", getattr(self, "_manipulation_service", None)),
-            ("preview", getattr(self, "_previews", None)),
             ("navigation map", getattr(self, "_navigation_map", None)),
             ("localization", getattr(self, "_localization", None)),
             ("native map", getattr(self, "_native_map", None)),
@@ -609,7 +608,6 @@ class ARModule(Module):  # type: ignore[misc]
         return True
 
     def _on_frame_change(self, frames: FrameSnapshot, rebase: Any | None) -> None:
-        self._previews.cancel_all()
         self._state_publisher.invalidate_source()
         if self._manipulation_service is not None:
             self._manipulation_service.frame_changed()
@@ -619,8 +617,6 @@ class ARModule(Module):  # type: ignore[misc]
             )
             self._agent_service.rebase_shared_frame(rebase)
             self._ws_server.rebase_shared_frame(rebase, self._spatial_context())
-        else:
-            self._interaction_controller.frame_changed()
         if self._navigation_projection_task is not None:
             self._navigation_projection_task.cancel()
         active = self._nav_goal_coordinator.refresh_projection()
@@ -651,7 +647,6 @@ class ARModule(Module):  # type: ignore[misc]
             robot=self._profile.description,
             capabilities=self._capabilities.as_mapping(),
             navigation_inputs=self._capabilities.navigation_as_mapping(),
-            nav_goal_preview=self._capabilities.supports_navigation(NAV_GOAL),
             nav_map=Capability(True, None) if self._has_navigation_map()
             else Capability(False, "navigation map not available on this source"),
             server_info=server_info(),
@@ -665,16 +660,7 @@ class ARModule(Module):  # type: ignore[misc]
         if self._capabilities.supports(CapabilityName.AGENT):
             idle = self._agent_service.idle
         safety = self._safety.snapshot()
-        if (
-            not self._live_motion_ready()
-            or
-            self._interaction_controller.mode_task is not None
-            or self._interaction_controller.native_mode_uncertain
-            or (
-                isinstance(self._navigation_service, NavigationControlService)
-                and (self._navigation_service.faulted or self._navigation_service.stop_pending)
-            )
-        ):
+        if not self._resume_available():
             safety["can_resume"] = False
         return StateSnapshot(
             connected_clients=self._ws_server.connection_count,
@@ -684,7 +670,6 @@ class ARModule(Module):  # type: ignore[misc]
             and self._navigation_service.faulted
             else self._nav_goal_coordinator.nav_state(),
             agent=AgentState(idle=idle),
-            nav_preview_costmap_ts=self._previews.costmap_ts,
             safety=safety,
             robot_link=self._robot_link(),
         )
@@ -723,6 +708,17 @@ class ARModule(Module):  # type: ignore[misc]
         else:
             self._ws_server.schedule_broadcast_text(encode_state(snapshot))
 
+    def _broadcast_state_after_interaction(self) -> None:
+        controller = self._interaction_controller
+        # A confirmed native pause can discard queued input without an idle event.
+        if (
+            controller.state.mode == "manual"
+            and not controller.native_mode_uncertain
+            and self._agent_service.finish_unstarted_turn_after_pause()
+        ):
+            controller.state.set_agent_busy(False)
+        self._broadcast_state()
+
     def _on_client_connect(
         self,
         _websocket: ws_server.ServerConnection,
@@ -753,38 +749,32 @@ class ARModule(Module):  # type: ignore[misc]
                 )
 
     def _on_client_suspend(self, client_id: str, deadline: float) -> None:
+        self._discard_agent_prompts(client_id)
         self._publish_launcher_connections()
         if (
             self._interaction_controller.state.suspend(client_id, deadline)
             and self._manipulation_service is not None
         ):
             self._manipulation_service.suspend(client_id, deadline)
+        self._drain_interaction_retirements()
+        self._broadcast_interaction()
 
     def _on_client_disconnect(self, _websocket: ws_server.ServerConnection, client_id: str) -> None:
+        self._reject_pending_agent_prompt(self._agent_service.disconnect(client_id))
         if self._pose_recorder is not None:
             self._pose_recorder.record("client_disconnected", client_id=client_id)
-        self._previews.cancel(client_id)
         self._interaction_controller.state.disconnect(client_id)
         self._lidar_subscriptions.pop(client_id, None)
         self._update_lidar_aggregate()
         if self._manipulation_service is not None:
             self._manipulation_service.disconnect(client_id)
         self._drain_interaction_retirements()
-        self._agent_service.disconnect(client_id)
         self._broadcast_interaction()
         self._localization.disconnect(client_id)
         if self._ws_server.logical_session_count == 0:
             self._interaction_controller.state.stop("last_disconnect")
-            self._interaction_controller.stop_agent()
-            if self._manipulation_service is not None:
-                state = self._interaction_controller.state
-                request_id = f"disconnect-stop-{state.epoch}-{state.revision}"
-                state.begin_manipulation_motion(request_id)
-                self._manipulation_service.controlled_stop(
-                    state.epoch,
-                    state.revision,
-                    request_id,
-                )
+            self._interaction_controller.stop_agent(preserve_mode=True)
+            self._cancel_arm_motion()
             self._cancel_tele_cmd_vel()
             self._safety.on_last_disconnect()
             self._agent_service.reset()
@@ -815,12 +805,14 @@ class ARModule(Module):  # type: ignore[misc]
         if self._monitor_live_go2:
             self._link_task = asyncio.create_task(self._watch_robot_link())
 
+    def _odometry_current(self) -> bool:
+        return self._live_odom_at is not None and live_time() - self._live_odom_at < GO2_LINK_GRACE_S
+
     def _has_fresh_live_odometry(self) -> bool:
         return (
             getattr(self, "_go2_peer_online", None) is not False
             and not getattr(self, "_link_offline", False)
-            and self._live_odom_at is not None
-            and live_time() - self._live_odom_at < 1.0
+            and self._odometry_current()
         )
 
     def _live_motion_ready(self) -> bool:
@@ -863,23 +855,23 @@ class ARModule(Module):  # type: ignore[misc]
             )
 
     def _retire_stale_link(self) -> None:
-        if self._live_odom_at is None or self._has_fresh_live_odometry():
-            return
-        if self._link_offline:
+        # Peer loss and missing telemetry share one deadline. Repeated peer
+        # events must never extend the age of the last usable pose.
+        if self._live_odom_at is None or self._link_offline or self._odometry_current():
             return
         self._link_offline = True
         self._link_generation += 1
+        self._discard_agent_prompts()
         self._log_go2_link_transition()
         if map_feed := getattr(self, "_navigation_map", None):
             map_feed.reset()
         self._cancel_tele_cmd_vel()
         self._interaction_controller.state.stop("robot_link_lost")
-        self._interaction_controller.stop_agent()
+        self._interaction_controller.stop_agent(preserve_mode=True)
         self._drain_interaction_retirements()
         self._localization.retire_pending()
         self._robot_observations.clear()
         self._state_publisher.invalidate_source()
-        self._previews.cancel_all()
         self._safety.controlled_stop()
         self._broadcast_interaction()
         self._broadcast_state()
@@ -896,7 +888,20 @@ class ARModule(Module):  # type: ignore[misc]
         return self._interaction_controller.drain_retirements()
 
     def _on_interaction_request(self, request: InteractionRequest, client_id: str) -> None:
-        return self._interaction_controller.handle_request(request, client_id)
+        controller = self._interaction_controller
+        was_available = controller.agent_input_available
+        controller.handle_request(request, client_id)
+        if (
+            request.action != "takeover" and not controller.agent_input_available
+            and (was_available or controller.state.mode == "manual")
+        ):
+            self._discard_agent_prompts()
+
+    def _navigation_ready_for_takeover(self) -> bool:
+        service = self._navigation_service
+        return not isinstance(service, NavigationControlService) or (
+            not service.stop_pending and not service.faulted
+        )
 
     def _commit_shared_target(self, target: SharedTarget, kind: InteractionKind) -> bool:
         if kind == "joystick":
@@ -948,7 +953,12 @@ class ARModule(Module):  # type: ignore[misc]
     def _native_navigation_failed(self, goal_ts: float) -> None:
         if self._nav_goal_coordinator.on_native_status(goal_ts, "failed"):
             self._interaction_controller.state.set_active_goal(None)
-            self._publish_stop()
+            if self._interaction_controller.navigation_takeover_active and self._navigation_service:
+                # The agent is already paused. Retire only the failed AR goal
+                # lane without latching a new, unversioned Agent stop.
+                self._navigation_service.cancel()
+            else:
+                self._publish_stop()
             self._broadcast_interaction(force=True)
             self._broadcast_state()
 
@@ -961,12 +971,6 @@ class ARModule(Module):  # type: ignore[misc]
         self, msg: NavGoalRequest, _websocket: ws_server.ServerConnection, client_id: str
     ) -> None:
         return self._interaction_controller.handle_navigation(msg, _websocket, client_id)
-
-    async def _on_navigation_preview(
-        self, client_id: str, request: NavGoalRequest, frame: object
-    ) -> None:
-        # The worker may complete after release, expiry, handover or aim changes.
-        return await self._interaction_controller.observe_preview(client_id, request, frame)
 
     def _on_manipulation_snapshot(self, snapshot: dict[str, Any]) -> None:
         previous = self._safety.snapshot()
@@ -986,12 +990,11 @@ class ARModule(Module):  # type: ignore[misc]
     async def handle_global_costmap(self, msg: OccupancyGrid) -> None:
         if map_feed := getattr(self, "_navigation_map", None):
             map_feed.update_grid(msg)
-        await self._previews.update_costmap(msg)
-        self._broadcast_state()
 
     def _on_estop_request(self, _msg: EstopRequest, _websocket: ws_server.ServerConnection) -> None:
         if not self._capabilities.supports(CapabilityName.ESTOP):
             return
+        self._discard_agent_prompts()
         self._interaction_controller.state.stop()
         if self._manipulation_service is not None:
             self._interaction_controller.state.request_manipulation_stop()
@@ -1008,20 +1011,32 @@ class ARModule(Module):  # type: ignore[misc]
         # the stop fact even when the legacy navigation phase was already idle.
         self._broadcast_state()
 
-    def _on_resume_operation_request(self, msg: ResumeOperationRequest, client_id: str) -> None:
+    def _cancel_arm_motion(self) -> None:
+        if self._manipulation_service is None:
+            return
         state = self._interaction_controller.state
-        if (
-            not self._capabilities.supports(CapabilityName.ESTOP)
-            or not self._live_motion_ready()
-            or msg.epoch != state.epoch
-            or state.authority is not None
-            or self._interaction_controller.mode_task is not None
-            or self._interaction_controller.native_mode_uncertain
-            or self._resume_task is not None
-            or (
+        request_id = f"controlled-stop-{state.epoch}-{state.revision}"
+        state.begin_manipulation_motion(request_id)
+        self._manipulation_service.controlled_stop(state.epoch, state.revision, request_id)
+
+    def _resume_available(self) -> bool:
+        return (
+            self._capabilities.supports(CapabilityName.ESTOP)
+            and self._live_motion_ready()
+            and self._interaction_controller.state.authority is None
+            and self._interaction_controller.can_resume_operation
+            and self._resume_task is None
+            and not (
                 isinstance(self._navigation_service, NavigationControlService)
                 and (self._navigation_service.faulted or self._navigation_service.stop_pending)
             )
+        )
+
+    def _on_resume_operation_request(self, msg: ResumeOperationRequest, client_id: str) -> None:
+        state = self._interaction_controller.state
+        if (
+            msg.epoch != state.epoch
+            or not self._resume_available()
             or not self._safety.begin_resume(msg.stop_id)
         ):
             return
@@ -1089,23 +1104,53 @@ class ARModule(Module):  # type: ignore[misc]
         _websocket: ws_server.ServerConnection,
         client_id: str,
     ) -> None:
-        if not self._capabilities.supports(CapabilityName.AGENT) or not self._live_motion_ready():
-            return
-        if self.human_input.transport is None:
-            logger.warning("user_message_request ignored — human_input transport is not wired")
-            return
-        if not self._interaction_controller.agent_input_available:
-            return
-        if not self._agent_service.begin_turn(client_id):
-            return
-        self._interaction_controller.state.set_agent_busy(True)
-        try:
-            self.human_input.publish(msg.text)
-        except Exception:
-            self._agent_service.cancel_turn(client_id)
-            self._interaction_controller.state.set_agent_busy(False)
-            raise
-        logger.info("human_input published", client_id=client_id, chars=len(msg.text))
+        self._dispatch_prompt(client_id, msg.text)
+
+    def _dispatch_prompt(self, client_id: str, text: str) -> None:
+        status: Literal["accepted", "queued", "rejected"] = "rejected"
+        if (
+            not getattr(self, "_ar_stopping", False)
+            and self._capabilities.supports(CapabilityName.AGENT)
+            and self._live_motion_ready()
+            and self.human_input.transport is not None
+            and client_id in self._ws_server.active_client_ids
+        ):
+            controller = self._interaction_controller
+            if (
+                controller.accepting_takeover_prompt_replacement
+                and self._agent_service.replace_pending(client_id, text)
+            ):
+                status = "queued"
+            elif controller.supersede_navigation_with_prompt():
+                self._agent_service.queue_after_navigation(client_id, text)
+                status = "queued"
+            elif controller.agent_input_available and self._agent_service.begin_turn(client_id):
+                self._interaction_controller.state.set_agent_busy(True)
+                try:
+                    self.human_input.publish(text)
+                    status = "accepted"
+                except Exception:
+                    self._agent_service.cancel_turn(client_id)
+                    self._interaction_controller.state.set_agent_busy(not self._agent_service.idle)
+                    logger.exception("Agent dispatch failed")
+            elif controller.agent_input_available and self._agent_service.queue(client_id, text):
+                status = "queued"
+        if status == "accepted":
+            self._broadcast_state()
+        self._ws_server.schedule_send_to_client(client_id, encode_agent_delivery(status))
+
+    def _dispatch_pending_prompt(self) -> None:
+        if self._interaction_controller.agent_input_available and self._agent_service.idle:
+            pending = self._agent_service.take_pending()
+            if pending is not None:
+                self._dispatch_prompt(*pending)
+
+    def _discard_agent_prompts(self, client_id: str | None = None) -> None:
+        self._reject_pending_agent_prompt(self._agent_service.retire_context(client_id))
+
+    def _reject_pending_agent_prompt(self, pending: tuple[str, str] | None) -> None:
+        if pending is not None:
+            self._ws_server.schedule_send_to_client(pending[0], encode_agent_delivery("rejected"))
 
     def _on_client_pose(
         self,
@@ -1143,6 +1188,14 @@ class ARModule(Module):  # type: ignore[misc]
         publisher = self._tele_cmd_vel_publisher
         if publisher is None:
             raise RuntimeError("nav_joystick requires TeleCmdVelPublisher")
+        if self._interaction_controller.state.indicator_held:
+            if msg.duration or any(msg.angular):
+                return
+            x, y, _ = msg.linear
+            speed = math.hypot(x, y)
+            if speed > INDICATOR_MAX_SPEED_MPS:
+                scale = INDICATOR_MAX_SPEED_MPS / speed
+                msg = replace(msg, linear=(x * scale, y * scale, 0.0))
         publisher.handle(msg)
 
     def _publish_tele_cmd_vel(self, twist: Twist) -> None:
@@ -1194,6 +1247,10 @@ class ARModule(Module):  # type: ignore[misc]
     def _clear_navigation(self) -> bool:
         if self._navigation_service is not None:
             self._navigation_service.cancel()
+        return self._retire_navigation()
+
+    def _retire_navigation(self) -> bool:
+        self._agent_service.clear_destination()
         return self._nav_goal_coordinator.on_estop()
 
     def _publish_stop(self) -> bool:
@@ -1225,9 +1282,12 @@ class ARModule(Module):  # type: ignore[misc]
     async def handle_go2_peer_online(self, msg: Bool) -> None:
         if not self._monitor_live_go2:
             return
+        was_down = self._go2_peer_online is False
+        self._retire_stale_link()
         self._go2_peer_online = bool(msg.data)
-        if not self._go2_peer_online:
-            self._retire_stale_link()
+        if was_down and self._go2_peer_online and self._has_fresh_live_odometry():
+            # A state request during a short outage may have exposed the gap.
+            self._broadcast_state()
 
     async def handle_odom(self, msg: PoseStamped) -> None:
         await self._accept_odom(msg)
@@ -1244,7 +1304,7 @@ class ARModule(Module):  # type: ignore[misc]
         if accepted is None:
             return
         if getattr(self, "_monitor_live_go2", False):
-            if not -0.25 <= time.time() - accepted.sample.ts_server < 1.0:
+            if not -0.25 <= time.time() - accepted.sample.ts_server < GO2_LINK_GRACE_S:
                 return
             self._retire_stale_link()
             changed = self._live_odom_at is None or self._link_offline
@@ -1283,15 +1343,12 @@ class ARModule(Module):  # type: ignore[misc]
 
     def _retire_robot_source(self) -> None:
         # Retire native work against the old reference before replacing its epoch.
+        self._discard_agent_prompts()
         self._interaction_controller.state.stop("reference_reset")
         self._drain_interaction_retirements()
-        if self._manipulation_service is not None:
-            self._interaction_controller.state.request_manipulation_stop()
-            self._manipulation_service.emergency_stop(
-                self._interaction_controller.state.epoch,
-                self._interaction_controller.state.revision,
-            )
+        self._cancel_arm_motion()
         self._interaction_controller.state.reset()
+        self._interaction_controller.stop_agent(preserve_mode=True)
         self._broadcast_interaction()
         self._odometry.retire()
         if map_feed := getattr(self, "_navigation_map", None):
@@ -1303,7 +1360,6 @@ class ARModule(Module):  # type: ignore[misc]
         publisher = getattr(self, "_state_publisher", None)
         if publisher is not None and hasattr(publisher, "invalidate_source"):
             publisher.invalidate_source()
-        self._previews.cancel_all()
         self._robot_observations.clear()
         self._localization.reset()
         self._cancel_tele_cmd_vel()
@@ -1397,6 +1453,8 @@ class ARModule(Module):  # type: ignore[misc]
     async def handle_path(self, msg: Path) -> None:
         if not self._capabilities.supports(CapabilityName.NAVIGATION):
             return
+        if self._interaction_controller.state.indicator_held:
+            return
         nav_goal_frame, state_changed = self._nav_goal_coordinator.on_path(msg)
         if nav_goal_frame is not None:
             await self._publish_navigation_projection(nav_goal_frame, self._localization.frames)
@@ -1418,20 +1476,31 @@ class ARModule(Module):  # type: ignore[misc]
             or not isinstance(stamp, (int, float))
             or not math.isfinite(stamp)
             or not isinstance(phase, str)
-            or phase not in {"accepted", "succeeded", "failed"}
+            or phase not in {"accepted", "agent_started", "succeeded", "failed"}
         ):
+            return
+        if self._interaction_controller.state.indicator_held:
+            return
+        if phase == "agent_started":
+            if (
+                self._nav_goal_coordinator.active_native_goal(float(stamp))
+                and self._interaction_controller.agent_input_available
+                and self._live_motion_ready()
+            ):
+                self._agent_service.navigation_started(float(stamp))
             return
         if self._nav_goal_coordinator.on_native_status(float(stamp), phase):
             self._finish_navigation(phase == "succeeded")
 
     def _finish_navigation(self, succeeded: bool) -> None:
+        self._agent_service.clear_destination()
         self._interaction_controller.state.set_active_goal(None)
         self._broadcast_interaction()
         self._broadcast_state()
         self._localization.on_goal_reached(succeeded=succeeded)
 
     async def handle_agent(self, msg: BaseMessage) -> None:
-        if not self._capabilities.supports(CapabilityName.AGENT):
+        if not self._capabilities.supports(CapabilityName.AGENT) or not self._live_motion_ready():
             return
         self._agent_service.forward(msg)
 
@@ -1439,6 +1508,8 @@ class ARModule(Module):  # type: ignore[misc]
         if not self._capabilities.supports(CapabilityName.AGENT):
             return
         changed = self._agent_service.update_idle(bool(msg))
+        if changed and self._agent_service.idle:
+            self._dispatch_pending_prompt()
         self._interaction_controller.state.set_agent_busy(
             self._interaction_controller.mode_task is not None or not self._agent_service.idle
         )

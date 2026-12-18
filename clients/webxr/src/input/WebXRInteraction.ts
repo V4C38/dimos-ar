@@ -6,7 +6,6 @@ import type { Vec3 } from "@dimos-ar-client/ClientContracts";
 
 export const GROUND_NORMAL_MIN_Y = Math.cos((20 * Math.PI) / 180);
 export const RAY_LENGTH_M = 20;
-export const FLOOR_AIM_RANGE_M = 5;
 
 export type MeshBlockReason = "none" | "wall" | "unscanned";
 
@@ -404,10 +403,14 @@ export class FingertipButtons<T extends object> {
       const delta = tip.clone().sub(point), distance = delta.length();
       const before = previous.clone().sub(point).dot(normal), front = delta.dot(normal);
       const lateral = delta.clone().addScaledVector(normal, -front).length();
+      if (!eligible(object, point)) {
+        if (this.approaches.get(source)?.object === object) this.approaches.delete(source);
+        continue;
+      }
       if (front >= 0.012 && front <= 0.06 && lateral < 0.008 && this.approaches.get(source)?.object !== object) this.approaches.set(source, { object, tip: tip.clone() });
       // Require an approach from the visible front, never an accidental spawn
       // inside the panel or a finger entering from its back.
-      if (distance > 0.009 || front < -0.004 || (before < 0.012 && this.approaches.get(source)?.object !== object) || !eligible(object, point)) continue;
+      if (distance > 0.009 || front < -0.004 || (before < 0.012 && this.approaches.get(source)?.object !== object)) continue;
       const approach = this.approaches.get(source);
       if (approach && approach.tip.clone().sub(tip).dot(normal) < 0.002) continue;
       if (!contact || distance < contact.distance) contact = { object, point, normal, distance };
@@ -533,12 +536,17 @@ export class XRBlocksRayInteraction {
   private readonly geometry = new THREE.CylinderGeometry(1, 1, 1, 6, 32, true);
   private readonly styledReticles = new Set<xb.Reticle>();
   private enabled = false;
-  private readonly anchors = new Map<Controller, { object: THREE.Object3D; local: THREE.Vector3 }>();
+  private readonly anchors = new Map<Controller, { object: THREE.Object3D; local: THREE.Vector3; sphere?: boolean }>();
   private readonly dragDirections = new Map<Controller, { direction: THREE.Vector3; at: number }>();
 
   capture(controller: Controller, object: THREE.Object3D, point: THREE.Vector3): void {
     object.updateWorldMatrix(true, false);
     this.anchors.set(controller, { object, local: object.worldToLocal(point.clone()) });
+    this.dragDirections.delete(controller);
+  }
+
+  captureSphere(controller: Controller, object: THREE.Object3D): void {
+    this.anchors.set(controller, { object, local: new THREE.Vector3(), sphere: true });
     this.dragDirections.delete(controller);
   }
 
@@ -560,15 +568,17 @@ export class XRBlocksRayInteraction {
 
   /** Manipulation may move the object after the ordinary hover/beam update. */
   updateCapturedEndpoints(): void {
-    for (const [controller] of this.anchors) {
+    for (const [controller, anchor] of this.anchors) {
       const target = this.capturedPoint(controller), beam = this.beams.get(controller);
       if (!target || !beam) continue;
-      const ray = this.ray(controller);
-      const origin = new THREE.Vector3(...ray.origin), direction = new THREE.Vector3(...ray.direction);
+      const { origin, direction } = anchor.sphere ? this.smoothedRay(controller) : this.ray(controller);
+      const start = new THREE.Vector3(...origin);
+      const aim = new THREE.Vector3(...direction);
+      if (anchor.sphere) start.addScaledVector(aim, Math.min(0.03, Math.max(0, start.distanceTo(target) - 0.005)));
       beam.tip.copy(target);
       for (const mesh of [beam.mesh, beam.outline]) {
-        mesh.material.uniforms.uP0.value.copy(origin);
-        mesh.material.uniforms.uP1.value.copy(origin).addScaledVector(direction, origin.distanceTo(target) * 0.5);
+        mesh.material.uniforms.uP0.value.copy(start);
+        mesh.material.uniforms.uP1.value.copy(start).addScaledVector(aim, start.distanceTo(target) * 0.5);
         mesh.material.uniforms.uP2.value.copy(target);
       }
       controller.reticle?.position.copy(target);
@@ -704,6 +714,7 @@ export class XRBlocksRayInteraction {
         }
       }
       const anchor = this.capturedPoint(controller);
+      const sphere = anchor !== null && this.anchors.get(controller)?.sphere === true;
       const captured = this.policy.captured(controller) || anchor !== null;
       const shown = actionable || nearby !== null || captured;
       beam.affordance = actionable ? hit!.object : nearby?.object ?? null;
@@ -747,7 +758,7 @@ export class XRBlocksRayInteraction {
         reticle.setColor(new THREE.Color(color));
         reticle.position.copy(beam.tip);
         if (!hit) reticle.quaternion.copy(controller.getWorldQuaternion(new THREE.Quaternion()));
-        reticle.visible = actionable && beam.reveal >= 0.99;
+        reticle.visible = sphere || (actionable && beam.reveal >= 0.99);
       }
     }
   }

@@ -162,6 +162,34 @@ class ARGuardedAgent(Agent):  # type: ignore[misc]
         return (navigation and following and self._ar_gate.effects_quiescent
                 and self._ar_gate.same_generation(generation))
 
+    @rpc  # type: ignore[untyped-decorator]
+    def ar_agent_resume_after_takeover(self) -> bool:
+        generation = self._ar_gate.generation
+
+        def resume() -> bool:
+            if not self._ar_gate.same_generation(generation) or not self._ar_motion_quiescent():
+                return False
+            self._ar_discard_pending()
+            self._history.clear()
+            try:
+                # The takeover already latched both lanes. Reopening admission
+                # must never issue a fresh navigation cancellation.
+                if (
+                    self._following.ar_following_set_manual(False, generation)
+                    and self._ar_gate.same_generation(generation)
+                    and self._navigation.ar_navigation_agent_manual(False, generation)
+                ):
+                    return True
+            except Exception:
+                # Opening navigation is the last operation. Report an unknown
+                # outcome so the controller can enter its native stop recovery.
+                self._following.ar_following_set_manual(True, generation)
+                raise
+            self._following.ar_following_set_manual(True, generation)
+            return False
+
+        return self._ar_gate.set_manual(False, resume)
+
     def _mcp_tool_call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         generation = self._ar_gate.generation
 

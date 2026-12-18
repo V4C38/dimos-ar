@@ -1,12 +1,14 @@
 """A marker takeover fences native agent work before granting human authority."""
 
 import asyncio
+from dataclasses import replace
 import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from dimos.ar.navigation.types import NavGoalRequest
 from dimos.ar.replication.interaction import InteractionRequest
 from dimos.ar.websocket.protocol import decode_inbound
 from test_support.module import _module_with_localization
@@ -43,7 +45,7 @@ def fixture():
 
 
 @pytest.mark.asyncio
-async def test_takeover_reserves_agent_preemption_then_atomically_grants_manual_lease():
+async def test_takeover_reserves_agent_preemption_then_atomically_grants_lease_in_agent_mode():
     module, owner, request, entered, release, calls = fixture()
     controller = module._interaction_controller
     try:
@@ -62,7 +64,7 @@ async def test_takeover_reserves_agent_preemption_then_atomically_grants_manual_
         release.set()
         await asyncio.wait_for(task, 1)
         assert calls == ["ar_agent_takeover"]
-        assert owner.mode == "manual"
+        assert owner.mode == "agent"
         assert owner.authority.client_id == "human"
         assert owner.authority.acquisition_id == "gesture"
         reply = json.loads(module._ws_server.interaction_sent[-1][1])
@@ -91,15 +93,133 @@ async def test_late_takeover_ack_never_restores_retired_gesture(retirement):
         elif retirement == "epoch":
             owner.reset()
         else:
-            owner.stop()
+            module._on_estop_request(None, None)
         release.set()
         await asyncio.wait_for(task, 1)
         assert owner.authority is None
-        assert owner.mode == "manual"
+        assert owner.mode == ("manual" if retirement == "stop" else "agent")
         assert not controller.agent_input_available
         assert json.loads(module._ws_server.interaction_sent[-1][1])["status"] != "accepted"
     finally:
         release.set()
+        await controller.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish", ["arrival", "cancel", "failure", "voice", "regrab"])
+async def test_released_takeover_drains_navigation_before_fresh_agent_turn(finish):
+    module, state, request, _entered, release, calls = fixture()
+    controller = module._interaction_controller
+    ready = True
+    pending = False
+
+    def submit(*_args):
+        nonlocal pending
+        pending = True
+        state.set_active_goal({"ts": 42.0})
+        return True
+
+    def clear():
+        nonlocal ready, pending
+        ready = pending = False
+
+    module._navigation_service.cancel = Mock(side_effect=clear)
+    module._nav_goal_coordinator.on_native_status = Mock(return_value=True)
+    module.stop_movement.transport = object()
+    module.stop_movement.publish = Mock()
+    module._ws_server.active_client_ids = {"human", "other"}
+    module.human_input.transport = object()
+    module.human_input.publish = Mock()
+    clear_navigation = Mock(side_effect=clear)
+    controller._ports = replace(
+        controller._ports, commit_target=submit, submit_goal=submit, clear_navigation=clear_navigation,
+        navigation_ready=lambda: ready, navigation_pending=lambda: pending,
+    )
+    release.set()
+    try:
+        module._on_interaction_request(request, "human")
+        await controller.mode_task
+        authority = state.authority
+        assert authority is not None
+        sample = NavGoalRequest(
+            request.position, request.orientation, epoch=state.epoch,
+            lease_id=authority.lease_id, sequence=0,
+        )
+        assert not controller.authorize_native("other", sample, "live")
+        controller.handle_navigation(sample, None, "human")
+        assert state.active_goal == {"ts": 42.0}
+        controller.handle_request(
+            InteractionRequest("wrong-owner", "cancel_navigation", state.epoch, goal_ts=42),
+            "other",
+        )
+        assert state.authority == authority
+        module._dispatch_prompt("other", "Voice during drag")
+        module.human_input.publish.assert_not_called()
+        controller.handle_request(replace(
+            request, request_id="release", action="release", lease_id=authority.lease_id, sequence=1
+        ), "human")
+        assert state.authority is None and state.target.phase == "committed"
+        controller._recover_navigation_takeover()
+        assert controller.mode_task is None and not controller.agent_input_available
+        if finish == "arrival":
+            # A frame rebase can briefly remove the projected goal while native
+            # navigation continues. That window must never reopen admission.
+            state.set_active_goal(None)
+            controller._recover_navigation_takeover()
+            assert controller.mode_task is None
+            pending = False
+        elif finish == "cancel":
+            controller.handle_request(
+                InteractionRequest("stale", "cancel_navigation", state.epoch, goal_ts=41), "human"
+            )
+            assert state.active_goal == {"ts": 42.0}
+            controller.handle_request(
+                InteractionRequest("cancel", "cancel_navigation", state.epoch, goal_ts=42), "human"
+            )
+        elif finish == "failure":
+            module._native_navigation_failed(42.0)
+            module._navigation_service.cancel.assert_called_once()
+            module.stop_movement.publish.assert_not_called()
+        elif finish == "regrab":
+            controller.handle_request(replace(
+                request, request_id="second", acquisition_id="second", kind="joystick",
+                source_id="robot-indicator", position=None, orientation=None,
+            ), "other")
+            task = controller.mode_task
+            await asyncio.sleep(0)
+            assert state.authority is None
+            assert not ready and calls == ["ar_agent_takeover"]
+            ready = True
+            await task
+            assert state.indicator_held
+            authority = state.authority
+            assert authority is not None
+            controller.handle_request(InteractionRequest(
+                "second-release", "release", state.epoch, lease_id=authority.lease_id, sequence=0,
+            ), "other")
+        else:
+            module._dispatch_prompt("other", "Fresh voice command")
+            assert json.loads(module._ws_server.sent[-1][1])["status"] == "queued"
+            module._dispatch_prompt("human", "Different wearer")
+            assert json.loads(module._ws_server.sent[-1][1])["status"] == "rejected"
+            module._dispatch_prompt("other", "Latest voice command")
+            assert json.loads(module._ws_server.sent[-1][1])["status"] == "queued"
+        if not ready:
+            assert state.active_goal is None
+            controller._recover_navigation_takeover()
+            assert controller.mode_task is None
+            module.human_input.publish.assert_not_called()
+            ready = True
+        controller._recover_navigation_takeover()
+        await controller.mode_task
+        assert calls == ["ar_agent_takeover", "ar_agent_resume_after_takeover"]
+        assert state.mode == "agent" and controller.agent_input_available
+        if finish == "voice":
+            clear_navigation.assert_called_once()
+            module.human_input.publish.assert_called_once_with("Latest voice command")
+        else:
+            module.human_input.publish.assert_not_called()
+    finally:
         await controller.close()
 
 

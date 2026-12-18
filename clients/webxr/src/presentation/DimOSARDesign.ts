@@ -6,7 +6,7 @@ export const DIMOS_AR_DESIGN = {
   colors: {
     ink: "#ffffff", muted: "#aeaeb2", faint: "#8e8e93", disabled: "#636366",
     fill: "#2c2c2e", control: "#3a3a3c", field: "#1c1c1e", separator: "#38383a",
-    accent: "#ffffff", primary: "#ffffff", primaryText: "#171719", secondary: "#3a3a3c", selected: "#ffffff", success: "#30d158", warning: "#ff9f0a", danger: "#ff453a", chrome: "#d1d1d6", background: "#202022",
+    accent: "#ffffff", toggleActive: "#ffcc00", primary: "#ffffff", primaryText: "#171719", secondary: "#3a3a3c", selected: "#ffffff", success: "#30d158", warning: "#ff9f0a", danger: "#ff453a", chrome: "#d1d1d6", background: "#202022",
   },
   panel: CONTROL_PANEL_LAYOUT,
   depth: { surface: 0.005, text: 0.0055, labelOffset: 0.0005, secondary: 0.005, primary: 0.009, hover: 0.003, controlOverlap: 0.0001, controlThicknessScale: 0.75, thickness: 0.004 },

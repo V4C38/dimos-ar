@@ -1,6 +1,6 @@
 # AR manipulation
 
-The `openyam-ar-planner` blueprint composes one official OpenYAM hardware owner,
+The `openyam-ar-teleop` blueprint composes one official OpenYAM hardware owner,
 a pose-capable coordinator, installed dimOS manipulation with narrow AR RPC adapters,
 and ARModule. Both clients consume portable manipulation intent and presentation.
 Navigation and manipulation capabilities are independent. Grasping, pick/place,
@@ -15,8 +15,9 @@ does not establish readiness. CI pins installed source through `.dimos-revision`
 run the official mock contract before changing the supported baseline.
 Import installed dimOS; do not patch upstream source.
 
-Select an OpenYAM profile and WebXR or Specs in the launcher. Use Simulated for
-software development. Named profiles live in `~/.config/dimos/ar-profiles.json`;
+Select `openyam-ar-teleop` and an OpenYAM profile in the launcher. For playback,
+choose **Simulated Hardware** and select a `.db` recording. For the in-memory
+simulator, use the mock commands below. Named profiles live in `~/.config/dimos/ar-profiles.json`;
 renaming retains stable identity. New OpenYAM profiles copy the bundled bench preset;
 existing profiles remain independent. The launcher creates a mode-0600 native config
 snapshot per run, replacing its AR section and preserving unrelated configuration.
@@ -28,11 +29,11 @@ Equivalent mock commands from the repository root:
 ```sh
 DIMOS_PYTHON=/path/to/isolated/.venv/bin/python3 \
 DIMOS_AR_SIMULATION=1 \
-./launcher/scripts/start.sh --blueprint openyam_ar_planner
+./launcher/scripts/start.sh --blueprint openyam_ar_teleop
 ```
 
 ```sh
-dimos --simulation=mock run dimos-ar.openyam-ar-planner
+dimos --simulation=mock run dimos-ar.openyam-ar-teleop
 ```
 
 These select official in-memory hardware. Physical OpenYAM requires Linux CAN
@@ -128,7 +129,8 @@ Reset plans a collision-checked safe-zero joint move, preserving the gripper. Op
 uses its configured 0.05 rad zero tolerance and 0.5 seconds of fresh settled feedback.
 Already-zero settling does not dispatch another trajectory. Otherwise nominal duration
 and a three-second settling window remain within the 55-second operation budget.
-Failure releases ownership only after confirmed stopping; uncertainty remains latched.
+Failure releases ownership only after confirmed stopping. An uncertain outcome
+blocks motion without requesting operator Resume.
 Late workers cannot dispatch motion or clean up a successor's operation.
 
 Orderly shutdown attempts parking at no more than 20% speed, never clears emergency
@@ -213,8 +215,9 @@ lead envelope is ten degrees in direct following and the hardware boundary. Dera
 halves live speed/execution clock and clears after one second below three degrees
 tracking error. Pausing holds fresh measured positions with gravity compensation.
 Explicit Stop captures measured position before task cancellation and bypasses margin
-adjustment, avoiding a new inward stop target. Resume requires two healthy seconds,
-tracking error below two degrees and temperatures below 55°C. Hard motor faults require
+adjustment, avoiding a new inward stop target. A protective pause can clear after
+confirmed cancellation, fresh feedback, two healthy seconds, tracking error below
+two degrees and temperatures below 55°C. It never clears an operator Emergency Stop. Hard motor faults require
 reconnection and never automatically enable motors. These defaults require hardware sign-off.
 
 Following retains a continuity seed per control episode; separate grabs do not share it.
@@ -241,5 +244,5 @@ and the mock contract run sequentially to avoid desktop contention triggering va
 control lease failure. Parallel probes also require a private discovery bus:
 
 ```sh
-dimos --simulation=mock --zenoh-scout-addr=224.0.0.225:17446 run dimos-ar.openyam-ar-planner --armodule.port=8799 --armodule.ip-relay-url=null
+dimos --simulation=mock --zenoh-scout-addr=224.0.0.225:17446 run dimos-ar.openyam-ar-teleop --armodule.port=8799 --armodule.ip-relay-url=null
 ```

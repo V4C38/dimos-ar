@@ -1,7 +1,7 @@
 import { isSelectionEligible, isManualControlEnabled } from "@dimos-ar-client/presentation/ControlPanelPresentation";
 import type { ReadonlyFacts } from "@dimos-ar-client/ClientContracts";
 import { clientTrackingToWebxrPoint } from "./utilities/WebXRCoordinates";
-import { ClientTrackingOriginStore, composePose, type ClientTrackingOrigin as MutableClientTrackingOrigin } from "@dimos-ar-client/localization/ClientTracking";
+import { ClientTrackingOriginStore, projectTrackingOrigin, type ClientTrackingOrigin as MutableClientTrackingOrigin } from "@dimos-ar-client/localization/ClientTracking";
 import { WebXRManipulationController } from "./manipulation/WebXRManipulationController";
 import { ClientPosePublisher } from "@dimos-ar-client/agent/AgentTransport";
 import { ViewerNotificationPresenter } from "./presentation/ViewerNotificationPresenter";
@@ -14,7 +14,7 @@ import type { ClientClock, Quat, Vec3, BindableWebSocketTransport } from "@dimos
 import { LocalizationCaptureEpisode } from "@dimos-ar-client/localization/LocalizationCaptureEpisode";
 
 import { parsePlaceArMarkerArgs, parseRemoveArMarkerArgs } from "@dimos-ar-client/agent/MarkerSkills";
-import { ARModuleSession } from "@dimos-ar-client/websocket/ARModuleSession";
+import { ARModuleSession, type ARModuleSessionState } from "@dimos-ar-client/websocket/ARModuleSession";
 
 import type { HmdCameraSource } from "./localization/HmdCameraSource";
 import { JoystickNavigationController as WebXRJoystickController, type JoystickAxes } from "@dimos-ar-client/navigation/NavigationCommands";
@@ -30,6 +30,7 @@ import type { NavigationMapPorts } from "./navigation/WebXRNavigationMap";
 import { WebXRUIPresenter } from "./presentation/WebXRUIPresenter";
 
 type ClientTrackingOrigin = ReadonlyFacts<MutableClientTrackingOrigin>;
+type LocalizationBaseline = { origin: ClientTrackingOrigin; hello: ARModuleSessionState["hello"] };
 
 type WebXRCameraPort = Pick<HmdCameraSource, "samplePose" | "cameraOptical" | "start" | "stop" | "capture" | "clearTracking" | "availabilityError" | "previewFrame" | "dispose"> & Partial<Pick<HmdCameraSource, "trackingPosition">>;
 
@@ -41,13 +42,14 @@ export interface DimOSWebXRClientDeps {
   recognition?: RecognitionPort | null;
   recognitionFactory?: (session: ARModuleSession) => RecognitionPort | null;
   synthesis?: SynthesisPort | null;
+  synthesisFactory?: (session: ARModuleSession) => SynthesisPort;
 }
 
 export class DimOSWebXRClient {
   private trackingRecoveryPending = false;
   readonly notifications = new ViewerNotificationPresenter();
   private stopFeedbackRemaining = 0;
-  private localizationBaseline: {origin: ClientTrackingOrigin; reference: string | undefined; hello: unknown} | null = null;
+  private localizationBaseline: LocalizationBaseline | null = null;
   readonly speech: AgentDraftSession;
   readonly session: ARModuleSession;
   readonly episode: LocalizationCaptureEpisode;
@@ -56,7 +58,7 @@ export class DimOSWebXRClient {
   readonly robot: WebXRRobotPresenter;
   readonly lidar: WebXRLidarRenderer;
   readonly route: WebXRRouteRenderer;
-  readonly previewRoute: WebXRRouteRenderer;
+
   readonly markers: WebXRARMarkerPresenter;
   readonly manipulation: WebXRManipulationController;
   readonly navigation: WebXRNavigationController;
@@ -103,20 +105,22 @@ export class DimOSWebXRClient {
     });
     this.posePublisher = new ClientPosePublisher(this.session, this.originStore, deps.camera, deps.clock);
     this.ui = new WebXRUIPresenter(this.session, this.episode, () => this.camera.availabilityError(),
-      () => this.selection.snapshot(), () => {
-        const status = this.speech?.snapshot().status;
-        return { ttsPlaying: status === "Responding", asrRunning: status === "Listening" };
-      }, () => this.stopFeedbackRemaining > 0);
+      () => this.selection.snapshot(), () => ({
+        ttsPlaying: this.speech?.isPlaying() ?? false,
+        asrRunning: this.speech?.isListening() ?? false,
+      }), () => this.stopFeedbackRemaining > 0);
     this.ui.manipulationDiagnostics = () => JSON.stringify({ capture: this.manipulation.interaction.captureEvents, advisory: this.manipulation.interaction.diagnostics() });
     this.speech = new AgentDraftSession({
-      recognition: deps.recognitionFactory?.(this.session) ?? deps.recognition ?? null, synthesis: deps.synthesis ?? null,
+      trace: ({ stage, atS, elapsedS }) => reportDiagnostic("voice", { stage, atS, elapsedS }),
+      recognition: deps.recognitionFactory?.(this.session) ?? deps.recognition ?? null, synthesis: deps.synthesisFactory?.(this.session) ?? deps.synthesis ?? null,
       send: text => this.ui.sendAgentText(text),
-      isSelected: () => this.isRobotSelected(), select: () => this.setRobotSelected(true),
+      isSelected: () => this.isRobotSelected(),
+      emergencyStop: () => this.emergencyStop(),
     });
     this.robot = new WebXRRobotPresenter();
     this.lidar = new WebXRLidarRenderer();
     this.route = new WebXRRouteRenderer();
-    this.previewRoute = new WebXRRouteRenderer();
+
     this.markers = new WebXRARMarkerPresenter();
     this.manipulation = new WebXRManipulationController(this.session, () => this.originStore.T_map_tracking, () => this.clock.now());
     this.navigation = new WebXRNavigationController(this.session);
@@ -124,8 +128,8 @@ export class DimOSWebXRClient {
     this.unsubscribeSelection = this.selection.subscribe(selected => {
       this.manipulation.setSelected(selected);
       this.robot.setSelected(selected);
-      this.navigation.setSelected(selected);
-      if (!selected) { this.navigation.cancelDrag(); this.speech.endRecording(true); }
+
+      this.speech.endRecording(true);
     });
   }
 
@@ -140,23 +144,28 @@ export class DimOSWebXRClient {
       if (view.connection !== prev?.connection || view.lastError !== prev?.lastError) {
         reportDiagnostic("connection", { phase: view.connection, error: view.lastError });
       }
+      const baseline = this.localizationBaseline;
+      if (baseline && (view.hasTrackingOrigin || (view.hello && !this.matchesLocalizationBaseline(view, baseline)))) {
+        this.localizationBaseline = null;
+      }
       this.ui.onSessionView(view, prev, this.clock.now());
+      if (prev?.connection === "ready" && view.connection !== "ready") this.speech.reset();
+      if (view.state?.safety?.stopped && !prev?.state?.safety?.stopped) this.speech.interrupt();
       if (view.connection !== "ready" && !this.manipulation.interaction.retainingFeedback) {
         this.loseInput();
-        this.setRobotSelected(false);
-        this.speech.reset();
         this.markers.clearAll();
         this.lastMarkerOrigin = null;
       }
       this.applyView();
     });
     this.unsubscribeOutbound = this.session.subscribeOutbound((message) => {
-      if (message.type === "localization_context" && message.rebase) {
-        this.markers.rebase(message.rebase);
+      if (message.type === "localization_context") {
+        const { rebase } = message;
+        if (rebase) this.markers.rebase(rebase);
         const baseline = this.localizationBaseline;
-        if (baseline?.origin.shared_frame_id === message.rebase.previous_shared_frame_id) {
-          this.localizationBaseline = { ...baseline, origin: { ...baseline.origin,
-            ...composePose(message.rebase, baseline.origin), shared_frame_id: message.shared_frame_id } };
+        if (baseline) {
+          const origin = projectTrackingOrigin(baseline.origin, message);
+          this.localizationBaseline = origin ? { ...baseline, origin } : null;
         }
       }
       if (message.type === "localization_result") {
@@ -196,12 +205,13 @@ export class DimOSWebXRClient {
     const now = this.clock.now();
     this.ui.tick(now);
     const view = this.session.view();
-    if (!this.ui.menuOpen || !this.isRobotSelected()) this.speech.endRecording(true);
+    if (!this.ui.menuOpen && !this.isRobotSelected()) this.speech.endRecording(true);
     this.speech.tickSession(now, view, this.ui.setupCompleted, this.ui.operatingMode);
     const visibleDeltaS = this.lastTickAt === null ? 0 : Math.min(0.1, Math.max(0, now - this.lastTickAt));
     this.stopFeedbackRemaining = Math.max(0, this.stopFeedbackRemaining - visibleDeltaS);
     this.manipulation.renderer.debugEnabled = this.ui.debugEnabled;
-    this.manipulation.tick(this.controlsEnabled() && view.hasTrackingOrigin);
+    this.manipulation.tick(this.controlsEnabled() && view.hasTrackingOrigin,
+      this.ui.setupCompleted && view.hasTrackingOrigin && this.ui.operatingMode === "agent");
     this.navigation.tick(now, visibleDeltaS);
     this.joystick.tick(now, this.navigationControlsEnabled() ? joystick : null);
     if (!this.navigationMarkerEnabled()) this.navigation.cancelDrag();
@@ -211,17 +221,18 @@ export class DimOSWebXRClient {
     this.markers.update(cameraPose.position, deltaS);
     this.ui.cameraStatus = this.camera.previewFrame() ? "Capturing · " + this.camera.previewFrame()!.width + " × " + this.camera.previewFrame()!.height : "Not capturing";
     const ui = this.ui.snapshot();
+    const agentLabel = this.speech.agentLabel(ui.operatingMode);
+    this.manipulation.renderer.controlsView.baseLabel.setAgentLabel(agentLabel);
     this.robot.setDebug(this.ui.debugEnabled);
     this.robot.feedback({
       tone: ui.connectionTone,
-      activity: ui.activity,
+      activity: ui.activity, agentLabel,
     });
     this.maybeSendClientPose();
   }
 
-  /** Direct marker drags stream goals; floor gestures preview first, then confirm. */
-  holdNavigation(rayFrom: Vec3, rayDir: Vec3, planes: readonly FloorPlane[], fromMarker = true, sourceId = "default"): void {
-    if (!(fromMarker ? this.navigationMarkerEnabled() : this.navigationControlsEnabled()) || !this.originStore.hasTrackingOrigin) {
+  holdNavigation(rayFrom: Vec3, rayDir: Vec3, planes: readonly FloorPlane[], sourceId = "default"): void {
+    if (!this.navigationMarkerEnabled() || !this.originStore.hasTrackingOrigin) {
       return;
     }
     const origin = this.originStore.T_map_tracking;
@@ -235,7 +246,7 @@ export class DimOSWebXRClient {
       rayDir,
       hits,
       this.robot.floorWorldY() ?? 0,
-      fromMarker,
+
       sourceId,
     );
   }
@@ -292,24 +303,24 @@ export class DimOSWebXRClient {
 
   toggleRobotSelection(): void { this.setRobotSelected(!this.selection.isSelected()); }
 
-  aimNavigation(rayFrom: Vec3, rayDir: Vec3, planes: readonly FloorPlane[], sourceId = "default"): void {
-    if (!this.navigationControlsEnabled() || !this.originStore.hasTrackingOrigin) { this.navigation.clearAim(); return; }
-    const floorY = this.robot.floorWorldY() ?? 0;
-    this.navigation.aim(this.clock.now(), rayFrom, rayDir,
-      navigationSurfaceHits(rayFrom, rayDir, planes, floorY), floorY, sourceId);
-  }
-
-  emergencyStop(): void {
-    this.manipulation.suspend();
-    if (this.session.view().capabilities?.estop.available !== true) return;
+  emergencyStop(): boolean {
     try {
-      this.navigation.cancelDrag();
       this.session.requestEstop();
+    } catch {
+      this.notifications.show({ text: "Stop request failed. Use the physical stop.", tone: "danger", glyph: "stop", priority: 100 });
+      return false;
+    } finally {
+      this.joystick.loseInput();
+    }
+    try {
       this.stopFeedbackRemaining = 0.35;
       this.notifications.show({ text: "Emergency stop requested", tone: "danger", glyph: "stop", priority: 100 });
-    } catch {
-      this.notifications.show({ text: "Stop request failed", tone: "danger", glyph: "stop", priority: 100 });
+    } finally {
+      if (this.ui.operatingMode === "agent") this.speech.interrupt();
+      this.manipulation.suspend();
+      this.navigation.cancelDrag();
     }
+    return true;
   }
 
   cancelNavigation(): void {
@@ -323,7 +334,7 @@ export class DimOSWebXRClient {
       false, this.ui.setupCelebrating, "manual") &&
       view.hasTrackingOrigin && view.capabilities?.navigation.nav_goal.available === true &&
       view.state?.safety?.stopped !== true &&
-      (this.ui.operatingMode === "manual" || shared.canTakeover === true || shared.takeoverPending === true);
+      (this.ui.operatingMode === "manual" || shared.canTakeover === true || shared.takeoverPending === true || shared.ownsAuthority);
   }
 
   navigationControlsEnabled(): boolean {
@@ -339,7 +350,7 @@ export class DimOSWebXRClient {
   loseInput(completeDictation = false): void {
     if (completeDictation) this.manipulation.end();
     else this.manipulation.interrupt();
-    this.speech.endRecording(!completeDictation);
+    if (!this.isRobotSelected()) this.speech.endRecording(!completeDictation);
     if (!completeDictation) this.navigation.cancelDrag();
     this.joystick.loseInput();
   }
@@ -380,6 +391,7 @@ export class DimOSWebXRClient {
 
   invalidateTracking(): void {
     this.trackingRecoveryPending = false;
+    this.localizationBaseline = null;
     const step = this.ui.setupCompleted ? "localization" : this.ui.wizardStep;
     this.suspend();
     // Retire the socket so a result from the old reference space cannot restore alignment.
@@ -391,17 +403,17 @@ export class DimOSWebXRClient {
     this.lidar.hide();
     this.route.hide();
     this.robot.reset();
-    this.ui.restartSetup();
+    this.ui.restartSetup(true);
     this.ui.flow.showStep(step);
   }
 
-  restartSetup(): void {
+  restartSetup(preserveMode = false): void {
     this.trackingRecoveryPending = false;
     this.localizationBaseline = null;
-    this.setRobotSelected(false);
+    if (!preserveMode) this.setRobotSelected(false);
     this.speech.stop();
     this.loseInput();
-    this.ui.restartSetup();
+    this.ui.restartSetup(preserveMode);
     this.originStore.clear();
     this.episode.reset();
     this.navigation.reset();
@@ -414,9 +426,10 @@ export class DimOSWebXRClient {
 
   /** Explicit realignment opens the localization step with its camera preview. */
   realign(): void {
+    if (!this.ui.setupCompleted) return;
     const origin = this.originStore.T_map_tracking, hello = this.session.view().hello;
-    this.restartSetup();
-    this.localizationBaseline = origin ? {origin,reference:hello?.odom_reference_id,hello} : null;
+    this.restartSetup(true);
+    this.localizationBaseline = origin ? { origin, hello } : null;
     this.ui.flow.showStep("localization");
     this.ui.restartLocalization();
   }
@@ -437,7 +450,7 @@ export class DimOSWebXRClient {
     this.navigation.dispose();
     this.notifications.dispose();
     this.markers.dispose();
-    this.route.dispose(); this.previewRoute.dispose();
+    this.route.dispose();
     this.lidar.dispose();
     this.robot.dispose();
     this.episode.dispose();
@@ -446,18 +459,29 @@ export class DimOSWebXRClient {
     this.transport.close();
   }
 
+  private matchesLocalizationBaseline(view: ARModuleSessionState, baseline: LocalizationBaseline): boolean {
+    const reference = baseline.hello?.odom_reference_id;
+    return reference ? view.hello?.odom_reference_id === reference : view.hello === baseline.hello;
+  }
+
   private applyView(deltaS = 0): void {
-    const view = this.session.view();
+    let view = this.session.view();
     const baseline = this.localizationBaseline;
     if (baseline && this.ui.setupCompleted) {
-      const hello = view.hello;
-      if (!this.originStore.hasTrackingOrigin && view.connection === "ready" &&
-          (baseline.reference ? hello?.odom_reference_id === baseline.reference : hello === baseline.hello)) this.originStore.restore(baseline.origin);
       this.localizationBaseline = null;
+      if (!this.originStore.hasTrackingOrigin && view.connection === "ready" && this.matchesLocalizationBaseline(view, baseline)) {
+        this.originStore.restore(baseline.origin);
+        if (this.originStore.hasTrackingOrigin) {
+          this.episode.resumeTracking();
+          view = this.session.view();
+        }
+      }
     }
     const origin = this.originStore.T_map_tracking;
     const now = this.clock.now();
-    this.robot.apply(view, origin, this.ui.setupCompleted);
+    const marker = this.robot.apply(view, origin, this.ui.setupCompleted);
+    this.joystick.applyMarker(marker, deltaS);
+    this.robot.setSphereInteraction(this.joystick.sphereAvailable, this.joystick.sphereScale);
     this.syncSelectionEligibility();
     this.robot.setSelected(this.selection.isSelected());
     this.robot.setFloorVisible(this.navigation.marker.object.visible && this.navigation.interaction.snapshot().attachedToRobot === false);
@@ -466,7 +490,7 @@ export class DimOSWebXRClient {
     this.robot.tick(deltaS);
     if (!this.ui.setupCompleted || !view.hasTrackingOrigin || !origin) {
       this.lidar.hide();
-      this.route.hide(); this.previewRoute.hide();
+      this.route.hide();
       this.navigation.applyView(view, null, null, now);
       return;
     }
@@ -481,7 +505,7 @@ export class DimOSWebXRClient {
       pointLimit: this.ui.lidarPreferences.pointLimit,
       obstacleRangeM: this.ui.lidarPreferences.obstacleRangeM,
     });
-    this.navigation.setSelected(this.selection.isSelected());
+
     this.navigation.applyView(view, origin, this.robot.floorPose(), now);
     const goalY = this.navigation.marker.object.visible ? this.navigation.marker.pose().position[1] : null;
     this.route.apply(
@@ -497,8 +521,7 @@ export class DimOSWebXRClient {
     try { viewer = this.camera.trackingPosition?.() ?? null; }
     catch { /* Tracking sampling may be unavailable between visible frames. */ }
     if (viewer) this.navigation.setViewerPosition(clientTrackingToWebxrPoint(viewer));
-    this.previewRoute.apply(this.navigation.previewPath(), origin, this.navigation.isAiming(), this.robot.floorWorldY(), this.navigation.draftMarker.pose().position[1],
-      { preview: true, startCircle: this.robot.floorCircleBounds(), endCircle: this.navigation.draftMarker.circleBounds() });
+
     if (origin !== this.lastMarkerOrigin) {
       this.markers.object.visible = true;
       this.lastMarkerOrigin = origin;
@@ -509,7 +532,7 @@ export class DimOSWebXRClient {
   private maybeSendClientPose(): void { this.posePublisher.tick(); }
 
   private syncSelectionEligibility(): void {
-    this.selection.setEligible(isSelectionEligible(this.session.view(), this.ui.setupCompleted,
-      false, this.manipulation.interaction.retainingFeedback));
+    const view = this.session.view();
+    this.selection.sync(view, isSelectionEligible(view, this.ui.setupCompleted, false));
   }
 }

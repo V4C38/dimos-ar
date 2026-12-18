@@ -1,6 +1,8 @@
 import { PrimaryNeutralGradients } from "SpectaclesUIKit.lspkg/Scripts/Themes/SnapOS-2.0/Gradients/PrimaryNeutralGradients";
 import { RoundedRectangle } from "SpectaclesUIKit.lspkg/Scripts/Visuals/RoundedRectangle/RoundedRectangle";
-import { CONTROL_PANEL_LAYOUT, CONTROL_PANEL_TYPE, type StatusTone } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/ControlPanelPresentation";
+import { CONTROL_PANEL_LAYOUT, CONTROL_PANEL_SCALE, CONTROL_PANEL_TYPE, type StatusTone } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/ControlPanelPresentation";
+import type { AgentLabel } from "DimOSARClient.lspkg/Scripts/DimOSARClient/agent/AgentDraftSession";
+import { ROBOT_LABEL_STYLE } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/WorldPresentation";
 // ================================================================
 /**
  * UIKit — merged constants, primitives, scene-lookup helpers, and
@@ -13,7 +15,7 @@ import { RectangleButton } from "SpectaclesUIKit.lspkg/Scripts/Components/Button
 import { RoundButton } from "SpectaclesUIKit.lspkg/Scripts/Components/Button/RoundButton";
 import { Frame } from "SpectaclesUIKit.lspkg/Scripts/Components/Frame/Frame";
 import { TextInputField } from "SpectaclesUIKit.lspkg/Scripts/Components/TextInputField/TextInputField";
-import { SnapOS2Styles } from "SpectaclesUIKit.lspkg/Scripts/Themes/SnapOS-2.0/SnapOS2";
+import { SnapOS2, SnapOS2Styles } from "SpectaclesUIKit.lspkg/Scripts/Themes/SnapOS-2.0/SnapOS2";
 import { RoundedRectangleVisual } from "SpectaclesUIKit.lspkg/Scripts/Visuals/RoundedRectangle/RoundedRectangleVisual";
 
 
@@ -83,17 +85,20 @@ function assignButtonStyle(btn: any, style: string): void {
   (btn as StyleableButton)._style = style;
 }
 
-export function setButtonStyle(btn: ButtonComponent | null, style: string): void {
+export function setButtonStyle(btn: ButtonComponent | null, style: string, fixed = false): void {
   if (!btn) return;
-  if (btn.style !== style) {
+  if (btn.style !== style || (fixed && btn.visual?.defaultShouldPosition)) {
     const previous = btn.visual as RoundedRectangleVisual | undefined;
     assignButtonStyle(btn, style);
     if (previous) {
       const pass = previous.renderMeshVisual.mainPass;
       const depthTest = pass.depthTest, depthWrite = pass.depthWrite;
+      // Fixed controls retain Snap's colours without moving the button or its collider.
+      const theme = fixed ? SnapOS2.styles[btn.typeString][style] : null;
       const visual = new RoundedRectangleVisual({
         sceneObject: btn.getSceneObject(),
-        style: { visualElementType: btn.typeString, style },
+        style: theme ? { ...theme, default: { ...theme.default, shouldPosition: false } }
+          : { visualElementType: btn.typeString, style },
         transparent: style === SnapOS2Styles.Ghost,
       });
       visual.cornerRadius = previous.cornerRadius;
@@ -108,8 +113,8 @@ export function setButtonStyle(btn: ButtonComponent | null, style: string): void
 }
 
 /** Presentation follows the model; these are ordinary buttons, not SUK toggles. */
-export function setButtonSelected(btn: ButtonComponent, selected: boolean): void {
-  setButtonStyle(btn, selected ? SnapOS2Styles.Primary : SnapOS2Styles.Secondary);
+export function setButtonSelected(btn: ButtonComponent, selected: boolean, fixed = false): void {
+  setButtonStyle(btn, selected ? SnapOS2Styles.Primary : SnapOS2Styles.Secondary, fixed);
 }
 
 export function setButtonEnabled(btn: RectangleButton | RoundButton | CapsuleButton | null, enabled: boolean): void {
@@ -355,4 +360,23 @@ export function createRobotLabelText(parent: SceneObject, name: string, emM: num
   text.sizeToFit = false; text.lineSpacing = (2478 / 2048) * 0.8216;
   text.verticalAlignment = VerticalAlignment.Top; text.depthTest = true; text.setRenderOrder(order);
   return text;
+}
+
+export function createRobotAgentLabel(parent: SceneObject, detail: Text): (label: AgentLabel | null) => void {
+  const style = ROBOT_LABEL_STYLE;
+  const text = createRobotLabelText(parent, "RobotAgentStatus", style.agent.emM, 0,
+    style.agent.yM, style.agent.widthM, false, COLOR_WHITE, 22);
+  const object = text.getSceneObject();
+  const detailTransform = detail.getSceneObject().getTransform();
+  object.enabled = false;
+  let previous: AgentLabel | null = null;
+  return label => {
+    if (previous === label) return;
+    if (!!previous !== !!label) {
+      detailTransform.setLocalPosition(new vec3(0, (label ? style.detail.agentYM : style.detail.yM) * 100, 0.1));
+    }
+    previous = label;
+    text.text = label ?? "";
+    object.enabled = !!label;
+  };
 }

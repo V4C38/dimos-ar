@@ -6,14 +6,44 @@ import type { BaseSighting, Pose, RobotDescription, ReadonlyFacts, Vec3, Quat } 
 /** The single robot selection owner. Views receive facts; hover never changes selection. */
 export class RobotSelection {
   private selected = false;
+  private intent = false;
+  private session: ARModuleSessionState["hello"] = null;
+  private mode: "manual" | "agent" | null = null;
   private eligible = false;
   private readonly listeners = new Set<(selected: boolean) => void>();
 
   isSelected(): boolean { return this.selected; }
   snapshot(): Readonly<{ selected: boolean; eligible: boolean }> { return { selected: this.selected, eligible: this.eligible }; }
-  setEligible(eligible: boolean): void { this.eligible = eligible; if (!eligible) this.clear(); }
+  sync(view: ARModuleSessionState, eligible: boolean): void {
+    const hello = view.hello;
+    const mode = view.interactionPending ? undefined : view.interaction?.mode;
+    if (view.connection === "ready" && hello) {
+      if (this.session?.client_id !== hello.client_id ||
+          this.session?.robot.display_name !== hello.robot.display_name ||
+          this.session?.server_info?.robot_ip !== hello.server_info?.robot_ip) {
+        this.clear();
+        this.mode = null;
+      }
+      this.session = hello;
+      if (mode) {
+        if (mode !== (this.mode ?? "manual")) this.clear();
+        this.mode = mode;
+      }
+    }
+    // A resumed socket needs a current shared mode before hands-free capture can resume.
+    this.eligible = eligible && view.connection === "ready" && !!hello && (!!mode || !this.mode);
+    this.publish();
+  }
+  setEligible(eligible: boolean): void {
+    this.eligible = eligible;
+    if (!eligible) this.clear();
+  }
   setSelected(selected: boolean): void {
-    const next = selected && this.eligible;
+    this.intent = selected && this.eligible;
+    this.publish();
+  }
+  private publish(): void {
+    const next = this.intent && this.eligible;
     if (next === this.selected) return;
     this.selected = next;
     for (const listener of this.listeners) listener(next);

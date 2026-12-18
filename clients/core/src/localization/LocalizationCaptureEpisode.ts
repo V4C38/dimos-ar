@@ -28,6 +28,9 @@ export interface LocalizationCaptureState {
   lastError: string | null;
   /** Null means no automatic retry is scheduled. */
   retryInS?: number | null;
+  elapsedS?: number;
+  /** Remaining admission wait reported by the server for the completed capture. */
+  serverRetryInS?: number;
   purpose?: LocalizationObservationsRequest["purpose"];
   capturedCount?: number;
   observationCount?: number;
@@ -57,10 +60,11 @@ type CaptureRequest = { message: LocalizationObservationsRequest; gateDeadline: 
 type CaptureEpisode =
   | { phase: "idle"; request: CaptureRequest | null; retryAt: number | null }
   | { phase: "waiting_for_geometric_gate"; request: CaptureRequest }
-  | { phase: "waiting_for_retry"; request: CaptureRequest; retryAt: number }
+  | { phase: "waiting_for_retry"; request: CaptureRequest; retryAt: number; startedAt: number }
+  | { phase: "waiting_for_retry"; request: null; retryAt: number | null; startedAt: number }
   | { phase: "capturing"; request: CaptureRequest; observations: LocalizationObservation[]; nextAt: number; retriedFrame: boolean }
   | { phase: "awaiting_result"; request: CaptureRequest; capturedCount: number }
-  | { phase: "failed"; request: CaptureRequest | null; failure: CaptureFailure; retryAt: number | null };
+  | { phase: "failed"; request: CaptureRequest | null; failure: CaptureFailure; retryAt: number | null; startedAt: number };
 
 /** Camera hardware and async generations have one lifecycle independent of episode phases. */
 class CameraCaptureWork {
@@ -181,12 +185,18 @@ export class LocalizationCaptureEpisode {
 
   view(): LocalizationCaptureState {
     const episode = this.episode;
+    const now = this.clock.now();
+    const startedAt = episode.phase === "awaiting_result" ? this.sentAt
+      : episode.phase === "waiting_for_retry" || episode.phase === "failed" ? episode.startedAt : null;
     return {
       phase: episode.phase,
+      ...(startedAt === null ? {} : { elapsedS: Math.max(0, now - startedAt) }),
+      ...(episode.phase === "waiting_for_retry" && episode.request === null && episode.retryAt !== null && now < episode.retryAt
+        ? { serverRetryInS: episode.retryAt - now } : {}),
       purpose: this.request?.purpose,
       lastError: episode.phase === "failed" ? episode.failure.message : null,
       retryInS: episode.phase === "failed" && episode.retryAt !== null
-        ? Math.max(0, episode.retryAt - this.clock.now()) : null,
+        ? Math.max(0, episode.retryAt - now) : null,
       capturedCount: episode.phase === "capturing" ? episode.observations.length
         : episode.phase === "awaiting_result" ? episode.capturedCount : 0,
       observationCount: this.request?.observation_count ?? 0,
@@ -203,6 +213,13 @@ export class LocalizationCaptureEpisode {
   reset(): void {
     this.captureEnabled = false;
     this.resetIdle();
+  }
+
+  /** Resume reporting after setup restores the existing tracking origin. */
+  resumeTracking(): void {
+    this.resetIdle();
+    this.captureEnabled = true;
+    this.publishTracking(true);
   }
 
   /** Call only for an actual native world-tracking reference change. */
@@ -226,7 +243,8 @@ export class LocalizationCaptureEpisode {
     this.trackingReporter.pause();
     this.suspended = true;
     this.camera.retire(true);
-    if (this.episode.phase === "awaiting_result" || this.episode.phase === "failed") return;
+    if (this.episode.phase === "awaiting_result" || this.episode.phase === "failed" ||
+        (this.episode.phase === "waiting_for_retry" && this.episode.request === null)) return;
     const retryAt = this.episode.phase === "waiting_for_retry" ? this.episode.retryAt : null;
     this.episode = { phase: "idle", request: this.episode.request, retryAt };
   }
@@ -259,6 +277,7 @@ export class LocalizationCaptureEpisode {
     if (!["idle", "failed", "waiting_for_retry"].includes(this.episode.phase)) {
       throw new Error("localization capture already active");
     }
+    if (this.episode.phase === "waiting_for_retry" && this.episode.request === null) this.resetIdle();
     this.runtimeMisses = 0;
     // Explicit realignment bypasses only the local geometry hint for one bounded batch.
     this.recoveryRequestedUntil = this.clientTrackingOriginStore.hasTrackingOrigin
@@ -282,7 +301,7 @@ export class LocalizationCaptureEpisode {
     }
     const episode = this.episode;
     if (episode.phase === "waiting_for_retry") {
-      if (now >= episode.retryAt) this.onRequest(episode.request.message);
+      if (episode.request !== null && now >= episode.retryAt) this.onRequest(episode.request.message);
       return;
     }
     if (episode.phase === "waiting_for_geometric_gate") {
@@ -344,7 +363,9 @@ export class LocalizationCaptureEpisode {
     // Preferred capture must honor its server-owned fallback window even on manual correction.
     this.recoveryUntil = request.capture_policy === "robot_los_required" ? this.recoveryRequestedUntil : null;
     this.recoveryRequestedUntil = null;
-    let retryAt = this.episode.phase === "waiting_for_retry" || this.episode.phase === "idle" ? this.episode.retryAt : null;
+    let retryAt = this.episode.phase === "idle" ||
+      (this.episode.phase === "waiting_for_retry" && this.episode.request !== null) ? this.episode.retryAt : null;
+    const retryStartedAt = this.episode.phase === "waiting_for_retry" ? this.episode.startedAt : this.clock.now();
     if (this.episode.phase === "awaiting_result" && !request.episode_id) retryAt = this.runtimeRetryDeadline();
     if (request.episode_id) {
       retryAt = null;
@@ -363,7 +384,7 @@ export class LocalizationCaptureEpisode {
     this.batchStartedAt = this.clock.now();
     this.sentAt = null;
     if (retryAt !== null && this.clock.now() < retryAt) {
-      this.episode = { phase: "waiting_for_retry", request: captureRequest, retryAt };
+      this.episode = { phase: "waiting_for_retry", request: captureRequest, retryAt, startedAt: retryStartedAt };
       this.camera.stop();
       return;
     }
@@ -387,11 +408,19 @@ export class LocalizationCaptureEpisode {
       return;
     }
     if (message.type === "localization_context") {
+      if (message.reset && this.episode.phase === "waiting_for_retry" && this.episode.request === null) this.resetIdle();
       this.publishTracking(true);
       return;
     }
     if (message.type === "localization_status") {
-      if (message.episode_id && message.episode_id === this.request?.episode_id) this.resetIdle(message.status === "succeeded");
+      if (!message.episode_id || message.episode_id !== this.request?.episode_id) return;
+      const succeeded = message.status === "succeeded";
+      this.resetIdle(succeeded);
+      if (!succeeded && this.captureEnabled) {
+        const now = this.clock.now();
+        this.episode = { phase: "waiting_for_retry", request: null, startedAt: now,
+          retryAt: message.retry_after_s === undefined ? null : now + message.retry_after_s };
+      }
       return;
     }
     if (message.type !== "localization_result") return;
@@ -528,9 +557,11 @@ export class LocalizationCaptureEpisode {
     const runtimeRetryAt = kind === "result_timeout" ? this.runtimeRetryDeadline() : null;
     this.session.cancelLocalizationSubmission();
     this.camera.retire();
+    const now = this.clock.now();
     this.episode = {
       phase: "failed", request: this.episode.request, failure: { kind, message: reason },
-      retryAt: Math.max(this.clock.now() + this.retryBackoffS, runtimeRetryAt ?? -Infinity),
+      startedAt: now,
+      retryAt: Math.max(now + this.retryBackoffS, runtimeRetryAt ?? -Infinity),
     };
     this.trace("failed", reason);
   }

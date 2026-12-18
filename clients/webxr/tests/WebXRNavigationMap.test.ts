@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import * as THREE from "three";
 import type { NavigationMapSnapshot } from "@dimos-ar-client/ClientContracts";
-import { clipNavigationMapSegment, navigationMapContains, panNavigationMap } from "@dimos-ar-client/navigation/NavigationMapProjection";
+import { clipNavigationMapSegment, navigationMapContains } from "@dimos-ar-client/navigation/NavigationMapProjection";
 import { WebXRNavigationMap } from "../src/navigation/WebXRNavigationMap";
 import { closestPoint } from "../src/input/WebXRInteraction";
 
@@ -9,7 +9,7 @@ const snapshot: NavigationMapSnapshot = {
   subscription_id: "map-1", sequence: 1, snapshot_sequence: 1, odom_reference_id: "recording", source_generation: 0,
   shared_frame_id: "shared", map_odom_rotation: [0, 0, 0, 1],
   origin: [-6, -6], width: 12, height: 12, resolution: 1,
-  cells: { length: 144, costAt: () => -1, copyDisplayBytes: destination => { destination.fill(0); } }, heights: [], robot: [0, 0, 0], target: [2, 2], route: [[0, 0, 2, 2]],
+  cells: { length: 144, costAt: () => -1, copyDisplayBytes: destination => { destination.fill(0); } }, heights: [], robot: [0, 0, 0], target: [2, 2, -0.7], route: [[0, 0, 2, 2]],
 };
 
 function fixture(motion = true) {
@@ -17,7 +17,7 @@ function fixture(motion = true) {
   const setViewport = vi.fn(), cancelPending = vi.fn();
   const map = new WebXRNavigationMap({ view: () => snapshot, robotDescription: () => ({ body_bounds_m: [0.6, 0.3, 0.4], base_height_m: 0.2 }), submit, setViewport,
     cancelPending, error: vi.fn() });
-  map.update(true, true, motion, new THREE.Vector3(), 0, 1, 0.2);
+  map.update(true, motion, new THREE.Vector3(), 0, 1, 0.2);
   expect(map.object.getObjectByName("Cancel route")).toBeUndefined();
   const face = map.object.getObjectByName("Navigation map face")!;
   const sphere = map.object.getObjectByName("Navigation map robot sphere")!;
@@ -39,7 +39,24 @@ describe("navigation map geometry", () => {
     expect(colors.getW(0)).toBe(0);
     expect(colors.getW(colors.count - 1)).toBeCloseTo(0);
     expect(Math.max(...Array.from({ length: colors.count }, (_, i) => colors.getW(i)))).toBe(1);
-    expect(Math.hypot(positions.getX(0) - positions.getX(1), positions.getY(0) - positions.getY(1))).toBeCloseTo(0.0015);
+    expect(Math.hypot(positions.getX(0) - positions.getX(1), positions.getY(0) - positions.getY(1))).toBeCloseTo(0.0018, 6);
+    map.dispose();
+  });
+
+  it("draws solid target and heading arrows above the route", () => {
+    const { map } = fixture();
+    const route = (map as any).route as THREE.Mesh;
+    for (const name of ["Navigation map target", "Navigation map heading"]) {
+      const arrow = map.object.getObjectByName(name) as THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>;
+      expect(arrow.visible).toBe(true);
+      expect(arrow.position.z).toBeGreaterThan(route.geometry.getAttribute("position").getZ(0));
+      if (name === "Navigation map target") {
+        expect(arrow.rotation.z).toBeCloseTo(-0.7);
+        expect(arrow.position.z).toBeLessThan(0.006);
+      }
+      expect(arrow.geometry.index?.count).toBe(15);
+      expect(arrow.material.depthWrite).toBe(true);
+    }
     map.dispose();
   });
 
@@ -93,11 +110,11 @@ describe("navigation map geometry", () => {
     const bounds = map.object.getObjectByName("Navigation map robot bounds")!;
     expect(debug.visible).toBe(false);
     map.setDebug(true);
-    map.update(true, true, true, new THREE.Vector3(), 0, 2, 0.01);
+    map.update(true, true, new THREE.Vector3(), 0, 2, 0.01);
     expect(debug.visible).toBe(true);
     expect(bounds.scale.toArray()).toEqual([0.6, 0.3, 0.4]);
     map.setDebug(false);
-    map.update(true, true, true, new THREE.Vector3(), 0, 3, 0.01);
+    map.update(true, true, new THREE.Vector3(), 0, 3, 0.01);
     expect(debug.visible).toBe(false);
     map.dispose();
   });
@@ -110,7 +127,6 @@ describe("navigation map geometry", () => {
   it("clips route segments to the disc and keeps the grabbed map coordinate under the pointer", () => {
     expect(clipNavigationMapSegment([-9, 0], [9, 0], 4)).toEqual([-4, 0, 4, 0]);
     expect(clipNavigationMapSegment([-5, 7], [6, 7], 4)).toBeNull();
-    expect(panNavigationMap([5, 4], [1, 2], [2, 2], 3)).toEqual([2, 4]);
   });
 
   it("computes a near-hand hit against the circular edge instead of its bounding box", () => {
@@ -122,18 +138,19 @@ describe("navigation map geometry", () => {
 });
 
 describe("navigation map gestures", () => {
-  it("reopens following the robot after the viewport has been panned", () => {
+  it("restores a panned viewport when reopened", () => {
     const f = fixture();
     const start = f.at(0, 0), end = f.at(0.05, 0);
     expect(f.map.begin(f.face, start.ray, start.point, 0)).toBe(true);
     f.map.hold(end.ray, 200);
     f.map.abort();
-    const update = (open: boolean, t: number) => f.map.update(open, true, true, new THREE.Vector3(), 0, t, 0.2);
+    const update = (open: boolean, t: number) => f.map.update(open, true, new THREE.Vector3(), 0, t, 0.2);
     update(true, 300);
     expect(f.setViewport).toHaveBeenLastCalledWith({ center: [expect.any(Number), 0], radiusM: 4 });
+    const previous = f.setViewport.mock.lastCall![0];
     update(false, 400);
     update(true, 500);
-    expect(f.setViewport).toHaveBeenLastCalledWith({ radiusM: 4 });
+    expect(f.setViewport).toHaveBeenLastCalledWith(previous);
     f.map.dispose();
   });
 
@@ -212,8 +229,8 @@ describe("navigation map gestures", () => {
     const data = (f.map as any).mapData as THREE.Group;
     const scale = () => {
       expect(f.map.begin(f.face, left.ray, left.point, 0)).toBe(true);
-      expect(f.map.beginScale(left.ray, right.ray)).toBe(true);
-      f.map.holdScale(left.ray, turned.ray);
+      expect(f.map.beginScale(left.ray, right.ray, f.face)).toBe(true);
+      f.map.holdScale(left.ray, turned.ray, 1 / 60);
       f.map.abort();
     };
     scale();
@@ -234,8 +251,10 @@ describe("navigation map gestures", () => {
     const f = fixture();
     const left = f.at(-0.03, 0), right = f.at(0.03, 0), farther = f.at(0.09, 0);
     expect(f.map.begin(f.face, left.ray, left.point, 0)).toBe(true);
-    expect(f.map.beginScale(left.ray, right.ray)).toBe(true);
-    f.map.holdScale(left.ray, farther.ray);
+    expect(f.map.beginScale(left.ray, right.ray, f.face)).toBe(true);
+    f.map.holdScale(left.ray, farther.ray, 1 / 60);
+    expect(f.map.viewport.radiusM).toBeGreaterThan(2);
+    for (let i = 0; i < 40; i++) f.map.holdScale(left.ray, farther.ray, 1 / 60);
     expect((f.map as any).mapRadius).toBeCloseTo(2);
     f.map.endScale();
     f.map.complete(left.ray, 100);
@@ -272,7 +291,7 @@ describe("navigation map gestures", () => {
     f.map.hold(next.ray);
     f.map.complete(next.ray, 140);
     f.map.abort();
-    f.map.update(true, true, false, new THREE.Vector3(), 0, 250, 0.016);
+    f.map.update(true, false, new THREE.Vector3(), 0, 250, 0.016);
     expect(f.setViewport).toHaveBeenLastCalledWith({ center: [expect.any(Number), 0], radiusM: 4 });
     const pin = f.map.object.getObjectByName("Follow robot")!;
     const point = pin.getWorldPosition(new THREE.Vector3());
@@ -283,4 +302,104 @@ describe("navigation map gestures", () => {
     expect(f.submit).not.toHaveBeenCalled();
     f.map.dispose();
   });
+});
+
+it("keeps the empty map open offline and resubscribes when connectivity returns", () => {
+  const { map, setViewport, sphere } = fixture();
+  map.update(true, false, new THREE.Vector3(), 0, 2, 0.2, false);
+  expect(map.object.visible).toBe(true);
+  expect(sphere.visible).toBe(false);
+  expect(setViewport).toHaveBeenLastCalledWith(null);
+  map.update(true, true, new THREE.Vector3(), 0, 3, 0.2, true);
+  expect(setViewport).toHaveBeenLastCalledWith(expect.objectContaining({ radiusM: 4 }));
+  expect(sphere.visible).toBe(true);
+  map.dispose();
+});
+
+it("shrinks immediately after dragging a side handle beyond maximum size", () => {
+  const { map, at, submit } = fixture();
+  const handle = map.object.getObjectByName("Navigation map resize right")!;
+  const start = at(0.12, 0);
+  expect(map.begin(handle, start.ray, start.point, 0)).toBe(true);
+  for (let i = 1; i <= 10; i++) map.hold(at(0.45, 0).ray, i * 100);
+  expect(map.physicalRadius).toBeCloseTo(0.21);
+  map.hold(at(0.43, 0.2).ray, 1100);
+  expect(map.physicalRadius).toBeLessThan(0.2);
+  map.complete(at(0.43, 0.2).ray, 1200);
+  expect(submit).not.toHaveBeenCalled();
+  map.dispose();
+});
+
+it("uses the enlarged toggle surfaces for compass and follow", () => {
+  const { map } = fixture();
+  map.updateHover([]);
+  for (const name of ["Compass orientation", "Follow robot"]) {
+    const control = map.object.getObjectByName(name) as THREE.Mesh<THREE.CircleGeometry, THREE.ShaderMaterial>;
+    expect(control.geometry.parameters.radius * 2).toBeCloseTo(0.027 * 1.3, 5);
+    expect(control.material.uniforms.uTint.value.getHex()).toBe(0xffcc00);
+  }
+  map.dispose();
+});
+
+it("moves immediately and keeps resizing when either rim grip is released", () => {
+  const { map, at, submit } = fixture();
+  const handle = map.object.getObjectByName("Navigation map resize right")!;
+  const right = at(.12, 0), left = at(-.12, 0);
+  expect(map.begin(handle, right.ray, right.point, 0)).toBe(true);
+  map.hold(at(.124, 0).ray, 16);
+  expect(map.physicalRadius).toBeCloseTo(.114, 6);
+  const initial = map.physicalRadius;
+  expect(map.beginScale(at(.124, 0).ray, left.ray, map.object.getObjectByName("Navigation map resize")!)).toBe(true);
+  map.holdScale(at(.14, 0).ray, at(-.14, 0).ray, 1 / 60);
+  expect(map.physicalRadius).toBeCloseTo(initial + .018, 6);
+  const before = map.physicalRadius;
+  map.endScale(at(-.14, 0).ray);
+  map.hold(at(-.14, 0).ray, 48);
+  expect(map.physicalRadius).toBeCloseTo(before, 6);
+  map.hold(at(-.13, 0).ray, 64);
+  expect(map.physicalRadius).toBeLessThan(before);
+  expect(map.mapRadius).toBe(4);
+  map.complete(left.ray, 80);
+  expect(submit).not.toHaveBeenCalled();
+  map.dispose();
+});
+
+it("keeps a direct rim grip below the surface and reverses at maximum on the next sample", () => {
+  const { map, at, submit } = fixture();
+  const handle = map.object.getObjectByName("Navigation map resize right")!;
+  const start = at(.12, 0);
+  expect(map.begin(handle, start.ray, start.point, 0)).toBe(true);
+  const move = (x: number) => map.hold(map.directRay(at(x, 0).point.add(new THREE.Vector3(0, -.03, 0)))!, 0);
+  move(.25);
+  expect(map.physicalRadius).toBeCloseTo(.21);
+  move(.23);
+  expect(map.physicalRadius).toBeCloseTo(.19);
+  map.complete(start.ray, 10);
+  expect(submit).not.toHaveBeenCalled();
+  map.dispose();
+});
+
+it("keeps both map buttons stationary through hover, press and release", () => {
+  const { map } = fixture();
+  for (const name of ["Compass orientation", "Follow robot"]) {
+    const button = map.object.getObjectByName(name)!;
+    const position = button.getWorldPosition(new THREE.Vector3());
+    map.updateHover([button]);
+    expect(button.getWorldPosition(new THREE.Vector3())).toEqual(position);
+    expect(map.activateControl(button, 1)).toBe(true);
+    map.updateHover([]);
+    expect(button.getWorldPosition(new THREE.Vector3())).toEqual(position);
+  }
+  map.dispose();
+});
+
+it("does not turn a mixed two-hand gesture into a face tap", () => {
+  const { map, at, face, submit } = fixture();
+  const left = at(-.03, 0), right = at(.11, 0);
+  const handle = map.object.getObjectByName("Navigation map resize right")!;
+  expect(map.begin(face, left.ray, left.point, 0)).toBe(true);
+  expect(map.beginScale(left.ray, right.ray, handle)).toBe(false);
+  map.complete(left.ray, 100);
+  expect(submit).not.toHaveBeenCalled();
+  map.dispose();
 });

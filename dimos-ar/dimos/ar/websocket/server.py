@@ -27,6 +27,7 @@ from dimos.ar.robot.capabilities import CapabilityName
 from dimos.ar.timing_diagnostics import LatencyHistogram, TimingSummary
 from dimos.ar.websocket.bulk import (
     BULK_BYTES_PER_SECOND,
+    CHUNK_BYTES,
     MAX_BULK_RECORD_BYTES,
     BulkAssetStore,
     BulkPeer,
@@ -55,12 +56,16 @@ from dimos.ar.websocket.protocol import (
     decode_inbound,
     decode_localization_observations,
     decode_navigation_map_grid_ack,
+    decode_reply_audio_request_id,
+    encode_agent_message,
     encode_hello,
+    encode_speech_result,
     encode_text,
 )
 from dimos.ar.websocket.send_queue import ClientSendQueue, peek_frame_type
 from dimos.ar.websocket.server_discovery import IpRelayPublisher, lan_ip
-from dimos.ar.websocket.speech import LocalSpeechTranscriber, validate_recording
+from dimos.ar.websocket.speech import SpeechStream, availability_error
+from dimos.ar.websocket.voice import ReplyVoice
 from dimos.core.global_config import global_config
 from dimos.utils.logging_config import setup_logger
 
@@ -98,7 +103,6 @@ MAX_CONTROL_CLIENTS = 16
 class ControlBudgetError(ValueError):
     pass
 
-
 def _handshake_noise_filter(record: logging.LogRecord) -> bool:
     msg = record.getMessage()
     return not ("opening handshake failed" in msg or "did not receive a valid HTTP request" in msg)
@@ -110,7 +114,6 @@ def split_inbound_text_lines(message: str) -> list[str]:
 
 def _new_client_id() -> str:
     return secrets.token_hex(16)
-
 
 @dataclass
 class ControlConnection:
@@ -154,7 +157,6 @@ class HandshakeAdmission:
     connection: ControlConnection
     resume_handle: asyncio.TimerHandle | None
     completed: bool = False
-
 
 class WebSocketServer:
     """Accepts AR client connections and dispatches inbound protocol frames."""
@@ -223,11 +225,12 @@ class WebSocketServer:
         self._bulk_budget = TokenBucket(BULK_BYTES_PER_SECOND, MAX_BULK_RECORD_BYTES)
         self._encoder = BoundedWorker("ar-bulk-encode")
         self._hello_worker = BoundedWorker("ar-hello", parallelism=2)
-        self._speech = LocalSpeechTranscriber()
-        self._speech_tasks: dict[str, tuple[str, asyncio.Task[None], ControlConnection]] = {}
+        self._voice = ReplyVoice()
+        self._voice_revision = 0
+        self._speech_tasks: dict[BulkPeer, asyncio.Task[None]] = {}
         self._pending_handshakes = 0
         self._bridge_lock = threading.Lock()
-        self._bridge_fifo: deque[tuple[ws_server.ServerConnection | None, str]] = deque()
+        self._bridge_fifo: deque[tuple[ws_server.ServerConnection | None, str, str | None]] = deque()
         self._bridge_fifo_bytes = 0
         self._bridge_fifo_counts: dict[ws_server.ServerConnection | None, int] = {}
         self._bridge_latest: OrderedDict[tuple[ws_server.ServerConnection | None, str], str] = (
@@ -378,7 +381,7 @@ class WebSocketServer:
             ws_logger.removeFilter(_handshake_noise_filter)
             monitor.cancel()
             tasks = tuple(self._bulk_preparations)
-            tasks += tuple(task for _, task, _ in self._speech_tasks.values())
+            tasks += tuple(self._speech_tasks.values())
             if self._bridge_task is not None:
                 tasks += (self._bridge_task,)
             for task in tasks:
@@ -386,7 +389,7 @@ class WebSocketServer:
             await asyncio.gather(monitor, *tasks, return_exceptions=True)
             self._encoder.close()
             self._hello_worker.close()
-            self._speech.close()
+            await self._voice.close()
 
     async def _monitor_loop(self) -> None:
         histogram = LatencyHistogram()
@@ -501,13 +504,8 @@ class WebSocketServer:
                         break
                 except Exception:
                     logger.exception("Unhandled inbound WebSocket handler error")
-        except websockets.ConnectionClosed as exc:
-            logger.info(
-                "AR client disconnected",
-                remote=str(remote),
-                client_id=client_id,
-                code=exc.rcvd.code if exc.rcvd is not None else None,
-            )
+        except websockets.ConnectionClosed:
+            pass
         except (TypeError, ValueError, OverflowError, RecursionError) as exc:
             logger.warning("Invalid WebSocket handshake", error=str(exc))
             await websocket.close(1008, "Invalid hello_request")
@@ -517,6 +515,13 @@ class WebSocketServer:
         finally:
             if handshake_pending:
                 self._pending_handshakes -= 1
+            if registered:
+                logger.info(
+                    "AR client disconnected",
+                    remote=str(remote),
+                    client_id=client_id,
+                    code=getattr(websocket, "close_code", None),
+                )
             owns_session = connection is not None and self._connection(client_id) is connection
             peer = self._detach_session(websocket, client_id)
             queued = connection.sender if connection is not None else None
@@ -561,8 +566,12 @@ class WebSocketServer:
         connection.bulk_token = ""
         connection.capture_id = None
         peer, connection.bulk_peer = connection.bulk_peer, None
-        if peer is not None and peer.task is not None:
-            peer.task.cancel()
+        if peer is not None:
+            speech_task = self._speech_tasks.get(peer)
+            if speech_task is not None:
+                speech_task.cancel()
+            if peer.task is not None:
+                peer.task.cancel()
         return peer
 
     def _end_session(
@@ -708,7 +717,7 @@ class WebSocketServer:
             admission = HandshakeAdmission(session, connection, resume_handle)
             self._admissions[websocket] = admission
             req = getattr(websocket, "request", None)
-            speech_error = (self._speech.availability_error()
+            speech_error = (availability_error()
                             if body.capabilities[CapabilityName.AGENT].available else None)
             hello = Hello(
                 client_id=client_id,
@@ -716,7 +725,6 @@ class WebSocketServer:
                 robot=body.robot,
                 capabilities=body.capabilities,
                 navigation_inputs=body.navigation_inputs,
-                nav_goal_preview=body.nav_goal_preview,
                 nav_map=body.nav_map,
                 server_info=body.server_info,
                 source=body.source,
@@ -755,45 +763,16 @@ class WebSocketServer:
             if admission is None or not admission.completed:
                 self._admissions.pop(websocket, None)
 
-    def _start_transcription(
-        self, client_id: str, connection: ControlConnection, request_id: str, recording: bytes
-    ) -> None:
-        async def transcribe() -> None:
-            payload: dict[str, Any] = {
-                "type": "speech_transcription_result", "request_id": request_id,
-            }
-
-            def progress(status: str) -> None:
-                current = self._speech_tasks.get(client_id)
-                if (current is not None and current[1] is task
-                        and self._connection(client_id) is connection):
-                    self.schedule_send_to(connection.websocket, encode_text({
-                        **payload, "status": status,
-                    }))
-
-            try:
-                payload.update(
-                    status="completed", text=await self._speech.transcribe(recording, progress)
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - optional STT failures return a bounded rejection
-                logger.warning("AR dictation failed", error=type(exc).__name__)
-                payload.update(status="rejected", message=str(exc)[:512] or "Try recording again.")
-            finally:
-                current = self._speech_tasks.get(client_id)
-                if current is not None and current[1] is asyncio.current_task():
-                    del self._speech_tasks[client_id]
-            if self._connection(client_id) is connection:
-                self.schedule_send_to(connection.websocket, encode_text(payload))
-
-        task = asyncio.create_task(transcribe())
-        self._speech_tasks[client_id] = (request_id, task, connection)
-
     async def _handle_bulk(self, websocket: ws_server.ServerConnection) -> None:
         client_id: str | None = None
         peer: BulkPeer | None = None
         connection: ControlConnection | None = None
+        voice_task: asyncio.Task[None] | None = None
+        voice_request_id: int | None = None
+        speech: SpeechStream | None = None
+        speech_id: str | None = None
+        speech_marker: object | None = None
+        speech_ready = False
         try:
             async with asyncio.timeout(HELLO_TIMEOUT_S):
                 raw = await websocket.recv()
@@ -802,7 +781,8 @@ class WebSocketServer:
                 hello = json.loads(raw)
                 if not isinstance(hello, dict):
                     raise TypeError("bulk handshake must be an object")
-                client_id = hello.get("client_id")
+                supplied_id = hello.get("client_id")
+                client_id = supplied_id if isinstance(supplied_id, str) else None
                 token = hello.get("token")
                 if isinstance(client_id, str) and isinstance(token, str):
                     candidate = self._bulk_connection(client_id)
@@ -821,7 +801,6 @@ class WebSocketServer:
                     or not isinstance(token, str)
                     or connection is None
                     or not secrets.compare_digest(connection.bulk_token, token)
-                    or connection.bulk_peer is not None
                 ):
                     raise ValueError("bulk session is not attached to a live control session")
                 identity = client_id
@@ -835,7 +814,18 @@ class WebSocketServer:
                         for item in self._active_connections()
                     ),
                 )
+                previous = connection.bulk_peer
+                peer.reader = asyncio.current_task()
                 connection.bulk_peer = peer
+                if previous is not None:
+                    if previous.task is not None:
+                        previous.task.cancel()
+                    if previous.reader is not None:
+                        previous.reader.cancel()
+                    close = asyncio.create_task(previous.websocket.close(1000, "bulk peer replaced"))
+                    self._closing_tasks.add(close)
+                    close.add_done_callback(self._closing_tasks.discard)
+                    logger.debug("AR bulk peer replaced", client_id=identity)
                 await websocket.send(
                     json.dumps(
                         {"type": "bulk_hello", "protocol_version": 2, "epoch": self.bulk.epoch}
@@ -845,14 +835,36 @@ class WebSocketServer:
                 peer.task = asyncio.create_task(peer.run())
 
                 def sender_done(task: asyncio.Task[None]) -> None:
-                    if not task.cancelled() and task.exception() is not None:
+                    if not task.cancelled() and (error := task.exception()) is not None:
+                        logger.debug("AR bulk sender failed", client_id=identity,
+                                     error_type=type(error).__name__)
                         close = asyncio.create_task(websocket.close(1011, "bulk sender failed"))
                         self._closing_tasks.add(close)
                         close.add_done_callback(self._closing_tasks.discard)
 
                 peer.task.add_done_callback(sender_done)
+
+            def speech_emitter(request_id: str, marker: object) -> Callable[[str, str], None]:
+                def emit(status: str, text: str) -> None:
+                    nonlocal speech_ready
+                    if (
+                        speech_marker is not marker
+                        or connection is None
+                        or self._connection(identity) is not connection
+                        or connection.bulk_peer is not peer
+                    ):
+                        return
+                    if status == "ready":
+                        speech_ready = True
+                    self._send_speech_status(connection, request_id, status, text)
+
+                return emit
+
+            async def send_record(value: dict[str, Any]) -> None:
+                async with asyncio.timeout(2):
+                    await websocket.send(json.dumps(value) + "\n")
+
             upload: BulkUpload | None = None
-            speech_upload: tuple[str, str] | None = None
             requests = TokenBucket(20, 40)
             while True:
                 async with asyncio.timeout(5 if upload is not None else None):
@@ -862,6 +874,14 @@ class WebSocketServer:
                 if peer.task.done():
                     peer.task.result()
                 if isinstance(raw, bytes):
+                    if raw.startswith(b"ARV1"):
+                        if not 4 < len(raw) <= CHUNK_BYTES or len(raw) % 2:
+                            raise ValueError("Invalid microphone chunk")
+                        if speech is not None and speech_ready:
+                            speech.append(raw[4:])
+                        # Audio already in flight can arrive after a terminal result.
+                        await asyncio.sleep(0)
+                        continue
                     if upload is None:
                         raise ValueError("bulk chunk without upload admission")
                     completed = upload.append(raw)
@@ -869,26 +889,34 @@ class WebSocketServer:
                     # uploads behind the optional download token bucket; yield
                     # each bounded chunk so control callbacks remain runnable.
                     await asyncio.sleep(0)
+                    if self._connection(identity) is not connection or connection.bulk_peer is not peer:
+                        break
                     if completed is not None:
-                        capture_current = speech_upload is not None or upload.capture_id == connection.capture_id
-                        if speech_upload is not None:
-                            self._start_transcription(identity, connection, speech_upload[0], completed)
-                        elif capture_current:
-                            await self._handle_binary(completed, connection.websocket, identity)
-                        await websocket.send(
-                            json.dumps(
-                                {
-                                    "type": "bulk_upload_result",
-                                    "upload_id": upload.identity,
-                                    "status": "accepted" if capture_current else "rejected",
-                                    **({} if capture_current else {"code": "capture_retired"}),
-                                }
-                            )
-                            + "\n"
-                        )
+                        error_code = None
+                        if upload.capture_id != connection.capture_id:
+                            error_code = "capture_retired"
+                        else:
+                            try:
+                                await self._handle_binary(completed, connection.websocket, identity)
+                            except (ValueError, TypeError):
+                                logger.debug("Invalid AR localization upload", client_id=identity)
+                                error_code = "invalid_localization"
+                            except Exception:
+                                logger.exception("AR localization upload failed", client_id=identity)
+                                error_code = "localization_failed"
+                        await send_record({
+                            "type": "bulk_upload_result",
+                            "upload_id": upload.identity,
+                            "status": "rejected" if error_code else "accepted",
+                            **({"code": error_code} if error_code else {}),
+                        })
                         upload = None
-                        speech_upload = None
                         peer.uploading = False
+                    elif upload.ack_chunks:
+                        await send_record({
+                            "type": "bulk_upload_ack", "upload_id": upload.identity,
+                            "received_bytes": len(upload.data),
+                        })
                     continue
                 if (
                     not isinstance(raw, str)
@@ -899,7 +927,30 @@ class WebSocketServer:
                 request = json.loads(raw)
                 if not isinstance(request, dict):
                     raise TypeError("bulk metadata must be an object")
-                if request.get("type") == "navigation_map_grid_ack":
+                if request.get("type") == "agent_audio_request":
+                    request_id = decode_reply_audio_request_id(request)
+                    text = request.get("text")
+                    if (
+                        not isinstance(text, str)
+                        or not 1 <= len(text) <= 240
+                        or not text.strip()
+                    ):
+                        raise ValueError("Invalid spoken reply request")
+                    text.encode()
+                    peer.cancel_audio()
+                    if voice_task is not None:
+                        voice_task.cancel()
+                    voice_request_id = request_id
+                    voice_task = asyncio.create_task(
+                        self._speak(peer, request_id, text, self._voice_revision)
+                    )
+                elif request.get("type") == "agent_audio_cancel":
+                    if decode_reply_audio_request_id(request) == voice_request_id:
+                        voice_request_id = None
+                        peer.cancel_audio()
+                        if voice_task is not None:
+                            voice_task.cancel()
+                elif request.get("type") == "navigation_map_grid_ack":
                     subscription_id, grid_id = decode_navigation_map_grid_ack(request)
                     peer.acknowledge_navigation_map_grid(subscription_id, grid_id)
                 elif request.get("type") == "bulk_get":
@@ -911,112 +962,157 @@ class WebSocketServer:
                         raise ValueError("invalid bulk asset reference")
                     asset = self.bulk.get(str(request.get("kind")), request)
                     if asset is None:
-                        await websocket.send(
-                            json.dumps(
-                                {
-                                    "type": "bulk_error",
-                                    "code": "asset_unavailable",
-                                    **{
-                                        field: request[field]
-                                        for field in ("kind", "epoch", "id", "revision")
-                                    },
-                                }
-                            )
-                            + "\n"
-                        )
+                        await send_record({
+                            "type": "bulk_error", "code": "asset_unavailable",
+                            **{field: request[field] for field in ("kind", "epoch", "id", "revision")},
+                        })
                     else:
                         peer.enqueue(asset)
                 elif request.get("type") == "bulk_upload_begin":
-                    if upload is not None or request.get("kind") not in {"localization", "speech"}:
+                    if upload is not None or request.get("kind") != "localization":
                         raise ValueError("only one upload may be active")
                     upload_id, total_bytes = request.get("upload_id"), request.get("total_bytes")
                     if type(upload_id) is not int or type(total_bytes) is not int:
                         raise ValueError("bulk upload requires integer bounds")
                     capture_id = request.get("capture_id")
-                    if request.get("kind") == "speech":
-                        speech_upload = validate_recording(request.get("request_id"), request.get("mime_type"), total_bytes)
-                        unavailable = self._speech.availability_error()
-                        if unavailable is not None:
-                            speech_upload = None
-                            await websocket.send(json.dumps({
-                                "type": "bulk_upload_result", "upload_id": upload_id,
-                                "status": "rejected", "code": "speech_unavailable",
-                            }) + "\n")
-                            continue
-                        if identity in self._speech_tasks or len(self._speech_tasks) >= 4:
-                            speech_upload = None
-                            await websocket.send(json.dumps({
-                                "type": "bulk_upload_result", "upload_id": upload_id,
-                                "status": "rejected", "code": "speech_busy",
-                            }) + "\n")
-                            continue
-                        # The authenticated hello inventory owns admission; a
-                        # clip cannot grant an unavailable agent capability.
-                        body = await self._hello_worker.run(lambda: self._hello_supplier(identity))
-                        if not body.capabilities[CapabilityName.AGENT].available:
-                            raise ValueError("agent dictation is unavailable")
-                        capture_id = None
-                    elif not isinstance(capture_id, str) or capture_id != connection.capture_id:
-                        await websocket.send(
-                            json.dumps(
-                                {
-                                    "type": "bulk_upload_result",
-                                    "upload_id": upload_id,
-                                    "status": "rejected",
-                                    "code": "capture_retired",
-                                }
-                            )
-                            + "\n"
-                        )
+                    if not isinstance(capture_id, str) or capture_id != connection.capture_id:
+                        await send_record({
+                            "type": "bulk_upload_result", "upload_id": upload_id,
+                            "status": "rejected", "code": "capture_retired",
+                        })
                         continue
-                    upload = BulkUpload(upload_id, total_bytes, capture_id)
+                    ack_chunks = request.get("ack_chunks", False)
+                    if type(ack_chunks) is not bool:
+                        raise ValueError("invalid bulk upload acknowledgement flag")
+                    upload = BulkUpload(upload_id, total_bytes, capture_id, ack_chunks=ack_chunks)
                     peer.uploading = True
-                    await websocket.send(
-                        json.dumps({"type": "bulk_upload_ready", "upload_id": upload.identity})
-                        + "\n"
-                    )
+                    await send_record({"type": "bulk_upload_ready", "upload_id": upload.identity})
                 elif request.get("type") == "bulk_upload_cancel":
                     upload_id = request.get("upload_id")
                     if type(upload_id) is not int or not 0 <= upload_id < 2**32:
                         raise ValueError("invalid bulk cancellation id")
                     if upload is not None and upload.identity == upload_id:
                         upload = None
-                        speech_upload = None
                         peer.uploading = False
-                    await websocket.send(
-                        json.dumps(
-                            {
-                                "type": "bulk_upload_result",
-                                "upload_id": upload_id,
-                                "status": "cancelled",
-                            }
-                        )
-                        + "\n"
-                    )
-                elif request.get("type") == "speech_transcription_cancel":
-                    request_id = request.get("request_id")
-                    pending = self._speech_tasks.get(identity)
-                    if pending is not None and pending[0] == request_id:
-                        del self._speech_tasks[identity]
-                        pending[1].cancel()
+                    await send_record({
+                        "type": "bulk_upload_result", "upload_id": upload_id, "status": "cancelled",
+                    })
+                elif request.get("type") in {"speech_start", "speech_commit", "speech_cancel"}:
+                    speech_request_id = request.get("request_id")
+                    if (
+                        not isinstance(speech_request_id, str)
+                        or not 1 <= len(speech_request_id) <= 128
+                        or not speech_request_id.strip()
+                    ):
+                        raise ValueError("Invalid transcription request id")
+                    if request["type"] == "speech_start":
+                        if speech_id == speech_request_id:
+                            continue
+                        body = await self._hello_worker.run(lambda: self._hello_supplier(identity))
+                        if self._connection(identity) is not connection or connection.bulk_peer is not peer:
+                            break
+                        reason = availability_error()
+                        if not body.capabilities[CapabilityName.AGENT].available:
+                            reason = "Agent dictation is unavailable."
+                        elif peer in self._speech_tasks or len(self._speech_tasks) >= 4:
+                            reason = "Dictation is busy. Try again shortly."
+                        if reason is not None:
+                            self._send_speech_status(connection, speech_request_id, "rejected", reason)
+                            continue
+
+                        speech_id = speech_request_id
+                        speech_marker = object()
+                        speech_ready = False
+
+                        emit = speech_emitter(speech_request_id, speech_marker)
+                        speech = SpeechStream(emit)
+                        task = asyncio.create_task(self._run_speech(speech, emit))
+                        self._speech_tasks[peer] = task
+
+                        def speech_done(completed: asyncio.Task[None], owner: BulkPeer = peer) -> None:
+                            nonlocal speech, speech_id, speech_marker
+                            if self._speech_tasks.get(owner) is completed:
+                                del self._speech_tasks[owner]
+                                speech = None
+                                speech_id = None
+                                speech_marker = None
+
+                        task.add_done_callback(speech_done)
+                    elif speech is not None and speech_id == speech_request_id:
+                        if request["type"] == "speech_cancel":
+                            speech = None
+                            speech_id = None
+                            speech_marker = None
+                            # Free the peer before a new hold or selection arrives on this socket.
+                            retiring = self._speech_tasks.pop(peer)
+                            retiring.cancel()
+                            await asyncio.gather(retiring, return_exceptions=True)
+                        elif speech_ready:
+                            speech.commit()
                 else:
                     raise ValueError("unsupported bulk record")
         except asyncio.CancelledError:
             raise
-        except (ValueError, TypeError, KeyError, TimeoutError, websockets.WebSocketException):
+        except websockets.ConnectionClosed:
+            pass
+        except (ValueError, TypeError, KeyError, TimeoutError, websockets.WebSocketException) as error:
+            logger.debug("AR bulk transfer ended", client_id=client_id,
+                         error_type=type(error).__name__)
             await websocket.close(1008, "invalid or expired bulk transfer")
+        except Exception:
+            logger.exception("AR bulk connection failed", client_id=client_id)
+            await websocket.close(1011, "bulk connection failed")
         finally:
+            if peer is not None:
+                peer.cancel_audio()
+            if voice_task is not None:
+                voice_task.cancel()
             if client_id is not None:
                 current_connection = self._connection(client_id)
                 if current_connection is not None and current_connection.bulk_peer is peer:
                     current_connection.bulk_peer = None
-                pending = self._speech_tasks.get(client_id)
-                if peer is not None and pending is not None and pending[2] is connection:
-                    del self._speech_tasks[client_id]
-                    pending[1].cancel()
+            tasks = [voice_task] if voice_task is not None else []
+            speech_task = self._speech_tasks.pop(peer, None) if peer is not None else None
+            if speech_task is not None:
+                speech_task.cancel()
+                tasks.append(speech_task)
             if peer is not None and peer.task is not None:
                 peer.task.cancel()
-                await asyncio.gather(peer.task, return_exceptions=True)
+                tasks.append(peer.task)
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _send_speech_status(
+        self, connection: ControlConnection, request_id: str, status: str, text: str
+    ) -> None:
+        self.schedule_send_to(connection.websocket, encode_speech_result(request_id, status, text))
+
+    async def _run_speech(self, stream: SpeechStream, emit: Callable[[str, str], None]) -> None:
+        try:
+            await stream.run()
+        except Exception:
+            logger.exception("AR dictation failed")
+            emit("rejected", "Dictation disconnected. Start dictation again.")
+
+    async def _speak(self, peer: BulkPeer, request_id: int, text: str, revision: int) -> None:
+        def current_reply() -> bool:
+            return self._voice_revision == revision
+
+        data = b""
+        try:
+            if current_reply():
+                data = await self._voice.audio(text)
+        except asyncio.CancelledError:
+            # Replacing the shared reply may cancel its synthesis while this
+            # peer is still waiting for a terminal response.
+            if current_reply():
+                raise
+        except Exception:
+            logger.exception("Failed to prepare spoken reply")
+
+        task = asyncio.current_task()
+        if task is not None and not task.cancelling():
+            peer.audio(request_id, data, current_reply)
 
     async def _handle_binary(
         self,
@@ -1155,6 +1251,9 @@ class WebSocketServer:
     def schedule_broadcast_text(self, text: str) -> None:
         self._post_text(None, text)
 
+    def schedule_agent_reply(self, reply: str) -> None:
+        self._post_text(None, encode_agent_message(reply), reply=reply)
+
     def prepare_outbound(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self.bulk.compact(payload)
 
@@ -1189,11 +1288,11 @@ class WebSocketServer:
                         # retransmission. A revision is enqueued once per peer.
                         if peer._latest.get((kind, asset.ref["id"])) != asset.ref["revision"]:
                             peer.enqueue(asset)
-        for field in ("preview", "active_goal"):
-            if isinstance(payload.get(field), dict):
-                self._publish_refs(payload[field])
+        active_goal = payload.get("active_goal")
+        if isinstance(active_goal, dict):
+            self._publish_refs(active_goal)
 
-    def _post_text(self, websocket: ws_server.ServerConnection | None, text: str) -> None:
+    def _post_text(self, websocket: ws_server.ServerConnection | None, text: str, *, reply: str | None = None) -> None:
         from dimos.ar.websocket.send_queue import COALESCE_FRAME_TYPES, peek_frame_type
 
         if self._closed:
@@ -1235,7 +1334,7 @@ class WebSocketServer:
                 self._bridge_fifo_counts.get(websocket, 0) < 64
                 and self._bridge_fifo_bytes + len(text.encode()) <= 33_554_432
             ):
-                self._bridge_fifo.append((websocket, text))
+                self._bridge_fifo.append((websocket, text, reply))
                 self._bridge_fifo_bytes += len(text.encode())
                 self._bridge_fifo_counts[websocket] = self._bridge_fifo_counts.get(websocket, 0) + 1
             else:
@@ -1262,12 +1361,13 @@ class WebSocketServer:
         while True:
             with self._bridge_lock:
                 if self._bridge_fifo:
-                    websocket, text = self._bridge_fifo.popleft()
+                    websocket, text, reply = self._bridge_fifo.popleft()
                     self._bridge_fifo_bytes -= len(text.encode())
                     self._bridge_fifo_counts[websocket] -= 1
                     if self._bridge_fifo_counts[websocket] == 0:
                         self._bridge_fifo_counts.pop(websocket)
                 elif self._bridge_latest:
+                    reply = None
                     (websocket, _kind), text = self._bridge_latest.popitem(last=False)
                 elif self._bridge_binary:
                     client_id, data = self._bridge_binary.popitem()
@@ -1278,6 +1378,9 @@ class WebSocketServer:
                     self._bridge_scheduled = False
                     return
             try:
+                if reply is not None:
+                    self._voice_revision += 1
+                    self._voice.replace(reply)
                 if len(text) <= CONTROL_RECORD_MAX_BYTES and not any(
                     field in text for field in ('"path_poses"', '"trajectory"', '"model"')
                 ):

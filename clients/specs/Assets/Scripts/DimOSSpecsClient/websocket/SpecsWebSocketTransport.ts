@@ -64,7 +64,6 @@ export class SpecsWebSocketTransport implements WebSocketTransport {
     return this.url;
   }
   createSibling(path: string): SpecsWebSocketTransport { return this.sibling(path); }
-  bufferedAmount(): number { return (this.socket as unknown as { bufferedAmount?: number } | null)?.bufferedAmount ?? 0; }
 
   setUrl(url: string): void {
     if (this.connecting || this.isSocketOpen()) {

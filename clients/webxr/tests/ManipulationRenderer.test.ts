@@ -487,6 +487,8 @@ it("retries transient model failures with backoff and immediately after renderin
   try {
     apply(1); errors[0]();
     apply(1.49); expect(loader).toHaveBeenCalledTimes(1);
+    expect(renderer.controlsView.baseLabel.tagStatus.text).toBe("Idle");
+    expect(renderer.controlsView.baseLabel.tagMessage.text).toContain("Preview mesh unavailable");
     apply(1.5); expect(loader).toHaveBeenCalledTimes(2); errors[1]();
     apply(2.49); expect(loader).toHaveBeenCalledTimes(2);
     apply(2.5); expect(loader).toHaveBeenCalledTimes(3); errors[2]();
@@ -497,7 +499,7 @@ it("retries transient model failures with backoff and immediately after renderin
     mesh.name = "tool"; scene.add(mesh); callbacks[3]({ scene });
     apply(2.8);
     expect((renderer as any).modelRenderer.previewMeshes.get("tool")?.visible).toBe(true);
-    expect((renderer as any).modelRenderer.assetMessage).toBe("");
+    expect(renderer.controlsView.baseLabel.tagMessage.text).toBe("Movement speed 20%");
     apply(20); expect(loader).toHaveBeenCalledTimes(4);
     renderer.dispose();
     (renderer as any).modelRenderer.tick(30, true); expect(loader).toHaveBeenCalledTimes(4);
@@ -791,7 +793,12 @@ it("retains loaded arm meshes, handles and Preview through feedback loss", () =>
     expect(snapshot()).toEqual(before); expect(r.previewRequested).toBe(true);
     expect(r.measuredHandle.object.position.toArray()).toEqual(measured);
     expect(r.controlsView.buttons.get("execute")!.enabled).toBe(false);
-    applyRenderer(r, { state: { ...current, available: false }, now: 3.1, fresh: false });
+    const label = r.controlsView.baseLabel;
+    expect(label.tagStatus.text).toBe("Idle");
+    expect(label.tagMessage.text).toContain("No feedback");
+    applyRenderer(r, { state: { ...current, available: false, stopped: true }, now: 3.1, fresh: false });
+    expect(label.tagStatus.text).toBe("Stopped");
+    expect(label.tagMessage.text).toContain("No feedback");
     expect(r.handle.object.visible).toBe(false); expect(r.measuredHandle.object.visible).toBe(false);
   } finally { r.dispose(); load.mockRestore(); }
 });

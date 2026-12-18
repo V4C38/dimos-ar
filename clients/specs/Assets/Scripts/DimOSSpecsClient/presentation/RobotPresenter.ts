@@ -1,3 +1,4 @@
+import type { AgentLabel } from "DimOSARClient.lspkg/Scripts/DimOSARClient/agent/AgentDraftSession";
 import type { ReadonlyFacts } from "DimOSARClient.lspkg/Scripts/DimOSARClient/ClientContracts";
 import { type ClientTrackingOrigin as MutableClientTrackingOrigin } from "DimOSARClient.lspkg/Scripts/DimOSARClient/localization/ClientTracking";
 import { getRobotActivityState, robotTitleText, projectRobotPose, robotFloorOffset, type RobotMarkerApplyInput } from "DimOSARClient.lspkg/Scripts/DimOSARClient/robot/RobotPresentation";
@@ -13,7 +14,6 @@ import { RobotWorldRenderer } from "./RobotWorldRenderer";
 import { findChildRecursive } from "./UIKit";
 
 type ClientTrackingOrigin = ReadonlyFacts<MutableClientTrackingOrigin>;
-type RobotActivityVoice = { asrRunning: boolean; ttsPlaying: boolean };
 
 export interface RobotMarkerApplyContext {
   debugEnabled: boolean;
@@ -36,14 +36,20 @@ export class RobotPresenter extends BaseScriptComponent {
 
   private worldVisuals: RobotWorldRenderer | null = null;
   private onToggle: (() => void) | null = null;
+  private onRelocalize: (() => void) | null = null;
   private eye: SceneObject | null = null;
   private canToggle: ((sourceId: string) => boolean) | null = null;
   private viewportHeight = 1024;
   bindSelection(onToggle: () => void, camera: SceneObject, canToggle?: (sourceId: string) => boolean): void {
     this.onToggle = onToggle; this.eye = camera; this.canToggle = canToggle ?? null;
   }
+  bindRelocalize(action: () => void): void { this.onRelocalize = action; }
+  setRelocalizeAvailable(available: boolean): void { this.worldVisuals?.setRelocalizeAvailable(available); }
+  ownsRelocalizeTarget(object: SceneObject): boolean { return this.worldVisuals?.ownsRelocalizeTarget(object) === true; }
   setSelected(selected: boolean): void { this.worldVisuals?.setSelected(selected); }
   setHovered(hovered: boolean): void { this.worldVisuals?.setHovered(hovered); }
+  ownsSphere(object: SceneObject): boolean { return this.worldVisuals?.ownsSphere(object) === true; }
+  setSphereControl(enabled: boolean, scale: number): void { this.worldVisuals?.setSphereControl(enabled, scale); }
   ownsTarget(object: SceneObject): boolean { return this.worldVisuals?.ownsTarget(object) === true; }
   setNavigationFloor(visible: boolean, opacity: number): void { this.worldVisuals?.setFloorVisible(visible, opacity); }
   setViewportHeight(height: number): void { this.viewportHeight = height; }
@@ -97,7 +103,7 @@ export class RobotPresenter extends BaseScriptComponent {
 
   dispose(): void {
     this.reset(); this.worldVisuals?.dispose(); this.worldVisuals = null;
-    this.onToggle = null; this.eye = null; this.canToggle = null;
+    this.onToggle = null; this.onRelocalize = null; this.eye = null; this.canToggle = null;
   }
 
   reset(): void {
@@ -118,11 +124,14 @@ export class RobotPresenter extends BaseScriptComponent {
   refreshLabels(
     debugEnabled: boolean,
     view: ARModuleSessionState,
-    voice: RobotActivityVoice & { status?: string },
+    agentLabel: AgentLabel | null,
   ): void {
-    const title = this.presented && !this.origin ? this.robot?.display_name ?? "Robot" : robotTitleText(view);
-    const state = this.presented && !this.origin ? "Last seen" : getRobotActivityState(view, voice);
-    this.worldVisuals?.labels(title, state, debugEnabled ? view.pose?.position.map(v => v.toFixed(2)).join(", ") ?? "" : "", sessionLinkStatus(view).color);
+    const lastSeen = this.presented && !this.origin;
+    const title = lastSeen ? this.robot?.display_name ?? "Robot" : robotTitleText(view);
+    const coordinates = debugEnabled ? view.pose?.position.map(v => v.toFixed(2)).join(", ") ?? "" : "";
+    const detail = [lastSeen ? "Last seen" : "", coordinates].filter(Boolean).join("\n");
+    this.worldVisuals?.labels(title, getRobotActivityState(view), detail,
+      sessionLinkStatus(view).color, agentLabel);
     this.applyDebugViewVisibility(debugEnabled);
   }
 
@@ -130,7 +139,7 @@ export class RobotPresenter extends BaseScriptComponent {
     if (this.presented && this.motionRoot && !this.worldVisuals) {
       this.worldVisuals = new RobotWorldRenderer(this.motionRoot, sourceId => {
         if (this.canToggle?.(sourceId) !== false) this.onToggle?.();
-      });
+      }, () => this.onRelocalize?.());
       this.worldVisuals.setRobot(this.robot);
       const toggle = findChildRecursive(this.motionRoot, "RobotToggleButton");
       if (toggle) toggle.enabled = false;
@@ -154,6 +163,7 @@ export class RobotPresenter extends BaseScriptComponent {
     transform.setWorldPosition(smoothed.position);
     transform.setWorldRotation(smoothed.rotation);
     this.worldVisuals?.updateCorrection(this.origin, this.floorWorldY(), this.viewportHeight);
+    if (this.eye) this.worldVisuals?.tickRelocalize(dt, this.eye);
   }
 
   worldPosition(): vec3 | null {

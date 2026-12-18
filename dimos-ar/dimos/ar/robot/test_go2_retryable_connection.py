@@ -14,6 +14,8 @@ from test_support.module import MockRPC
 
 
 def test_retries_until_shutdown_and_does_not_repeat_startup(monkeypatch):
+    log = Mock()
+    monkeypatch.setattr(go2, "logger", log)
     peers = []
     odometry = Event()
 
@@ -29,7 +31,9 @@ def test_retries_until_shutdown_and_does_not_repeat_startup(monkeypatch):
             self.connected = Event()
             self.conn = SimpleNamespace(
                 connect=self.connect,
+                pc=SimpleNamespace(connectionState="connected"),
                 datachannel=SimpleNamespace(
+                    channel=SimpleNamespace(readyState="open"),
                     disableTrafficSaving=self.disable_traffic_saving, set_decoder=lambda **_: None
                 ),
             )
@@ -72,10 +76,15 @@ def test_retries_until_shutdown_and_does_not_repeat_startup(monkeypatch):
             while not connection._ready_peer:
                 await asyncio.sleep(0.001)
 
+            peers[1].conn.datachannel.channel.readyState = "closed"
             peers[1].open = False
             while len(peers) < 5 or not peers[4].stream.observers:
                 await asyncio.sleep(0.001)
             assert all(peer.retired for peer in peers[:4])
+            event = next(c for c in log.info.call_args_list if c.args == ("Go2 disconnected",))
+            assert event.kwargs["peer_state"] == "connected"
+            assert event.kwargs["channel_state"] == "closed"
+            assert event.kwargs["odometry_gap_s"] >= 0
             old = PoseStamped(position=[2, 0, 0])
             newest = PoseStamped(position=[3, 0, 0])
             peers[1].stream.on_next(old)

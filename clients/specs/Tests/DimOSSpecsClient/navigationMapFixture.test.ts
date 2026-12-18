@@ -23,5 +23,5 @@ it("delivers a native map fixture through the real bulk decoder", () => {
   expect(map.odom_reference_id).toBe("odom-a"); expect(map.origin).toEqual([-4, -7]);
   expect(map.cells.costAt(120 * 20)).toBe(40);
   expect(map.heights[0]).toEqual([1, 1, expect.closeTo(0.6)]);
-  expect(map.target).toEqual([3, 2]); expect(map.route[0]).toEqual([0, 0, 3, 2]);
+  expect(map.target).toEqual([3, 2, 0]); expect(map.route[0]).toEqual([0, 0, 3, 2]);
 });

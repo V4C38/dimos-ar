@@ -196,12 +196,13 @@ def test_stop_attempts_native_cancel_and_estop_when_follow_clear_fails():
     module.adapter.cancel.assert_called_once()
     module.adapter.set_estop.assert_called_once_with(True)
     assert module.session.stopped
-    assert not module.session.stop_confirmed
+    assert not module.stop_confirmed
 
 
-def test_release_failure_retires_token_and_attempts_other_following_tasks_and_estop():
+def test_disconnect_clear_failure_still_attempts_other_following_tasks_and_cancel():
     module = runtime()
     module.command("a", _request("acquire"))
+    module.adapter.cancel.reset_mock()
     module.config.following_tasks["second_arm"] = "other-follow"
     module.adapter.task_invoke.side_effect = lambda task, *_: (
         (_ for _ in ()).throw(TimeoutError("clear failed")) if task == "follow" else None
@@ -209,9 +210,11 @@ def test_release_failure_retires_token_and_attempts_other_following_tasks_and_es
     with pytest.raises(TimeoutError):
         module.revoke_authority("robot-reference", "grab-a", 2, "disconnect")
     assert module.session.token is None
-    assert module.session.stopped
+    assert not module.session.stopped
+    assert not module.stop_confirmed
     assert any(call.args[0] == "other-follow" for call in module.adapter.task_invoke.call_args_list)
-    module.adapter.set_estop.assert_called_once_with(True)
+    module.adapter.cancel.assert_called_once()
+    module.adapter.set_estop.assert_not_called()
 
 
 def test_shared_ik_evaluation_does_not_authorize_execution():

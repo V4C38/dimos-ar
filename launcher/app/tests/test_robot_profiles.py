@@ -23,7 +23,7 @@ def test_profile_identity_duplication_and_isolated_snapshot(tmp_path):
     snapshot["localization"]["providers"].append("test")
     assert profiles.get(original["id"])["armodule"] == saved
     with pytest.raises(ValueError, match="incompatible"):
-        profiles.snapshot(original["id"], "openyam_ar_planner")
+        profiles.snapshot(original["id"], "openyam_ar_teleop")
     profiles.delete(duplicate["id"])
     assert len(profiles.all()) == 1
 
@@ -91,12 +91,12 @@ async def test_openyam_start_uses_explicit_profile(
         lambda profile_id, blueprint: {"profile": profile_id},
     )
     await app.api_armodule_start(
-        app.StartBody(blueprint="openyam_ar_planner", profile_id="arm", source=app.SourceBody(mode="simulated"))
+        app.StartBody(blueprint="openyam_ar_teleop", profile_id="arm", source=app.SourceBody(mode="simulated"))
     , context=app_context)
     assert start.await_args.kwargs["armodule_config"] == {"profile": "arm"}
 
 
-@pytest.mark.parametrize("blueprint", ["unitree_go2_ar", "openyam_ar_planner"])
+@pytest.mark.parametrize("blueprint", ["unitree_go2_ar", "openyam_ar_teleop"])
 def test_start_requires_current_source_and_profile(blueprint):
     from pydantic import ValidationError
 
@@ -154,9 +154,9 @@ def test_saved_lidar_map_is_go2_only_and_rejected_before_persistence(tmp_path):
     next(p for p in stored if p["id"] == arm["id"])["armodule"]["localization"]["native_map_file"] = "office"
     profiles.path.write_text(json.dumps(stored))
     with pytest.raises(ValueError, match="only by Unitree Go2"):
-        profiles.snapshot(arm["id"], "openyam_ar_planner")
+        profiles.snapshot(arm["id"], "openyam_ar_teleop")
     profiles.update(arm["id"], settings={"native_map_file": None})
-    assert profiles.snapshot(arm["id"], "openyam_ar_planner")["localization"]["native_map_file"] is None
+    assert profiles.snapshot(arm["id"], "openyam_ar_teleop")["localization"]["native_map_file"] is None
 
 
 def test_empty_marker_list_persists_without_enabling_runtime_fiducial_provider(tmp_path):
@@ -171,6 +171,50 @@ def test_empty_marker_list_persists_without_enabling_runtime_fiducial_provider(t
     settings = ui_from_armodule_config(stored)
     assert settings["mounts"] == []
     assert settings["fiducial_marker"] is True
-    runtime = profiles.snapshot(profile_id, "openyam_ar_planner")
+    runtime = profiles.snapshot(profile_id, "openyam_ar_teleop")
     assert "fiducial_marker_mounts" not in runtime
     assert runtime["localization"]["providers"] == [{"type": "vps", "map_code": "test-map"}]
+
+
+def test_map_recording_path_is_saved_separately_from_localization(tmp_path):
+    profiles = RobotProfiles(tmp_path / "profiles.json")
+    profile = profiles.all()[0]
+    profiles.update(profile["id"], settings={
+        "native_map_file": "/maps/previous.map.db",
+        "map_save_path": "/maps/apartment.map.db",
+    })
+    restored = RobotProfiles(profiles.path)
+    assert restored.get(profile["id"])["map_save_path"] == "/maps/apartment.map.db"
+    snapshot = restored.snapshot(profile["id"], "unitree_go2_ar")
+    assert snapshot["localization"]["native_map_file"] == "/maps/previous.map.db"
+    assert "map_save_path" not in snapshot
+
+
+@pytest.mark.asyncio
+async def test_map_recording_launch_uses_selected_profiles_save_path(app_context, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    import app
+
+    profiles = app_context.robot_profiles
+    profile = profiles.create("unitree_go2")
+    profiles.update(profile["id"], settings={
+        "native_map_file": "/maps/previous.map.db",
+        "map_save_path": "/maps/apartment.map.db",
+    })
+    start = AsyncMock()
+    monkeypatch.setattr(app_context.manager, "start_armodule", start)
+    for blueprint in ("unitree_go2_map", "unitree_go2_ar_agentic"):
+        await app.api_armodule_start(
+            app.StartBody(
+                blueprint=blueprint, profile_id=profile["id"],
+                source=app.SourceBody(mode="manual", address="192.0.2.1"),
+            ),
+            context=app_context,
+        )
+        args = start.await_args.kwargs
+        if blueprint == "unitree_go2_map":
+            assert args["map_save_path"] == "/maps/apartment.map.db"
+        else:
+            assert "map_save_path" not in args
+            assert args["armodule_config"]["localization"]["native_map_file"] == "/maps/previous.map.db"

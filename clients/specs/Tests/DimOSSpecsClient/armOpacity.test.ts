@@ -1,3 +1,4 @@
+import { MarkerActionHover } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/WorldPresentation";
 import { expect, it, vi } from "vitest";
 import { armDisplacementCoefficients, ArmOpacityUniforms, ManipulationRenderer } from "../../Assets/Scripts/DimOSSpecsClient/manipulation/ManipulationRenderer";
 import { armPointDisplacement, ArmMeshFade, ArmOpacityCadence, ManipulationPreviewPlayback } from "DimOSARClient.lspkg/Scripts/DimOSARClient/manipulation/ManipulationPresentation";
@@ -89,7 +90,7 @@ it("keeps all initialized link buffers static during reveal, motion, warnings an
     triangles: vi.fn(), segments: vi.fn(), style: vi.fn(), pose: vi.fn(), setColor: vi.fn(), hide: vi.fn() });
   const button = (): any => ({ sceneObject: node(), button: {}, labelText: {} });
   const intent = { fresh: true, canManipulate: true, dragging: false, finishing: false,
-    targetOffset: false, executing: false, resetting: false, activity: "Ready" };
+    targetOffset: false, executing: false, resetting: false, activity: "Idle" };
   const interaction = { snapshot: () => intent, groupId: "arm", rejection: null as object | null,
     target: null, plan: null, previewJoints: null as Record<string, number> | null, speedScale: 0.5 };
   const links = ARM_FIXTURE.model.links.map(link => link.name);
@@ -97,10 +98,11 @@ it("keeps all initialized link buffers static during reveal, motion, warnings an
   const edges = new Map(links.map(name => [name, { stroke: visual() }]));
   const presentation = new ManipulationPreviewPlayback();
   const renderer = Object.assign(Object.create(ManipulationRenderer.prototype), {
+    setAgentLabel: () => {},
     core: { interaction, presentation }, object: node(),
     meshes, edges, picks: new Map(), placements: new Map(),
     pointOpacity: new Map(links.map(name => [name, new ArmOpacityUniforms()])),
-    hoverSources: new Set(), handleHover: new Set(), actionHover: new Set(),
+    markerActionHover: new MarkerActionHover(), hoverSources: new Set(), handleHover: new Set(), actionHover: new Set(),
     modelRevision: ARM_FIXTURE.model.revision, context: "", debugNodes: new Map(),
     framePresenter: new ManipulationFramePresenter(presentation),
     meshFade: new ArmMeshFade(), fillFade: new ArmMeshFade(), opacityCadence: new ArmOpacityCadence(),
@@ -135,13 +137,25 @@ it("keeps all initialized link buffers static during reveal, motion, warnings an
   }
   // EOF keeps historical observations visible while commands remain disabled.
   state.read_only = true; state.observations.arm.measured_at = 1;
-  intent.fresh = false; intent.canManipulate = false; intent.activity = "Recording";
+  intent.fresh = false; intent.canManipulate = false;
   for (let frame = 360; frame < 420; frame++) renderer.apply({ state, origin, selected: true, enabled: true, now: frame / 60, camera: node(), title: "OpenYAM" });
   expect((renderer as any).object.enabled).toBe(true);
-  expect((renderer as any).activityLabel.text).toBe("Recording");
+  expect((renderer as any).activityLabel.text).toBe("Idle");
+  expect((renderer as any).label.text).toBe("Movement speed 50%");
   for (const mesh of meshes.values()) {
     expect(mesh.object.enabled).toBe(true); expect(mesh.triangles).not.toHaveBeenCalled();
   }
   expect((renderer as any).controls.speed.enabled).toBe(false);
   for (const button of (renderer as any).controls.buttons.values()) expect(button.button.inactive).toBe(true);
+  const mismatchedModel = { ...state.model, visual_signature: "mismatched" };
+  renderer.apply({ state: { ...state, model: mismatchedModel }, origin, selected: true,
+    enabled: true, now: 8, camera: node(), title: "OpenYAM" });
+  expect((renderer as any).activityLabel.text).toBe("Idle");
+  expect((renderer as any).label.text).toContain("Preview mesh unavailable");
+
+  intent.activity = "Stopped";
+  renderer.apply({ state: { ...state, available: false }, origin, selected: true,
+    enabled: true, now: 9, camera: node(), title: "OpenYAM" });
+  expect((renderer as any).activityLabel.text).toBe("Stopped");
+  expect((renderer as any).label.text).toContain("No feedback");
 });

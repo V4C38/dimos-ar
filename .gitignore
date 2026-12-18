@@ -11,7 +11,7 @@ Thumbs.db
 # Local scratch notes
 Logs.md
 
-# Accidental Lens Studio open at repo root (always use clients/specs/spectacles-dimensional-os.esproj)
+# Accidental Lens Studio open at repo root (always use clients/specs/specs-dimos-ar.esproj)
 /*.esproj
 /*.esproj.*.lock
 /Cache/

@@ -28,7 +28,7 @@ it.each([[true, false], [false, true], [true, true], [false, false]])(
     expect(f.renderer.apply).toHaveBeenLastCalledWith(expect.objectContaining({
       origin: manipulation ? origin : null, enabled: manipulation, state: f.state,
     }));
-    expect(f.input.tick).toHaveBeenLastCalledWith(manipulation);
+    expect(f.input.tick).toHaveBeenLastCalledWith(manipulation, manipulation);
   },
 );
 it("hides cached arm feedback and clears input when the blueprint loses manipulation", () => {
@@ -54,7 +54,7 @@ it("retains the arm on feedback loss while its capability remains available", ()
   f.controller.tick(false);
   expect(f.core.suspend).not.toHaveBeenCalled();
   expect(f.renderer.apply).toHaveBeenLastCalledWith(expect.objectContaining({
-    origin, state: f.state, enabled: true,
+    origin, state: f.state, enabled: false,
   }));
 });
 
@@ -69,6 +69,15 @@ it("retains the arm through transient unknown capabilities during reconnect", ()
   f.controller.tick(false);
   expect(f.core.suspend).not.toHaveBeenCalled();
   expect(f.renderer.apply).toHaveBeenLastCalledWith(expect.objectContaining({
-    origin, state: f.state, enabled: true,
+    origin, state: f.state, enabled: false,
+  }));
+});
+
+it("keeps the selected arm visible and listening without enabling manual controls", () => {
+  const f = fixture(false, true);
+  f.controller.tick(false, true, "Agent listening");
+  expect(f.input.tick).toHaveBeenCalledWith(false, true);
+  expect(f.renderer.apply).toHaveBeenCalledWith(expect.objectContaining({
+    origin, enabled: false, observe: true, agentLabel: "Agent listening",
   }));
 });

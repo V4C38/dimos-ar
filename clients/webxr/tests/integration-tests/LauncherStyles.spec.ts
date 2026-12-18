@@ -121,7 +121,9 @@ test("launcher prioritizes session controls and shows live connection details", 
       await route.fulfill({ json: { defaults: {
         blueprints: [
           { id: "unitree-go2-ar", label: "Go2", description: "Go2 navigation", robot: "unitree_go2", agent: true, manipulation: false },
-          { id: "openyam-ar-planner", label: "OpenYAM", description: "OpenYAM manipulation", robot: "openyam", manipulation: true },
+          { id: "unitree_go2_map", label: "unitree-go2-map", robot: "unitree_go2", map_recording: true,
+            description: "Record a LiDAR map for later relocalization. Agent and AR controls are unavailable in this mode." },
+          { id: "openyam_ar_teleop", label: "openyam-ar-teleop", description: "OpenYAM manipulation", robot: "openyam", manipulation: true },
         ],
         log_levels: ["DEBUG", "INFO", "WARNING", "ERROR"], log_level: "INFO",
         localization: { travel_threshold_m: 1, heading_threshold_deg: 30 },
@@ -150,6 +152,10 @@ test("launcher prioritizes session controls and shows live connection details", 
             : clone_dir ? { state: "download", message: "dimOS is missing here." }
               : { state: "invalid", message: "Enter a folder path." }
         : { state: "found", message: "DimOS installation found.", dimos_version: "0.0.16", dimos_ref: "main test" } });
+      return;
+    }
+    if (path === "/api/browse-map-save") {
+      await route.fulfill({ json: { path: "/tmp/apartment.map.db" } });
       return;
     }
     if (path === "/api/browse-native-map") {
@@ -181,7 +187,16 @@ test("launcher prioritizes session controls and shows live connection details", 
   });
   await page.goto("http://launcher.test/");
   const leftPane = page.locator("#sidePanel");
-  await expect(leftPane.getByRole("heading", { name: "dimOS ARModule" })).toBeVisible();
+  const title = leftPane.getByRole("heading", { name: "dimOS ARModule" });
+  await expect(title).toBeVisible();
+  const version = leftPane.locator(".brand-version");
+  const release = JSON.parse(readFileSync(new URL("../../../core/package.json", import.meta.url), "utf8"));
+  await expect(version).toHaveText(`v${release.version} 261217`);
+  await expect(version).toHaveCSS("font-size", "8px");
+  const headingBox = (await title.boundingBox())!;
+  const versionBox = (await version.boundingBox())!;
+  expect(versionBox.x).toBe(headingBox.x);
+  expect(versionBox.y).toBeCloseTo(headingBox.y + headingBox.height, 0);
   const infoButton = leftPane.getByRole("button", { name: "Blueprint information" });
   const blueprintInfo = leftPane.locator("#blueprintInfo");
   await expect(blueprintInfo).toBeHidden();
@@ -253,7 +268,7 @@ test("launcher prioritizes session controls and shows live connection details", 
   }, connections);
   await publish([
     { kind: "robot", name: "Go2", status: "online" },
-    { kind: "client", name: "Spectacles", id: "headset-1", status: "online" },
+    { kind: "client", name: "Specs", id: "headset-1", status: "online" },
   ]);
   await expect(card.getByRole("listitem")).toHaveText(["Go2 · Connected", "SPECS · headset-1 · Connected"]);
   await publish([
@@ -295,6 +310,20 @@ test("launcher prioritizes session controls and shows live connection details", 
   await expect(install.locator("#dimosInstallState")).toHaveCSS("color", "rgb(63, 185, 80)");
   await expect(install.locator("#dimosInstallVersion")).toHaveCSS("color", "rgb(245, 245, 247)");
   await expect(install.getByText("Minimum dimOS version: 0.0.16")).toBeVisible();
+  for (const ready of [false, true]) {
+    await page.evaluate(checkOk => window.dispatchEvent(new CustomEvent("launcher-test-snapshot", {
+      detail: { type: "status", phase: checkOk ? "ready" : "needs_setup", check_ok: checkOk,
+        dimos_install_state: "found", dimos_install_dir: "/tmp/current-dimos",
+        dimos_version: "0.0.16", dimos_ref: "main test", connections: [] },
+    })), ready);
+    if (ready) {
+      await expect(install.locator("#installHint")).toBeHidden();
+      await expect(setupSummary).not.toContainText("incomplete");
+    } else {
+      await expect(install.locator("#installHint")).toContainText("set up dimos-ar for this checkout");
+      await expect(setupSummary).toContainText("incomplete");
+    }
+  }
   await path.fill("/tmp/edited-dimos");
   expect(pickerStart).toBeUndefined();
   await install.getByRole("button", { name: "Browse…" }).click();
@@ -335,7 +364,7 @@ test("launcher prioritizes session controls and shows live connection details", 
   const robot = page.getByRole("group", { name: "Robot", exact: true });
   const robotSource = robot.getByLabel("Robot source", { exact: true });
   await expect(robot.getByRole("combobox", { name: "Robot config", exact: true })).toBeVisible();
-  await expect(robotSource.locator("option")).toHaveText(["Auto (scan on start)", "Manual IP", "Simulated Hardware"]);
+  await expect(robotSource.locator("option:not([hidden])")).toHaveText(["Auto (scan on start)", "Manual IP", "Simulated Hardware"]);
   const setupFonts = await page.locator(".robot-setup-field .label").evaluateAll(labels =>
     labels.map(label => {
       const style = getComputedStyle(label);
@@ -386,7 +415,8 @@ test("launcher prioritizes session controls and shows live connection details", 
       select.dispatchEvent(new Event("change"));
       return ["canCard", "webrtcCard"].map(card => !document.getElementById(card)!.classList.contains("hidden"));
     }, id);
-  expect(await switchBlueprint("openyam-ar-planner")).toEqual([true, false]);
+  expect(await switchBlueprint("openyam_ar_teleop")).toEqual([true, false]);
+  await expect(page.locator('option[value="openyam_ar_teleop"]:checked')).toHaveText("openyam-ar-teleop");
   await expect(page.locator('#robotSource option[value="simulated"]')).toHaveText("Simulated Hardware");
   await expect(page.locator('#playbackSource option[value=""]')).toHaveText("Recording: OpenYAM AR example");
   await expect(robotSource.locator('option[value="auto"]')).toHaveText("Auto (first available CAN interface)");
@@ -507,7 +537,7 @@ test("launcher prioritizes session controls and shows live connection details", 
   await expect(install.getByRole("button", { name: "Browse…" })).toHaveCSS("height", "34px");
   const agent = profile.locator("#agentConfig");
   await agent.locator("summary").click();
-  const apiKey = agent.getByLabel("OpenAI API key", { exact: true });
+  const apiKey = agent.getByLabel("OpenAI API key for agent and voice", { exact: true });
   await expect(apiKey).toHaveAttribute("type", "password");
   await expect(agent.getByRole("button", { name: "Show API key" })).toHaveCSS("height", "34px");
   await agent.getByRole("button", { name: "Show API key" }).click();
@@ -549,11 +579,34 @@ test("launcher prioritizes session controls and shows live connection details", 
       };
     });
     expect(controls).toMatchObject({
-      title: "21px", heading: "14px", hint: "12px", log: "12px",
+      title: width === 375 ? "24px" : "26px", heading: "14px", hint: "12px", log: "12px",
       buttonHeights: ["40px", "34px"], buttonFonts: ["14px"], iconWidths: ["40px"],
       logControlHeights: ["32px"], logControlFonts: ["12px"], consistentControlFamily: true, fitsViewport: true,
     });
   }
+  const mapRecording = profile.locator("#mapRecordingConfig");
+  await expect(mapRecording).toBeHidden();
+  await page.getByLabel("Blueprint", { exact: true }).selectOption("unitree_go2_map");
+  await expect(robotSource).toHaveValue("");
+  await expect(robotSource.locator("option:checked")).toHaveText("Select a physical Go2 source");
+  await robotSource.selectOption("auto");
+  await infoButton.click();
+  await expect(blueprintInfo).toContainText("Agent and AR controls are unavailable");
+  await infoButton.click();
+  await expect(localization).toBeHidden();
+  await expect(mapRecording.locator("summary")).toContainText("LiDAR map settings");
+  await expect(page.locator("#locCard + #mapRecordingConfig")).toBeVisible();
+  await expect(agent).toBeHidden();
+  await mapRecording.locator("summary").click();
+  await mapRecording.getByRole("button", { name: "Browse…" }).click();
+  await expect(mapRecording.getByLabel("Save map to")).toHaveValue("/tmp/apartment.map.db");
+  await expect(mapRecording.getByRole("button", { name: "Browse…" })).toHaveCSS("height", "34px");
+  await page.getByLabel("Blueprint", { exact: true }).selectOption("unitree-go2-ar");
+  await expect(robotSource).toHaveValue("simulated");
+  await expect(mapRecording).toBeHidden();
+  await expect(localization).toBeVisible();
+  await expect(agent).toBeVisible();
+  await expect(map).toHaveValue("/tmp/room.map.db");
   await expect(page.getByLabel("Startup log level")).toBeEnabled();
   await marker.click();
   await localizationSummary.click();

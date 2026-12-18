@@ -61,6 +61,8 @@ class DimOSManipulationAdapter:
         self.feedback: JointState | None = None
         self.gripper_positions: dict[str, float | None] = {}
         self.gripper_target: float | None = None
+        self._gripper_lock = threading.Lock()
+        self._gripper_generation = 0
         self.following_status: dict[str, Any] = {}
         self.following_status_at = 0.0
         self.endpoint_holding = False
@@ -259,7 +261,7 @@ class DimOSManipulationAdapter:
 
     def set_estop(self, value: bool) -> bool:
         if value:
-            self.gripper_target = None
+            self.invalidate_gripper_target()
         return bool(self.module._control_coordinator.set_estop(value))
 
     def quiesce(self) -> None:
@@ -272,26 +274,38 @@ class DimOSManipulationAdapter:
         self._planning_generation += 1
         self.module.clear_planned_path()
 
+    def invalidate_gripper_target(self) -> None:
+        with self._gripper_lock:
+            self._gripper_generation += 1
+            self.gripper_target = None
+
     def set_gripper_position(self, value: float, *, planning_group: str) -> CommandResult:
+        with self._gripper_lock:
+            generation = self._gripper_generation
         result = self.module.set_gripper_position(value, planning_group=planning_group)
-        if result.succeeded:
-            self.gripper_target = value
+        with self._gripper_lock:
+            if generation == self._gripper_generation and result.succeeded:
+                self.gripper_target = value
         return cast("CommandResult", result)
 
     def cancel(self) -> ExecutionResult:
+        self.invalidate_gripper_target()
         self._planning_generation += 1
         return cast("ExecutionResult", self.module.cancel())
 
-    def reset(self) -> CommandResult:
+    def recover_protection(self) -> bool:
         with self._protection_lock:
             if not self.module._control_coordinator.protection_resume():
-                raise ManipulationError(
-                    "protection",
-                    "Arm protection has not recovered; reconnect after a hardware fault",
-                )
-            # Publish recovery before runtime clears its stopped flag. Serialize
-            # with polling so an older paused response cannot relatch the stop.
+                return False
             self.protection = self.module._control_coordinator.protection_status()
+            return True
+
+    def reset(self) -> CommandResult:
+        if not self.recover_protection():
+            raise ManipulationError(
+                "protection",
+                "Arm protection has not recovered; reconnect after a hardware fault",
+            )
         # dimOS main returns to IDLE on a confirmed cancel. Its EXECUTING state
         # stays latched for uncertain outcomes, including a cancellation timeout.
         stopped = self.cancel()

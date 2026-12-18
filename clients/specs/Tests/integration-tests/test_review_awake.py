@@ -25,7 +25,7 @@ class ReviewAwakeTests(unittest.TestCase):
             events.extend(["prepare", "record", "restore", "handoff", "publish"])
             return 0
 
-        with patch.object(review, "arguments", return_value=review.ReviewOptions(prepare_only=False)), \
+        with patch.object(review, "arguments", return_value=review.ReviewOptions()), \
                 patch.object(review.subprocess, "check_output", return_value="1\n"), \
                 patch.object(review, "KeepAwake", Guard), \
                 patch.object(review, "_run", side_effect=coordinate):
@@ -33,7 +33,7 @@ class ReviewAwakeTests(unittest.TestCase):
         self.assertEqual(events, ["acquire", "prepare", "record", "restore", "handoff", "publish", "release"])
 
     def test_guard_releases_when_coordinator_raises(self):
-        with patch.object(review, "arguments", return_value=review.ReviewOptions(prepare_only=False)), \
+        with patch.object(review, "arguments", return_value=review.ReviewOptions()), \
                 patch.object(review.subprocess, "check_output", return_value="1\n"), \
                 patch.object(review, "KeepAwake") as guard, \
                 patch.object(review, "_run", side_effect=RuntimeError("handoff failed")):
@@ -41,14 +41,6 @@ class ReviewAwakeTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "handoff failed"):
                 review.main()
             guard.return_value.__exit__.assert_called_once()
-
-    def test_prepare_only_needs_no_editor_guard(self):
-        with patch.object(review, "arguments", return_value=review.ReviewOptions(prepare_only=True)), \
-                patch.object(review, "KeepAwake") as guard, \
-                patch.object(review, "_run", return_value=0):
-            self.assertEqual(review.main(), 0)
-            guard.assert_not_called()
-
 
 class SharedFocusBudgetTests(unittest.IsolatedAsyncioTestCase):
     async def test_aborted_budget_cannot_be_reset_by_a_new_output_directory(self):
@@ -59,7 +51,7 @@ class SharedFocusBudgetTests(unittest.IsolatedAsyncioTestCase):
             budget.with_suffix(".aborted").write_text("focus limit")
             output = root / "retry"
             output.mkdir()
-            args = review.ReviewOptions(focus_budget=budget, keep_open=False, mcp_config=None)
+            args = review.ReviewOptions(focus_budget=budget, mcp_config=None)
             with patch.object(review, "run_review", new_callable=AsyncMock,
                               side_effect=review.ReviewError("failed")), \
                     patch.object(review, "restore_source_project", new_callable=AsyncMock) as restore, \

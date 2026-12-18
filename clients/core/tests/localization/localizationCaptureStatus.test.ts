@@ -20,30 +20,31 @@ function view(overrides: Partial<ARModuleSessionState> = {}): ARModuleSessionSta
 }
 
 describe("localizationCaptureStatus", () => {
-  it("gives mapped-room guidance for VPS frames instead of asking for a marker", () => {
-    const session = view({ connection: "ready", capabilities: {
-      localization: { available: true, reason: null },
-    } as ARModuleSessionState["capabilities"] });
-    expect(localizationCaptureStatus(session, { phase: "capturing", lastError: null,
-      purpose: "headset" }).text).toBe("Scanning .\nLook around the mapped room");
-  });
-  it("asks for the marker while capturing fiducial frames and reports when the batch is being checked", () => {
-    const session = view({ connection: "ready", capabilities: {
-      localization: { available: true, reason: null },
-    } as ARModuleSessionState["capabilities"] });
-    expect(localizationCaptureStatus(session, { phase: "capturing", purpose: "robot", lastError: null }).text)
-      .toBe("Scanning .\nLook at the marker");
-    expect(localizationCaptureStatus(session, { phase: "awaiting_result", purpose: "robot", lastError: null }).text)
-      .toBe("Checking the capture…");
+  const ready = view({ connection: "ready", hasTrackingOrigin: true, capabilities: {
+    localization: { available: true, reason: null },
+  } as ARModuleSessionState["capabilities"] });
+
+  it("shows captured frames and elapsed result time even with an existing origin", () => {
+    expect(localizationCaptureStatus(ready, {
+      phase: "capturing", lastError: null, capturedCount: 1, observationCount: 3,
+    }).text).toBe("Capturing image 1/3");
+    expect(localizationCaptureStatus(ready, {
+      phase: "awaiting_result", lastError: null, elapsedS: 0.4,
+    }).text).toBe("Localizing · 0.4s");
   });
 
-  it("animates one, two, three dots and shows runtime scans despite an existing origin", () => {
-    const session = view({ connection: "ready", hasTrackingOrigin: true, capabilities: {
-      localization: { available: true, reason: null },
-    } as ARModuleSessionState["capabilities"] });
-    const episode = { phase: "capturing" as const, lastError: null };
-    expect([0, 0.45, 0.85, 1.25].map((t) => localizationCaptureStatus(session, episode, t).text))
-      .toEqual(["Scanning .\nLook at the marker", "Scanning ..\nLook at the marker", "Scanning ...\nLook at the marker", "Scanning .\nLook at the marker"]);
+  it("shows elapsed retries and counts down only when the server supplies a deadline", () => {
+    const retry = { phase: "waiting_for_retry" as const, lastError: null, elapsedS: 0.4 };
+    expect(localizationCaptureStatus(ready, retry).text).toBe("Retrying · 0.4s");
+    expect(localizationCaptureStatus(ready, { ...retry, serverRetryInS: 0.5 }).text).toBe("Retry in 0.5s");
+  });
+
+  it("preserves notices and permanent capture faults", () => {
+    const retry = { phase: "waiting_for_retry" as const, lastError: null, serverRetryInS: 0.5 };
+    expect(localizationCaptureStatus({ ...ready, localizationNotice: "Using marker" }, retry))
+      .toEqual({ text: "Using marker", color: "warn" });
+    expect(localizationCaptureStatus(ready, { phase: "failed", lastError: "Camera unavailable" }))
+      .toEqual({ text: "Capture failed — Camera unavailable", color: "error" });
   });
 
   it("returns portable tones", () => {
@@ -60,7 +61,7 @@ describe("localizationCaptureStatus", () => {
             navigation: {
               available: true,
               reason: null,
-              nav_goal: { preview: false, available: true, reason: null },
+              nav_goal: { available: true, reason: null },
               nav_joystick: { available: true, reason: null },
               nav_map: { available: false, reason: "Map unavailable" },
             },

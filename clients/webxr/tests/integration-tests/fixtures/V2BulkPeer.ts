@@ -9,7 +9,7 @@ export class V2BulkPeer {
   private ready = false;
   private assets = new Map<string, Value[]>();
   private waiting: Value[][] = [];
-  private upload: { id: number; bytes: Buffer; offset: number; captureId: string } | null = null;
+  private upload: { id: number; bytes: Buffer; offset: number; captureId: string; ackChunks: boolean } | null = null;
   private captureId: string | null = null;
   private captureSerial = 0;
   private mapSerial = 0;
@@ -25,6 +25,8 @@ export class V2BulkPeer {
             if (upload.captureId === this.captureId) this.onUpload(upload.bytes);
             this.bulk({ type: "bulk_upload_result", upload_id: upload.id,
               status: upload.captureId === this.captureId ? "accepted" : "rejected" });
+          } else if (upload?.ackChunks) {
+            this.bulk({ type: "bulk_upload_ack", upload_id: upload.id, received_bytes: upload.offset });
           }
           return;
         }
@@ -44,7 +46,7 @@ export class V2BulkPeer {
             this.bulk({ type: "bulk_upload_result", upload_id: request.upload_id, status: "rejected" });
             return;
           }
-          this.upload = { id: request.upload_id, bytes: Buffer.alloc(request.total_bytes), offset: 0, captureId: request.capture_id };
+          this.upload = { id: request.upload_id, bytes: Buffer.alloc(request.total_bytes), offset: 0, captureId: request.capture_id, ackChunks: request.ack_chunks === true };
           this.bulk({ type: "bulk_upload_ready", upload_id: request.upload_id });
         }
       });
@@ -85,7 +87,7 @@ export class V2BulkPeer {
       id, total_bytes: data.length, subscription_id: request.subscription_id, sequence: request.sequence,
       snapshot_sequence: ++this.mapSerial, odom_reference_id: "fixture-odom", source_generation: 0, shared_frame_id: "fixture-shared", map_odom_rotation: [0, 0, 0, 1],
       width, height, resolution, origin: [x - 6, y - 6], robot: [0, 0, 0],
-      height_count: 1, route_count: target ? 1 : 0, target, grid_included: true, grid_id: "a".repeat(64) });
+      height_count: 1, route_count: target ? 1 : 0, target: target ? [...target, 0] : null, grid_included: true, grid_id: "a".repeat(64) });
     for (const packet of fixtureBinaryPackets(data, id)) this.socket!.send(Buffer.from(packet));
   }
 
@@ -96,7 +98,6 @@ export class V2BulkPeer {
     if (result.plan) { result.plan_ref = this.asset("trajectory", result.plan); delete result.plan; }
     if (result.type === "manipulation_result" && result.trajectory) { result.plan_ref = this.asset("trajectory", result); delete result.trajectory; }
     if (result.type === "nav_goal" && result.path_poses) { result.route_ref = this.asset("route", result); delete result.path_poses; }
-    if (result.preview && typeof result.preview === "object") result.preview = this.prepare(result.preview);
     if (result.active_goal && typeof result.active_goal === "object") result.active_goal = this.prepare(result.active_goal);
     return result;
   }

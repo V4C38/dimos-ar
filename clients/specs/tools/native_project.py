@@ -1,4 +1,4 @@
-"""Prepare the same disposable native harness for compilation and Preview."""
+"""Prepare the temporary native harness for compilation and Preview."""
 import re
 import shutil
 from pathlib import Path
@@ -18,8 +18,8 @@ def prepare_harness(destination: Path, harness: Path) -> None:
     review_dir = destination / "Assets" / "Review"
     review_dir.mkdir(exist_ok=True)
     # The harness owns no domain code. Rebase its production imports to the
-    # location in the disposable Lens, keeping Vitest outside Assets.
-    # Only ship helpers reachable from this scenario. Reused review projects may
+    # temporary Assets/Review directory, keeping Vitest outside Assets.
+    # Only ship helpers reachable from this scenario. The same project may
     # previously have hosted the main scheduler, whose case helpers require its
     # ReviewScenario type and cannot compile against a standalone probe.
     helpers: dict[str, Path] = {}

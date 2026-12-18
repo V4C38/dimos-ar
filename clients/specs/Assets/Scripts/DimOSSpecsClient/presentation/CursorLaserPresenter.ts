@@ -77,7 +77,7 @@ export class CursorLaserRenderer implements LaserVisual {
 }
 
 /** Sample after SIK's late cursor update. Cursor parameters are the actual rendered endpoint. */
-export function readSikLaserPointers(): LaserPointer[] {
+export function readSikLaserPointers(capture?: { id: number; point: vec3 } | null): LaserPointer[] {
   const editor = global.deviceInfoSystem.isEditor();
   const mask = InteractorInputType.BothHands | (editor ? InteractorInputType.Mouse : 0);
   const cursors = CursorControllerProvider.getInstance();
@@ -96,6 +96,14 @@ export function readSikLaserPointers(): LaserPointer[] {
       if (index && thumb && [index.x, index.y, index.z, thumb.x, thumb.y, thumb.z].every(Number.isFinite)) {
         origin = index.add(thumb).uniformScale(0.5);
       }
+    }
+    if (capture?.id === interactor.inputType) {
+      const point = capture.point;
+      const direction = interactor.direction;
+      pointers.push({ id: interactor.inputType, active: tracked && interactor.isActive(),
+        origin: [origin.x, origin.y, origin.z], direction: direction ? [direction.x, direction.y, direction.z] : undefined,
+        cursor: [point.x, point.y, point.z], shown: true, opacity: 1 });
+      continue;
     }
     pointers.push({ id: interactor.inputType,
       active: tracked && interactor.isActive() && interactor.isTargeting() && cursor.enabled &&

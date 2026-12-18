@@ -2,7 +2,7 @@ import type { AgentDraftSnapshot } from "DimOSARClient.lspkg/Scripts/DimOSARClie
 import type { LidarDisplayPreferences, LidarDisplayMode } from "DimOSARClient.lspkg/Scripts/DimOSARClient/sensors/LidarDisplay";
 
 
-export type OperatingMode = import("DimOSARClient.lspkg/Scripts/DimOSARClient/ClientContracts").InteractionSnapshot["mode"];
+export type OperatingMode = import("DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/ControlPanelPresentation").OperatingMode;
 
 /** Facts for native views; page selection and frame placement stay in the host. */
 export interface SpecsUISnapshot {
@@ -22,6 +22,9 @@ export interface SpecsUISnapshot {
   surfaceCount: number | string;
   operatingMode: OperatingMode;
   agentAvailable: boolean;
+  agentInputEnabled: boolean;
+  agentPreviewAvailable: boolean;
+  microphoneLevel: number | null;
   speech: AgentDraftSnapshot | null;
   lidarAvailable: boolean;
   lidarMode: LidarDisplayMode;

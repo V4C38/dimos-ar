@@ -7,11 +7,12 @@ vi.mock("../mocks/UIKit.ts", () => {
     this.fire = callback;
     const unsubscribe = vi.fn(); fixture.subscriptions.push(unsubscribe); return unsubscribe;
   } });
+  const createIconButton = (parent: any, name: string) => ({ sceneObject: parent.makeChild(name), labelText: {},
+    button: { inactive: false, onTriggerDown: event(), onTriggerUp: event(),
+      interactable: { onHoverEnter: event(), onHoverExit: event() } } });
   return {
     SnapOS2Styles: { Secondary: "secondary", Primary: "primary", Special: "special" }, COLOR_WHITE: {},
-    createIconButton: (parent: any, name: string) => ({ sceneObject: parent.makeChild(name), labelText: {},
-      button: { inactive: false, onTriggerDown: event(), onTriggerUp: event(),
-        interactable: { onHoverEnter: event(), onHoverExit: event() } } }),
+    createIconButton,
     createText: (options: any) => ({ text: options.text }), configurePanelText: vi.fn(), panelButtonLayer: vi.fn(), uiMaterialLayer: vi.fn(),
     configureControlPanelFrame: vi.fn(), isFrameInitialized: (frame: Frame) => frame.initialized,
   };
@@ -57,6 +58,8 @@ it("routes arm commands through Core and releases native registrations", () => {
     expect(view.gripper.labelText.size).toBe(view.buttons.get("plan")!.labelText.size);
     expect(view.gripper.labelText.size).toBe(view.buttons.get("execute")!.labelText.size);
     expect(view.speedTitle.text).toBe("Movement speed");
+    expect(view.speed.size.y).toBe(2.25);
+    expect(view.speed.knobSize).toMatchObject({ x: 2.4, y: 2.4 });
     expect(view.panelPresenter.frame.allowScaling).toBe(false);
     const press = (key: string) => (view.buttons.get(key)!.button.onTriggerDown as any).fire();
     press("estop"); expect(core.action).toHaveBeenLastCalledWith("estop");

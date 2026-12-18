@@ -1,11 +1,25 @@
 import type { NavigationMapSnapshot, RobotDescription, ReadonlyFacts } from "DimOSARClient.lspkg/Scripts/DimOSARClient/ClientContracts";
 import type { NavigationMapController } from "DimOSARClient.lspkg/Scripts/DimOSARClient/navigation/NavigationMapProjection";
+import { NAVIGATION_MAP_MARKER_STYLE } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/WorldPresentation";
 import { AdaptiveStrokeRenderer, WorldMeshRenderer, circleMesh, sphereMesh, strokeMesh2D } from "../presentation/WorldMeshRenderer";
-import { createText, COLOR_WHITE } from "../presentation/UIKit";
+import { createText, COLOR_WHITE, createIconButton, setButtonSelected, uiMaterialLayer, type IconButtonResult } from "../presentation/UIKit";
 import { SpecsMapPixels, projectSpecsMap } from "./SpecsMapGesture";
 
 const IMAGE_MATERIAL = requireAsset("SpectaclesUIKit.lspkg/Materials/Image.mat") as Material;
+const POSE_MATERIAL = requireAsset("../../../Materials/PoseIndicator.mat") as Material;
 const SEGMENTS = 48;
+const CONTROL_SIZE = 2.3 * 1.3;
+
+const DISC_DIRECTIONS = [[0, 0], ...Array.from({ length: SEGMENTS + 1 }, (_, i) => {
+  const angle = i / SEGMENTS * Math.PI * 2;
+  return [Math.cos(angle), Math.sin(angle)];
+})];
+const DISC_INDICES = Array.from({ length: SEGMENTS }, (_, i) => [0, i + 1, i + 2]).flat();
+
+
+function sameCoordinates(a: readonly number[] | null, b: readonly number[] | null): boolean {
+  return a === b || (a !== null && b !== null && a.every((coordinate, i) => coordinate === b[i]));
+}
 
 /** Native map geometry; input, panel positioning and subscriptions are owned separately. */
 export class SpecsNavigationMapView {
@@ -18,25 +32,29 @@ export class SpecsNavigationMapView {
   private readonly robot: WorldMeshRenderer;
   private readonly target: WorldMeshRenderer;
   private readonly ghost: WorldMeshRenderer;
-  private readonly heading: AdaptiveStrokeRenderer;
+  private readonly heading: WorldMeshRenderer;
   private readonly tether: AdaptiveStrokeRenderer;
   private readonly resizeLeft: WorldMeshRenderer;
   private readonly resizeRight: WorldMeshRenderer;
-  private readonly compass: WorldMeshRenderer;
-  private readonly follow: WorldMeshRenderer;
-  private readonly compassIcon: WorldMeshRenderer;
-  private readonly followIcon: WorldMeshRenderer;
+  readonly compass: IconButtonResult;
+  readonly follow: IconButtonResult;
   private readonly recenter: WorldMeshRenderer;
   private readonly scale: AdaptiveStrokeRenderer;
   private readonly scaleLabel: Text;
   private debugRoot: SceneObject | null = null;
   private debugBox: AdaptiveStrokeRenderer | null = null;
   private debugAxes: AdaptiveStrokeRenderer[] = [];
+  private debugFrame: ReturnType<typeof projectSpecsMap> | null = null;
+  private debugDescription: ReadonlyFacts<RobotDescription> | null = null;
+  private compassSelected: boolean | null = null;
+  private followSelected: boolean | null = null;
   private debugKey = "";
   private projected: ReturnType<typeof projectSpecsMap> | null = null;
   private readonly pixels = new SpecsMapPixels();
   private texture: Texture | null = null;
   private textureWidth = 0;
+  private discPositions: number[] = [];
+  private readonly discUvs: number[] = [];
   private textureHeight = 0;
   private padded = new Uint8Array(0);
   private lastSnapshot: NavigationMapSnapshot | null = null;
@@ -51,9 +69,9 @@ export class SpecsNavigationMapView {
   private disposed = false;
   private textureUploads = 0;
   private geometryUpdates = 0;
-  private readonly updateMilliseconds = new Uint32Array(32);
-  private updateSamples = 0;
-  private worstUpdateMs = 0;
+  private readonly updateMilliseconds: number[] = [];
+  private nextUpdateSample = 0;
+  private updateTiming: { p95UpdateMs: number; worstUpdateMs: number } | null = null;
 
   constructor(parent: SceneObject) {
     this.root = global.scene.createSceneObject("SpecsNavigationMap"); this.root.setParent(parent);
@@ -63,23 +81,26 @@ export class SpecsNavigationMapView {
     this.rim = new WorldMeshRenderer(this.root, "NavigationMapRim");
     this.route = new AdaptiveStrokeRenderer(this.dataRoot, "NavigationMapRoute");
     this.route.minimumPixels = 1;
-    this.heading = new AdaptiveStrokeRenderer(this.dataRoot, "NavigationMapHeading");
+    this.heading = this.arrow("NavigationMapHeading", 1);
     this.tether = new AdaptiveStrokeRenderer(this.dataRoot, "NavigationMapTether");
     this.robot = this.marker("NavigationMapRobot", 0.8);
-    this.target = new WorldMeshRenderer(this.dataRoot, "NavigationMapTarget");
-    // Flat arrow pointing to map north.
-    this.target.triangles([0, 0, -1.5, -0.9, 0, 0.9, 0, 0, 0.45, 0.9, 0, 0.9],
-      [0, 1, 2, 0, 2, 3], [1, 1, 1, 1], undefined, [0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]);
+    this.target = this.arrow("NavigationMapTarget", 1.8);
+    const targetSphereRadius = 0.65;
+    const targetSphere = this.marker("NavigationMapTargetSphere", targetSphereRadius, this.target.object, POSE_MATERIAL);
+    targetSphere.object.getTransform().setLocalPosition(new vec3(0, targetSphereRadius, 0));
+    targetSphere.visual.setRenderOrder(2);
     this.ghost = this.marker("NavigationMapGhost", 0.9);
     this.ghost.hide();
-    this.heading.segments([[0, 0, 0], [0.9, 0, 0]], 0.2, 1, 10000, 0);
     this.tether.segments([[0, 0.2, 0], [0, 3.3, 0]], 0.1, 1, 0.2, 0.2);
     this.resizeLeft = new WorldMeshRenderer(this.root, "NavigationMapResizeLeft");
     this.resizeRight = new WorldMeshRenderer(this.root, "NavigationMapResizeRight");
-    this.compass = new WorldMeshRenderer(this.root, "NavigationMapCompass");
-    this.follow = new WorldMeshRenderer(this.root, "NavigationMapFollow");
-    this.compassIcon = new WorldMeshRenderer(this.root, "NavigationMapCompassIcon");
-    this.followIcon = new WorldMeshRenderer(this.root, "NavigationMapFollowIcon");
+    this.compass = this.control("NavigationMapCompassHit", [
+      [0,0.7,-0.45,-0.55],[-0.45,-0.55,0,-0.3],[0,-0.3,0.45,-0.55],[0.45,-0.55,0,0.7],
+    ]);
+    this.follow = this.control("NavigationMapFollowHit", [
+      [-0.5,0.6,0.5,0.6],[0.5,0.6,0.3,0.1],[0.3,0.1,0.55,-0.2],
+      [0.55,-0.2,-0.55,-0.2],[-0.55,-0.2,-0.3,0.1],[-0.3,0.1,-0.5,0.6],[0,-0.2,0,-0.8],
+    ]);
     this.recenter = new WorldMeshRenderer(this.dataRoot, "NavigationMapRecenter");
     this.scale = new AdaptiveStrokeRenderer(this.root, "NavigationMapScale");
     this.scaleLabel = createText({ parent: this.root, name: "NavigationMapScaleLabel", text: "Loading map…", fontSize: 18, color: COLOR_WHITE,
@@ -87,8 +108,15 @@ export class SpecsNavigationMapView {
       worldSpaceRect: Rect.create(-4, 4, -1, 1) });
     this.scaleLabel.getSceneObject().getTransform().setLocalRotation(quat.angleAxis(-Math.PI / 2, vec3.right()));
   }
-  private marker(name: string, radius: number): WorldMeshRenderer {
-    const visual = new WorldMeshRenderer(this.dataRoot, name), geometry = sphereMesh(radius, 12, 8);
+  private arrow(name: string, sizeCm: number): WorldMeshRenderer {
+    const visual = new WorldMeshRenderer(this.dataRoot, name);
+    const { arrow, arrowIndices } = NAVIGATION_MAP_MARKER_STYLE;
+    visual.triangles(arrow.flatMap(([x, y]) => [x * sizeCm, 0, -y * sizeCm]), arrowIndices, [1, 1, 1, 1]);
+    visual.visual.setRenderOrder(1);
+    return visual;
+  }
+  private marker(name: string, radius: number, parent = this.dataRoot, material?: Material): WorldMeshRenderer {
+    const visual = new WorldMeshRenderer(parent, name, material), geometry = sphereMesh(radius, 12, 8);
     visual.triangles(geometry.positions, geometry.indices, [1, 1, 1, 1], undefined, geometry.normals);
     return visual;
   }
@@ -119,27 +147,31 @@ export class SpecsNavigationMapView {
     this.dataRoot.getTransform().setLocalRotation(quat.angleAxis(radians, vec3.up()));
   }
   draw(snapshot: NavigationMapSnapshot, viewport: NavigationMapController, diameterM: number, ghost: readonly [number, number] | null,
-    compassEnabled = true, debug = false, robotDescription: ReadonlyFacts<RobotDescription> | null = null): void {
+    debug = false, robotDescription: ReadonlyFacts<RobotDescription> | null = null): void {
     if (this.disposed || !this.root.enabled) return;
     const startedAt = Date.now();
     const wasLoading = this.loadingDiameter !== 0;
     this.loadingDiameter = 0;
-    this.background.hide();
+    if (wasLoading) this.background.hide();
     const converted = this.pixels.update(snapshot);
     if (converted) this.uploadTexture(snapshot.width, snapshot.height, converted);
     const center = viewport.centerM;
     const previous = this.lastSnapshot;
-    const viewportChanged = center !== this.lastCenter || viewport.radiusM !== this.lastRadius || diameterM !== this.lastDiameter;
-    const changed = snapshot !== previous || viewportChanged;
+    const viewportChanged = !sameCoordinates(center, this.lastCenter) ||
+      viewport.radiusM !== this.lastRadius || diameterM !== this.lastDiameter;
+    const robotChanged = !previous || viewportChanged || !sameCoordinates(snapshot.robot, previous.robot);
+    const targetChanged = !previous || viewportChanged || !sameCoordinates(snapshot.target, previous.target);
+    const routeChanged = !previous || viewportChanged || (previous.route !== snapshot.route &&
+      (previous.route.length !== snapshot.route.length ||
+        snapshot.route.some((segment, i) => !sameCoordinates(segment, previous.route[i]))));
+    const discChanged = !previous || viewportChanged || previous.width !== snapshot.width || previous.height !== snapshot.height ||
+      previous.resolution !== snapshot.resolution || !sameCoordinates(previous.origin, snapshot.origin);
+    if (discChanged) this.drawDisc(snapshot, center, viewport.radiusM, diameterM * 50);
+    const changed = robotChanged || targetChanged || routeChanged || wasLoading;
+    if (discChanged || changed) this.geometryUpdates++;
     if (changed) {
-      this.geometryUpdates++;
-      const routeChanged = !previous || viewportChanged || previous.route.length !== snapshot.route.length ||
-        snapshot.route.some((segment, i) => segment.some((coordinate, j) => coordinate !== previous.route[i][j]));
       const frame = projectSpecsMap(snapshot, viewport, diameterM, routeChanged), radiusCm = frame.radius * 100;
-      this.projected = frame;
-      if (!previous || viewportChanged || previous.width !== snapshot.width || previous.height !== snapshot.height ||
-          previous.resolution !== snapshot.resolution || previous.origin[0] !== snapshot.origin[0] || previous.origin[1] !== snapshot.origin[1])
-        this.drawDisc(snapshot, center, viewport.radiusM, radiusCm);
+      if (robotChanged) this.projected = frame;
       if (diameterM !== this.lastDiameter || wasLoading) {
         const ring = circleMesh(radiusCm * 1.015, radiusCm * 0.05, 1, SEGMENTS);
         this.rim.triangles(ring.positions, ring.indices, [0.125, 0.125, 0.13, 1]);
@@ -161,20 +193,34 @@ export class SpecsNavigationMapView {
           }
           distance += length;
         }
-        this.route.segments(segments, 0.15, 1, 10000, 0, true, [1, 1, 1], opacities);
+        this.route.segments(segments, NAVIGATION_MAP_MARKER_STYLE.routeWidthM * 100, 1, 10000, 0, true, [1, 1, 1], opacities);
       }
-      this.robot.object.enabled = frame.robotVisible;
-      this.heading.object.enabled = frame.robotVisible;
-      this.tether.object.enabled = frame.robotVisible;
-      if (frame.robotVisible) {
-        const x = frame.robot[0] * 100, z = -frame.robot[1] * 100, yaw = snapshot.robot[2];
-        this.robot.object.getTransform().setLocalPosition(new vec3(x, 4, z));
-        this.heading.object.getTransform().setLocalPosition(new vec3(x, 0.2, z));
-        this.heading.object.getTransform().setLocalRotation(quat.angleAxis(yaw, vec3.up()));
-        this.tether.object.getTransform().setLocalPosition(new vec3(x, 0, z));
+      if (robotChanged) {
+        this.robot.object.enabled = frame.robotVisible;
+        this.heading.object.enabled = frame.robotVisible;
+        this.tether.object.enabled = frame.robotVisible;
+        if (frame.robotVisible) {
+          const x = frame.robot[0] * 100, z = -frame.robot[1] * 100, yaw = snapshot.robot[2];
+          this.robot.object.getTransform().setLocalPosition(new vec3(x, 4, z));
+          this.heading.object.getTransform().setLocalPosition(new vec3(x, NAVIGATION_MAP_MARKER_STYLE.headingHeightM * 100, z));
+          this.heading.object.getTransform().setLocalRotation(quat.angleAxis(yaw, vec3.up()));
+          this.tether.object.getTransform().setLocalPosition(new vec3(x, 0, z));
+        }
+        this.recenter.object.enabled = frame.recenter !== null;
+        if (frame.recenter) {
+          this.recenter.object.getTransform().setLocalPosition(new vec3(frame.recenter[0] * 100, 1, -frame.recenter[1] * 100));
+          this.recenter.object.getTransform().setLocalRotation(quat.angleAxis(Math.atan2(frame.robot[1], frame.robot[0]), vec3.up()));
+        }
       }
-      this.target.object.enabled = frame.target !== null;
-      if (frame.target) this.target.object.getTransform().setLocalPosition(new vec3(frame.target[0] * 100, 0.9, -frame.target[1] * 100));
+      if (targetChanged) {
+        this.target.object.enabled = frame.target !== null;
+        if (frame.target && snapshot.target) {
+          const transform = this.target.object.getTransform();
+          transform.setLocalPosition(new vec3(
+            frame.target[0] * 100, NAVIGATION_MAP_MARKER_STYLE.targetHeightM * 100, -frame.target[1] * 100));
+          transform.setLocalRotation(quat.angleAxis(snapshot.target[2], vec3.up()));
+        }
+      }
       if (viewportChanged || !previous) {
         const bar = frame.scaleHalfWidthM * 100, barZ = -radiusCm * 0.72;
         this.scale.segments([[-bar, 0.3, barZ], [bar, 0.3, barZ], [-bar, 0.3, barZ - 0.3], [-bar, 0.3, barZ + 0.3],
@@ -182,34 +228,30 @@ export class SpecsNavigationMapView {
         this.scaleLabel.text = `${Number(frame.scaleM.toPrecision(3))} m`;
         this.scaleLabel.getSceneObject().getTransform().setLocalPosition(new vec3(0, 0.4, barZ - 0.6));
       }
-      this.recenter.object.enabled = frame.recenter !== null;
-      if (frame.recenter) {
-        this.recenter.object.getTransform().setLocalPosition(new vec3(frame.recenter[0] * 100, 1, -frame.recenter[1] * 100));
-        this.recenter.object.getTransform().setLocalRotation(quat.angleAxis(Math.atan2(frame.robot[1], frame.robot[0]), vec3.up()));
-      }
       this.ensureControls(radiusCm);
-      this.lastSnapshot = snapshot; this.lastCenter = center; this.lastRadius = viewport.radiusM; this.lastDiameter = diameterM;
     }
-    this.compass.setColor(compassEnabled ? [0.9, 0.9, 0.9, 1] : [0.35, 0.35, 0.35, 1]);
-    this.follow.setColor(viewport.followingRobot ? [0.9, 0.9, 0.9, 1] : [0.35, 0.35, 0.35, 1]);
-    this.compassIcon.setColor(compassEnabled ? [0.1, 0.1, 0.1, 1] : [1, 1, 1, 1]);
-    this.followIcon.setColor(viewport.followingRobot ? [0.1, 0.1, 0.1, 1] : [1, 1, 1, 1]);
+    this.lastSnapshot = snapshot; this.lastCenter = center; this.lastRadius = viewport.radiusM; this.lastDiameter = diameterM;
+
     if (this.projected) this.drawDebug(snapshot, this.projected, debug, robotDescription);
-    if (ghost !== this.lastGhost) {
+    if (!sameCoordinates(ghost, this.lastGhost)) {
       this.ghost.object.enabled = ghost !== null;
       if (ghost) this.ghost.object.getTransform().setLocalPosition(new vec3(ghost[0] * 100, 0.9, -ghost[1] * 100));
       this.lastGhost = ghost;
     }
-    if (changed || converted) {
-      const elapsed = Math.max(0, Date.now() - startedAt);
-      this.updateMilliseconds[Math.min(this.updateMilliseconds.length - 1, elapsed)]++;
-      this.updateSamples++; this.worstUpdateMs = Math.max(this.worstUpdateMs, elapsed);
+    if (discChanged || changed || converted) {
+      this.updateMilliseconds[this.nextUpdateSample] = Math.max(0, Date.now() - startedAt);
+      this.nextUpdateSample = (this.nextUpdateSample + 1) % 64;
+      this.updateTiming = null;
     }
   }
   private drawDebug(snapshot: NavigationMapSnapshot, frame: ReturnType<typeof projectSpecsMap>,
     enabled: boolean, description: ReadonlyFacts<RobotDescription> | null): void {
-    if (!enabled || !description) { if (this.debugRoot) this.debugRoot.enabled = false; return; }
-    const [length, width, height] = description.body_bounds_m;
+    const visibleDescription = enabled ? description : null;
+    if (this.debugFrame === frame && this.debugDescription === visibleDescription) return;
+    this.debugFrame = frame;
+    this.debugDescription = visibleDescription;
+    if (!visibleDescription) { if (this.debugRoot) this.debugRoot.enabled = false; return; }
+    const [length, width, height] = visibleDescription.body_bounds_m;
     const extent = Math.max(Math.hypot(length, width) / 2, 0.24) / frame.metersPerUnit;
     if (Math.hypot(...frame.robot) + extent > frame.radius) { if (this.debugRoot) this.debugRoot.enabled = false; return; }
     if (!this.debugRoot) {
@@ -219,13 +261,13 @@ export class SpecsNavigationMapView {
     }
     this.debugRoot.enabled = true;
     const transform = this.debugRoot.getTransform();
-    transform.setLocalPosition(new vec3(frame.robot[0] * 100, 0.2 + description.base_height_m * 100 / frame.metersPerUnit, -frame.robot[1] * 100));
+    transform.setLocalPosition(new vec3(frame.robot[0] * 100, 0.2 + visibleDescription.base_height_m * 100 / frame.metersPerUnit, -frame.robot[1] * 100));
     transform.setLocalRotation(quat.angleAxis(snapshot.robot[2], vec3.up()));
     transform.setLocalScale(vec3.one().uniformScale(1 / frame.metersPerUnit));
-    const key = `${length},${width},${height},${description.base_height_m}`;
+    const key = `${length},${width},${height},${visibleDescription.base_height_m}`;
     if (this.debugKey === key) return;
     this.debugKey = key;
-    const minY = -description.base_height_m * 100, maxY = minY + height * 100, hx = length * 50, hz = width * 50;
+    const minY = -visibleDescription.base_height_m * 100, maxY = minY + height * 100, hx = length * 50, hz = width * 50;
     const corners: [number, number, number][] = [];
     for (const y of [minY, maxY]) for (const x of [-hx, hx]) for (const z of [-hz, hz]) corners.push([x, y, z]);
     const points: [number, number, number][] = [];
@@ -235,6 +277,27 @@ export class SpecsNavigationMapView {
     const colors: [number, number, number][] = [[1,0,0],[0,1,0],[0,0,1]];
     axes.forEach((end, index) => this.debugAxes[index].segments([[0,0,0],end], 0.15, 1, 10000, 0, false, colors[index]));
   }
+  private control(name: string, lines: number[][]): IconButtonResult {
+    const control = createIconButton(this.root, name, "", CONTROL_SIZE, CONTROL_SIZE, vec3.zero());
+    control.labelText.getSceneObject().enabled = false;
+    control.sceneObject.getTransform().setLocalRotation(quat.angleAxis(-Math.PI / 2, vec3.right()));
+    const icon = new WorldMeshRenderer(control.sceneObject, name + "Icon");
+    const glyph = strokeMesh2D(lines, lines.map(() => 1), 0.13, "xy", 1.3);
+    icon.object.getTransform().setLocalPosition(new vec3(0, 0, 0.4));
+    uiMaterialLayer(icon.visual, 14);
+    icon.triangles(glyph.positions, glyph.indices, [1, 1, 1, 1]);
+    return control;
+  }
+  setControls(compass: boolean, follow: boolean): void {
+    if (compass !== this.compassSelected) {
+      this.compassSelected = compass;
+      setButtonSelected(this.compass.button, compass, true);
+    }
+    if (follow !== this.followSelected) {
+      this.followSelected = follow;
+      setButtonSelected(this.follow.button, follow, true);
+    }
+  }
   private drawControls(radius: number): void {
     const handle = strokeMesh2D([[-0.5, -2.8, -0.8, -1.4], [-0.8, -1.4, -0.9, 0],
       [-0.9, 0, -0.8, 1.4], [-0.8, 1.4, -0.5, 2.8]], [1, 1, 1, 1], 0.3, "xz");
@@ -243,20 +306,8 @@ export class SpecsNavigationMapView {
       mesh.object.getTransform().setLocalPosition(new vec3(side * radius * 1.08, 0.2, 0));
       mesh.object.getTransform().setLocalRotation(side === 1 ? quat.angleAxis(Math.PI, vec3.up()) : quat.quatIdentity());
     }
-    const button = circleMesh(1.15, 1.15, 1, 24);
-    for (const [mesh, x] of [[this.compass, -1.3], [this.follow, 1.3]] as const) {
-      mesh.triangles(button.positions, button.indices, [0.9, 0.9, 0.9, 1]);
-      mesh.object.getTransform().setLocalPosition(new vec3(x, 0.25, radius + 2));
-    }
-    const icons = [
-      { mesh: this.compassIcon, x: -1.3, lines: [[0,0.7,-0.45,-0.55],[-0.45,-0.55,0,-0.3],[0,-0.3,0.45,-0.55],[0.45,-0.55,0,0.7]] },
-      { mesh: this.followIcon, x: 1.3, lines: [[-0.5,0.6,0.5,0.6],[0.5,0.6,0.3,0.1],[0.3,0.1,0.55,-0.2],
-        [0.55,-0.2,-0.55,-0.2],[-0.55,-0.2,-0.3,0.1],[-0.3,0.1,-0.5,0.6],[0,-0.2,0,-0.8]] },
-    ];
-    for (const icon of icons) {
-      const glyph = strokeMesh2D(icon.lines, icon.lines.map(() => 1), 0.13, "xz");
-      icon.mesh.triangles(glyph.positions, glyph.indices, [0.1, 0.1, 0.1, 1]);
-      icon.mesh.object.getTransform().setLocalPosition(new vec3(icon.x, 0.4, radius + 2));
+    for (const [control, side] of [[this.compass, -1], [this.follow, 1]] as const) {
+      control.sceneObject.getTransform().setLocalPosition(new vec3(side * (CONTROL_SIZE + 0.4) / 2, 0.25, radius + CONTROL_SIZE / 2 + 0.85));
     }
     const arrow = strokeMesh2D([[-0.65, -0.55, 0.65, 0], [0.65, 0, -0.65, 0.55]], [1, 1], 0.22, "xz");
     this.recenter.triangles(arrow.positions, arrow.indices, [1, 1, 1, 1]);
@@ -269,21 +320,23 @@ export class SpecsNavigationMapView {
   clear(): void {
     if (this.lastSnapshot === null) return;
     this.lastSnapshot = null; this.lastCenter = null; this.lastGhost = null;
-    this.projected = null;
+    this.projected = null; this.debugFrame = null; this.debugDescription = null;
     this.disc.hide(); this.route.hide(); this.robot.hide(); this.target.hide(); this.ghost.hide();
     this.heading.hide(); this.tether.hide(); this.pixels.clear();
     if (this.debugRoot) this.debugRoot.enabled = false;
   }
-  loading(diameterM: number): void {
+  loading(diameterM: number, available = true): void {
     if (!this.root.enabled || this.disposed) return;
     this.clear();
+    const label = available ? "Loading map…" : "";
+    if (this.scaleLabel.text !== label) this.scaleLabel.text = label;
     if (diameterM === this.loadingDiameter) return;
     this.loadingDiameter = diameterM;
     const radius = diameterM * 50, disc = circleMesh(radius, radius, 1, SEGMENTS), rim = circleMesh(radius * 1.015, radius * 0.05, 1, SEGMENTS);
     this.background.triangles(disc.positions, disc.indices, [0.125, 0.125, 0.13, 1]);
     this.rim.triangles(rim.positions, rim.indices, [0.2, 0.2, 0.2, 1]);
-    this.scale.hide(); this.target.hide(); this.robot.hide(); this.ghost.hide(); this.recenter.hide();
-    this.scaleLabel.text = "Loading map…";
+    this.scale.hide(); this.target.hide(); this.robot.hide(); this.heading.hide(); this.tether.hide();
+    this.ghost.hide(); this.recenter.hide();
     this.scaleLabel.getSceneObject().getTransform().setLocalPosition(new vec3(0, 0.4, 0));
     this.ensureControls(radius);
   }
@@ -305,26 +358,30 @@ export class SpecsNavigationMapView {
   }
   diagnostics(): { textureUploads: number; geometryUpdates: number; textureBytes: number; visible: boolean;
     updateSamples: number; p95UpdateMs: number; worstUpdateMs: number } {
-    const threshold = Math.ceil(this.updateSamples * 0.95);
-    let count = 0, p95 = 0;
-    for (let i = 0; i < this.updateMilliseconds.length && count < threshold; i++) { count += this.updateMilliseconds[i]; p95 = i; }
+    if (!this.updateTiming) {
+      const samples = this.updateMilliseconds.slice().sort((a, b) => a - b);
+      this.updateTiming = {
+        p95UpdateMs: samples[Math.ceil(samples.length * 0.95) - 1] ?? 0,
+        worstUpdateMs: samples[samples.length - 1] ?? 0,
+      };
+    }
     return { textureUploads: this.textureUploads, geometryUpdates: this.geometryUpdates,
-      textureBytes: this.padded.byteLength, visible: this.root.enabled, updateSamples: this.updateSamples,
-      p95UpdateMs: p95, worstUpdateMs: this.worstUpdateMs };
+      textureBytes: this.padded.byteLength, visible: this.root.enabled, updateSamples: this.updateMilliseconds.length,
+      ...this.updateTiming };
   }
   private drawDisc(snapshot: NavigationMapSnapshot, center: readonly [number, number], radiusM: number, radiusCm: number): void {
-    const positions: number[] = [0, 0, 0], uvs: number[] = [], indices: number[] = [];
-    const uv = (x: number, y: number) => {
-      uvs.push((1 + (center[0] + x * radiusM - snapshot.origin[0]) / snapshot.resolution) / this.textureWidth,
-        (1 + (center[1] + y * radiusM - snapshot.origin[1]) / snapshot.resolution) / this.textureHeight);
-    };
-    uv(0, 0);
-    for (let i = 0; i <= SEGMENTS; i++) {
-      const a = i / SEGMENTS * Math.PI * 2, x = Math.cos(a), y = Math.sin(a);
-      positions.push(x * radiusCm, 0, -y * radiusCm); uv(x, y);
-      if (i) indices.push(0, i, i + 1);
+    if (!this.discPositions.length || radiusCm !== this.lastDiameter * 50) {
+      this.discPositions = DISC_DIRECTIONS.flatMap(([x, y]) => [x * radiusCm, 0, -y * radiusCm]);
     }
-    this.disc.triangles(positions, indices, [1, 1, 1, 1], uvs);
+    const gridX = (center[0] - snapshot.origin[0]) / snapshot.resolution;
+    const gridY = (center[1] - snapshot.origin[1]) / snapshot.resolution;
+    const gridRadius = radiusM / snapshot.resolution;
+    this.discUvs.length = 0;
+    for (const [x, y] of DISC_DIRECTIONS) {
+      this.discUvs.push((1 + gridX + x * gridRadius) / this.textureWidth,
+        (1 + gridY + y * gridRadius) / this.textureHeight);
+    }
+    this.disc.triangles(this.discPositions, DISC_INDICES, [1, 1, 1, 1], this.discUvs);
   }
   dispose(): void { if (!this.disposed) { this.disposed = true; this.pixels.clear(); this.root.destroy(); this.texture = null; } }
 }

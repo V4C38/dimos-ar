@@ -1,19 +1,26 @@
 import * as THREE from "three";
 import { Text } from "troika-three-text";
+import type { AgentLabel } from "@dimos-ar-client/agent/AgentDraftSession";
 import { ROBOT_LABEL_STYLE } from "@dimos-ar-client/presentation/WorldPresentation";
 import { UI_FONT_REGULAR, UI_FONT_SEMIBOLD, syncText } from "./SceneResources";
+
 const TAG_WIDTH = ROBOT_LABEL_STYLE.widthM,
   TAG_PADDING = ROBOT_LABEL_STYLE.paddingM;
 export class RobotMarkerLabel extends THREE.Group {
   private feedbackKey = "";
   readonly tagTitle = new Text();
   readonly tagStatus = new Text();
+  readonly tagAgent = new Text();
   readonly tagMessage = new Text();
   readonly tagDot: THREE.Mesh<THREE.ShapeGeometry, THREE.MeshBasicMaterial>;
   constructor() {
     super();
 
     this.name = "RobotMarkerLabel";
+    this.tagAgent.name = "RobotAgentStatus";
+    this.tagMessage.position.y = ROBOT_LABEL_STYLE.detail.yM;
+    this.tagAgent.position.y = ROBOT_LABEL_STYLE.agent.yM;
+    this.tagAgent.visible = false;
     this.tagDot = new THREE.Mesh(
       new THREE.ShapeGeometry(
         new THREE.Shape().absarc(
@@ -41,6 +48,7 @@ export class RobotMarkerLabel extends THREE.Group {
         ROBOT_LABEL_STYLE.activity.emM,
         0xffffff,
       ],
+      [this.tagAgent, UI_FONT_REGULAR, ROBOT_LABEL_STYLE.agent.emM, 0xffffff],
       [
         this.tagMessage,
         UI_FONT_REGULAR,
@@ -63,12 +71,20 @@ export class RobotMarkerLabel extends THREE.Group {
       this.tagDot,
       this.tagTitle,
       this.tagStatus,
+      this.tagAgent,
       this.tagMessage,
     ].entries()) {
       child.position.z = index === 0 ? 0 : 0.001;
       child.renderOrder = 20 + Math.min(index, 2);
       this.add(child);
     }
+  }
+  setAgentLabel(label: AgentLabel | null): void {
+    this.tagMessage.position.y = label ? ROBOT_LABEL_STYLE.detail.agentYM : ROBOT_LABEL_STYLE.detail.yM;
+    if (this.tagAgent.text === (label ?? "") && this.tagAgent.visible === !!label) return;
+    this.tagAgent.text = label ?? "";
+    this.tagAgent.visible = !!label;
+    syncText(this.tagAgent);
   }
   setFeedback(
     title: string,
@@ -87,11 +103,11 @@ export class RobotMarkerLabel extends THREE.Group {
     this.tagMessage.visible = detail.length > 0;
     this.tagTitle.position.y = ROBOT_LABEL_STYLE.title.yM;
     this.tagStatus.position.y = ROBOT_LABEL_STYLE.activity.yM;
-    this.tagMessage.position.y = ROBOT_LABEL_STYLE.detail.yM;
     this.tagDot.position.set(-0.06, ROBOT_LABEL_STYLE.dot.yM, 0.001);
     this.tagDot.material.color.setHex(color);
-    syncText(this.tagTitle, this.tagStatus, this.tagMessage);
-    if (typeof Worker !== "undefined")
+    syncText(this.tagMessage);
+    if (typeof Worker !== "undefined") {
+      this.tagStatus.sync();
       this.tagTitle.sync(() => {
         const bounds = this.tagTitle.textRenderInfo?.blockBounds;
         if (!bounds) return;
@@ -99,5 +115,6 @@ export class RobotMarkerLabel extends THREE.Group {
           -(bounds[2] - bounds[0] + ROBOT_LABEL_STYLE.dot.gapM) / 2 +
           ROBOT_LABEL_STYLE.dot.radiusM;
       });
+    }
   }
 }

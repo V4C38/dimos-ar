@@ -1,172 +1,110 @@
-import type { RecognitionPort } from "DimOSARClient.lspkg/Scripts/DimOSARClient/agent/AgentDraftSession";
+import { ReplyPlayback, type MicrophonePort } from "DimOSARClient.lspkg/Scripts/DimOSARClient/agent/AgentDraftSession";
 
-/** stop/finish keep separate generations so delayed native callbacks cannot revive a draft. */
-export class SpecsRecognition implements RecognitionPort {
-  private generation = 0;
-  private active = false;
-  private ended: (() => void) | null = null;
-  private pendingStop: Promise<void> = Promise.resolve();
-  private finishingUntil: number | null = null;
+const SAMPLE_RATE = 24000;
 
-  constructor(private readonly module: AsrModule) {}
+export class SpecsMicrophone implements MicrophonePort {
+  private readonly input: MicrophoneAudioProvider;
+  private receive: ((samples: Float32Array) => void) | null = null;
+  private failure: ((reason: string) => void) | null = null;
+  private onFirstFrame: (() => void) | null = null;
+  private lastFrame = 0;
+  private buffer = new Float32Array(0);
 
-  start(onText: (text: string, final: boolean) => void, onError: (reason: string) => void,
-    onEnd: () => void, onStarted: () => void): void {
-    const generation = ++this.generation;
-    this.active = true; this.ended = onEnd; this.finishingUntil = null;
-    void this.pendingStop.then(() => {
-      if (generation !== this.generation || !this.active) return;
-      try {
-        const options = AsrModule.AsrTranscriptionOptions.create();
-        options.mode = AsrModule.AsrMode.HighAccuracy;
-        options.silenceUntilTerminationMs = 1000;
-        options.onTranscriptionUpdateEvent.add(event => {
-          if (generation !== this.generation || !this.active) return;
-          onText(event.text, event.isFinal);
-          // Snap ASR keeps listening after a final fragment. Only the final
-          // fragment after release should end the native recording.
-          if (event.isFinal && this.finishingUntil !== null) this.end();
-        });
-        options.onTranscriptionErrorEvent.add(code => {
-          if (generation !== this.generation || !this.active) return;
-          print(`Speech recognition failed (Snap ASR status ${code})`);
-          onError(code === AsrModule.AsrStatusCode.Unauthenticated ? "sign in to Spectacles to use speech recognition" :
-            code === AsrModule.AsrStatusCode.NoInternet ? "Spectacles needs an internet connection for speech recognition" :
-            `Spectacles speech recognition failed (status ${code})`);
-        });
-        this.module.startTranscribing(options); onStarted();
-      } catch (error) { if (generation === this.generation) onError(String(error)); }
+  constructor(track: AudioTrackAsset) {
+    this.input = track.control as MicrophoneAudioProvider;
+  }
+
+  start(samples: (data: Float32Array) => void, error: (reason: string) => void, started: () => void): void {
+    this.stop();
+    try {
+      this.input.sampleRate = SAMPLE_RATE;
+      this.input.start();
+      this.receive = samples;
+      this.failure = error;
+      this.buffer = new Float32Array(this.input.maxFrameSize);
+      this.lastFrame = getTime();
+      this.onFirstFrame = started;
+    } catch (reason) { this.stop(); error(String(reason)); }
+  }
+
+  tick(): void {
+    if (!this.receive) return;
+    try {
+      const count = this.input.getAudioFrame(this.buffer).x;
+      if (count > 0) {
+        this.lastFrame = getTime();
+        const started = this.onFirstFrame;
+        this.onFirstFrame = null;
+        started?.();
+        this.receive?.(this.buffer.slice(0, count));
+      } else if (getTime() - this.lastFrame > 4) {
+        throw new Error("No microphone frames. Check microphone permission and retry");
+      }
+    } catch (reason) {
+      const error = this.failure;
+      this.stop();
+      error?.(String(reason));
+    }
+  }
+
+  stop(): void {
+    if (!this.receive) return;
+    this.receive = this.failure = this.onFirstFrame = null;
+    this.input.stop();
+  }
+}
+
+/** Feed only a short lead into Lens so interrupting a reply stops queued audio promptly. */
+export class SpecsTextToSpeech {
+  private readonly playback: ReplyPlayback;
+  private readonly provider: AudioOutputProvider;
+  private samples: Float32Array | null = null;
+  private offset = 0;
+  private started = 0;
+  private done: ((error?: string) => void) | null = null;
+
+  constructor(session: ConstructorParameters<typeof ReplyPlayback>[0], private readonly audio: AudioComponent, output: AudioTrackAsset) {
+    this.provider = output.control as AudioOutputProvider;
+    this.provider.sampleRate = SAMPLE_RATE;
+    this.audio.audioTrack = output;
+    this.playback = new ReplyPlayback(session, {
+      play: (samples, done) => {
+        this.audio.play(1);
+        this.samples = samples;
+        this.offset = 0;
+        this.done = done;
+        this.started = getTime();
+        this.tick();
+      },
+      stop: () => this.clear(),
     });
   }
 
-  // Native stop discards the session. Let the silence boundary deliver its final
-  // transcript first, retaining the latest interim draft if no final arrives.
-  finish(): void { this.finishingUntil = getTime() + 1.1; }
+  get isPlaying(): boolean { return this.samples !== null; }
+  speak(text: string, done: (error?: string) => void, onReady?: () => void): void {
+    this.playback.speak(text, done, onReady);
+  }
+  stop(): void { this.playback.stop(); }
+
+  private clear(): void {
+    const playing = this.isPlaying;
+    this.samples = this.done = null;
+    if (playing) this.audio.stop(false);
+  }
+
   tick(): void {
-    if (this.finishingUntil !== null && getTime() >= this.finishingUntil) this.end();
-  }
-  private end(): void {
-    const end = this.ended;
-    this.stop();
-    end?.();
-  }
-  stop(): void {
-    this.generation++; this.ended = null; this.finishingUntil = null;
-    if (!this.active) return;
-    this.active = false;
-    this.pendingStop = this.pendingStop.then(() => this.module.stopTranscribing()).catch(() => {});
-  }
-}
-
-export interface SpecsTextToSpeechDeps {
-  module: TextToSpeechModule;
-  audio: AudioComponent;
-}
-
-/** Owns the sole Lens TextToSpeechModule and its AudioComponent. */
-export class SpecsTextToSpeech {
-  private readonly _module: TextToSpeechModule;
-  private readonly _audio: AudioComponent;
-  private _queue: string[] = [];
-  private _synthesizing = false;
-  private generation = 0;
-  private onEnd: (() => void) | null = null;
-
-  constructor(deps: SpecsTextToSpeechDeps) {
-    this._module = deps.module;
-    this._audio = deps.audio;
-  }
-
-  public get isPlaying(): boolean {
-    if (this._synthesizing) {
-      return true;
-    }
-    const audio = this._audio as AudioComponent & { isPlaying?: () => boolean };
-    if (audio.enabled === false || audio.isEnabledInHierarchy === false) return false;
-    if (typeof audio.isPlaying === "function") {
-      return audio.isPlaying();
-    }
-    return false;
-  }
-
-  public speak(text: string, onEnd?: () => void): void {
-    const trimmed = text.trim();
-    if (trimmed.length === 0) {
-      onEnd?.();
-      return;
-    }
-    this.onEnd = onEnd ?? null;
-    this._queue.push(trimmed);
-    this._pump();
-  }
-
-  public stop(): void {
-    this.generation++;
-    this.onEnd = null;
-    this._queue = [];
-    this._synthesizing = false;
-    const audio = this._audio as AudioComponent & { stop?: (fade: boolean) => void };
-    // Lens also throws for an enabled but idle component with no native player.
-    // Stopping is only necessary while audio is actually playing.
-    if (audio.enabled !== false && audio.isEnabledInHierarchy !== false && this.isPlaying && typeof audio.stop === "function") {
-      audio.stop(false);
-    }
-  }
-
-  public tick(): void {
-    if (!this.isPlaying && this._queue.length === 0 && this.onEnd) {
-      const end = this.onEnd; this.onEnd = null; end();
-    }
-    if (this._synthesizing || this._queue.length === 0) {
-      return;
-    }
-    if (this.isPlaying) {
-      return;
-    }
-    this._pump();
-  }
-
-  private _pump(): void {
-    if (this._synthesizing || this._queue.length === 0) {
-      return;
-    }
-    if (this.isPlaying && this._queue.length > 0 && !this._synthesizing) {
-      return;
-    }
-    const next = this._queue.shift();
-    if (!next) {
-      return;
-    }
-    this._synthesize(next);
-  }
-
-  private _synthesize(text: string): void {
-    const generation = this.generation;
-    this._synthesizing = true;
+    if (!this.samples) return;
+    const elapsed = Math.floor((getTime() - this.started) * SAMPLE_RATE);
+    const done = this.done;
     try {
-      const options = TextToSpeech.Options.create();
-      this._module.synthesize(text, options,
-        (audioTrack: AudioTrackAsset) => {
-          if (generation !== this.generation) return;
-          this._synthesizing = false;
-          try { this._audio.audioTrack = audioTrack; this._audio.play(1); }
-          catch (error) { this.fail(String(error)); }
-        },
-        (_errorCode: number, description: string) => {
-          if (generation === this.generation) this.fail(description || "TTS synthesis failed");
-        });
-    } catch (error) {
-      this.fail(String(error));
-      throw error;
-    }
-  }
-
-  private fail(message: string): void {
-    this.generation++;
-    this._synthesizing = false;
-    this._queue = [];
-    const end = this.onEnd; this.onEnd = null;
-    print(`Speech synthesis failed: ${message}`);
-    end?.();
+      if (elapsed >= this.samples.length) { this.clear(); done?.(); return; }
+      const end = Math.min(this.samples.length, elapsed + SAMPLE_RATE / 10);
+      while (this.offset < end) {
+        const size = Math.min(end - this.offset, this.provider.maxFrameSize || 1200);
+        const frame = this.samples.subarray(this.offset, this.offset + size);
+        this.provider.enqueueAudioFrame(frame, new vec3(size, 1, 1));
+        this.offset += size;
+      }
+    } catch { this.clear(); done?.("AI voice unavailable. See text reply."); }
   }
 }

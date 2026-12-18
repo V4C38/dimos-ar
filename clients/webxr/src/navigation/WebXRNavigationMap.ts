@@ -1,4 +1,5 @@
-import { NavigationMapController, clipNavigationMapSegment, navigationMapContains, panNavigationMap } from "@dimos-ar-client/navigation/NavigationMapProjection";
+import { NavigationMapGesture, type MapRegion, clipNavigationMapSegment } from "@dimos-ar-client/navigation/NavigationMapProjection";
+import { NAVIGATION_MAP_MARKER_STYLE } from "@dimos-ar-client/presentation/WorldPresentation";
 import { inversePose, multiplyRotation, rotateVecByQuat } from "@dimos-ar-client/localization/ClientTracking";
 import * as THREE from "three";
 import { Text } from "troika-three-text";
@@ -8,10 +9,10 @@ import { disposeTextResources, syncText, UI_FONT_SEMIBOLD } from "../presentatio
 import { AdaptiveDashedLineRenderer } from "../presentation/AdaptiveDashedLineRenderer";
 import { PANEL_DRAG_BAR_HALF_WIDTH, panelDragBar, panelIcon } from "../presentation/RobotPanelFrame";
 import { DIMOS_AR_DESIGN } from "../presentation/DimOSARDesign";
-import { buttonSurfaceBacking, glassMaterial, tintButtonBacking } from "../presentation/SurfaceMaterials";
+import { buttonSurfaceBacking, buttonMaterial, tintButtonBacking } from "../presentation/SurfaceMaterials";
 
 type XY = readonly [number, number];
-type Region = "face" | "sphere" | "resize" | "recenter" | "compass" | "pin";
+type Region = MapRegion;
 type Ray = { origin: readonly number[]; direction: readonly number[] };
 
 export interface NavigationMapPorts {
@@ -25,12 +26,12 @@ export interface NavigationMapPorts {
 }
 
 const RADIUS_M = 4;
-const TAP_TIME_MS = 350;
-const DRAG_HOLD_MS = 180;
-const DRAG_THRESHOLD_M = 0.012;
+const PRIMARY_GRIP = "primary";
+const SECONDARY_GRIP = "secondary";
 const HANDLE_GAP = 0.008;
 const HANDLE_HALF_WIDTH = PANEL_DRAG_BAR_HALF_WIDTH / 2;
-const MAP_CONTROL_SIZE = DIMOS_AR_DESIGN.controls.iconSize * 3 / 8;
+const MAP_CONTROL_SCALE = 3 / 8 * 1.3;
+const MAP_CONTROL_SIZE = DIMOS_AR_DESIGN.controls.iconSize * MAP_CONTROL_SCALE;
 const MAP_CONTROL_THICKNESS = (DIMOS_AR_DESIGN.depth.secondary + DIMOS_AR_DESIGN.depth.controlOverlap) *
   DIMOS_AR_DESIGN.depth.controlThicknessScale / 2;
 const HANDLE_LENGTH = 0.12;
@@ -71,23 +72,19 @@ export class WebXRNavigationMap {
     new THREE.MeshBasicMaterial({ color: 0x202022 }));
   private readonly sphere = this.marker(0xffffff, 0.008);
   private readonly ghost = this.marker(0xffffff, 0.009);
-  private readonly target = new THREE.Mesh(new THREE.ShapeGeometry(
-    new THREE.Shape().moveTo(0, 0.009).lineTo(-0.006, -0.006).lineTo(0, -0.003).lineTo(0.006, -0.006).closePath(),
-  ), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+  private readonly target = this.arrow("Navigation map target", 0.009);
   private readonly tether = new AdaptiveDashedLineRenderer(0.001, 0.002, 0.002, 1);
   private readonly rim = new THREE.Mesh(new THREE.RingGeometry(0.965, 1.015, 72), new THREE.MeshBasicMaterial({ color: 0x202022 }));
   private readonly resize = panelDragBar();
   private readonly resizeRight = panelDragBar();
   private readonly compass = this.roundControl("Compass orientation");
   private readonly pinButton = this.roundControl("Follow robot");
-  private compassEnabled = true;
-  private manualRotation = 0;
   private initialHeading: number | null = null;
   private readonly sphereHit = new THREE.Mesh(new THREE.SphereGeometry(0.016), new THREE.MeshBasicMaterial({ visible: false }));
   private readonly recenter = this.marker(0xffffff, 0.013);
   private readonly recenterArrow = new THREE.Mesh(new THREE.ConeGeometry(0.008, 0.024, 4).rotateZ(-Math.PI / 2),
     new THREE.MeshBasicMaterial({ color: 0xffffff }));
-  private readonly heading = this.lines(1, 0xffffff);
+  private readonly heading = this.arrow("Navigation map heading", 0.009);
   private readonly scaleBar = this.lines(3, 0xdddddd);
   private readonly scaleLabel = new Text();
   private readonly route = new THREE.Mesh(new THREE.BufferGeometry(),
@@ -100,24 +97,31 @@ export class WebXRNavigationMap {
   private texture: THREE.DataTexture | null = null;
   private pixels = new Uint8Array(0);
   private drawn: { snapshot: NavigationMapSnapshot | null; center: XY; radius: number; mapRadius: number } | null = null;
-  private source: { reference: string; generation: number } | null = null;
   private cells: NavigationMapSnapshot["cells"] | null = null;
   private snapshot: NavigationMapSnapshot | null = null;
-  readonly viewport = new NavigationMapController();
-  private metersPerUnit = RADIUS_M / 0.14;
-  private diameter = 0.22;
+  private readonly gesture: NavigationMapGesture;
+  get viewport() { return this.gesture.viewport; }
+  private get metersPerUnit() { return this.gesture.metersPerUnit; }
   private handleRadius = 0;
   get mapRadius(): number { return this.viewport.radiusM; }
-  private scaleGesture: { distance: number; radius: number; angle: number; rotation: number } | null = null;
   private progress = 0;
   private open = false;
-  private canSend = false;
-  private clickToWalk = true;
+  private subscribed = false;
   private dirtyViewport = false;
   private lastHoldAt = 0;
-  private gesture: { region: Region; target: THREE.Object3D; start: XY; center: XY; radius: number; at: number; moved: boolean; motion: boolean; rotation: number; marker: XY } | null = null;
+  private gestureTarget: THREE.Object3D | undefined;
 
   constructor(private readonly ports: NavigationMapPorts) {
+    this.gesture = new NavigationMapGesture({
+      viewport: (value, immediate) => {
+        if (immediate) {
+          this.dirtyViewport = false;
+          if (!value || this.subscribed) this.ports.setViewport(value);
+        } else this.dirtyViewport = true;
+      },
+      submit: position => this.submitGoal(position),
+      cancelPending: () => this.ports.cancelPending(),
+    });
     this.plate = new THREE.Mesh(new THREE.CircleGeometry(1, 72), new THREE.ShaderMaterial({
       uniforms: { grid: { value: null }, bounds: { value: new THREE.Vector4() }, center: { value: new THREE.Vector2() },
         ready: { value: false }, mapRadius: { value: RADIUS_M }, panelTint: { value: new THREE.Color(0x202022) } },
@@ -187,13 +191,8 @@ export class WebXRNavigationMap {
   }
 
   setClickToWalk(enabled: boolean): void {
-    if (this.clickToWalk === enabled) return;
-    this.clickToWalk = enabled;
-    if (!enabled) {
-      if (this.gesture) this.gesture.motion = false;
-      this.ghost.visible = false;
-      this.ports.cancelPending();
-    }
+    this.gesture.setClickToWalk(enabled);
+    this.drawGhost();
   }
   setOrientation(headset: THREE.Quaternion, dockYaw: number, origin: { shared_frame_id: string; odom_reference_id: string; orientation: readonly number[] } | null): void {
     if (this.initialHeading === null) {
@@ -210,9 +209,7 @@ export class WebXRNavigationMap {
       const [east, north] = rotateVecByQuat(multiplyRotation(inverse.orientation, this.snapshot.map_odom_rotation), [1, 0, 0]);
       if (Math.hypot(east, north) >= 1e-6) worldAngle = Math.atan2(north, east);
     }
-    const rotation = this.compassEnabled ? Math.PI / 2 + worldAngle - dockYaw : this.manualRotation;
-    if (this.gesture && this.compassEnabled) return;
-    if (rotation !== this.mapData.rotation.z) this.mapData.rotation.z = rotation;
+    this.mapData.rotation.z = this.gesture.rotation(Math.PI / 2 + worldAngle - dockYaw);
   }
   resetTrackingReference(): void { this.initialHeading = null; }
 
@@ -221,12 +218,12 @@ export class WebXRNavigationMap {
   }
 
   setMotionAvailable(available: boolean) {
-    this.canSend = available;
-    if (!available && this.gesture) this.gesture.motion = false;
+    this.gesture.setMotionAvailable(available);
+    this.drawGhost();
   }
 
-  get capturing() { return this.gesture !== null; }
-  get physicalRadius() { return this.diameter / 2; }
+  get capturing() { return this.gesture.active; }
+  get physicalRadius() { return this.gesture.diameterM / 2; }
   owns(object: THREE.Object3D) { return object.userData.navigationMap === this; }
   canInteract(object: THREE.Object3D, point: THREE.Vector3) {
     return this.open && this.progress > 0.35 && this.owns(object) &&
@@ -235,15 +232,8 @@ export class WebXRNavigationMap {
 
   isPokeControl(object: THREE.Object3D): boolean { return object === this.compass || object === this.pinButton; }
 
-  activateControl(object: THREE.Object3D, time: number): boolean {
-    if (!this.open) return false;
-    if (object === this.compass) this.compassEnabled = !this.compassEnabled;
-    else if (object === this.pinButton || object === this.recenter) {
-      if (object === this.pinButton) this.viewport.toggleFollow(this.snapshot?.robot);
-      else this.viewport.follow(this.snapshot?.robot);
-      this.requestViewport(time);
-    } else return false;
-    return true;
+  activateControl(object: THREE.Object3D, _time: number): boolean {
+    return this.open && this.owns(object) && this.gesture.activateControl(object.userData.mapRegion);
   }
 
   private register(mesh: THREE.Mesh, region: Region, priority: number): void {
@@ -258,6 +248,16 @@ export class WebXRNavigationMap {
     registerRayTarget(mesh);
   }
 
+  private arrow(name: string, sizeM: number) {
+    const { arrow, arrowIndices } = NAVIGATION_MAP_MARKER_STYLE;
+    const geometry = new THREE.BufferGeometry()
+      .setAttribute("position", new THREE.Float32BufferAttribute(arrow.flatMap(([x, y]) => [x * sizeM, y * sizeM, 0]), 3))
+      .setIndex([...arrowIndices]);
+    const mesh = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ color: 0xffffff }));
+    mesh.name = name;
+    return mesh;
+  }
+
   private marker(color: number, radius: number) {
     return new THREE.Mesh(new THREE.SphereGeometry(radius, 12, 8), new THREE.MeshBasicMaterial({ color }));
   }
@@ -265,7 +265,7 @@ export class WebXRNavigationMap {
   private roundControl(name: string) {
     const size = MAP_CONTROL_SIZE;
     const mesh = new THREE.Mesh(new THREE.CircleGeometry(size / 2, 48),
-      glassMaterial({ width: size, height: size, radius: size / 2, tint: DIMOS_AR_DESIGN.colors.control, alpha: 1, rim: 0.08, rimWidth: 0.002 }));
+      buttonMaterial(size, size, size / 2));
     mesh.name = name;
     const backing = buttonSurfaceBacking(size, size, size / 2, MAP_CONTROL_THICKNESS);
     backing.renderOrder = mesh.renderOrder - 1;
@@ -276,7 +276,7 @@ export class WebXRNavigationMap {
   private addControlIcon(control: THREE.Mesh, points: readonly (readonly [number, number])[]): void {
     const icon = panelIcon(points.flatMap((point, index) =>
       index ? [points[index - 1], point] : []));
-    icon.scale.setScalar(0.375);
+    icon.scale.setScalar(MAP_CONTROL_SCALE);
     icon.position.z = 0.001;
     icon.traverse(node => { node.raycast = () => {}; });
     control.add(icon);
@@ -290,18 +290,19 @@ export class WebXRNavigationMap {
     return lines;
   }
 
-  update(open: boolean, selected: boolean, canSend: boolean, lowerEdge: THREE.Vector3,
-    yaw: number, time: number, deltaS: number): void {
-    if (!selected) this.viewport.follow();
-    this.setMotionAvailable(canSend);
-    if (open !== this.open) {
-      this.open = open;
-      if (open) this.ports.setViewport(this.viewport.request);
+  update(open: boolean, canSend: boolean, lowerEdge: THREE.Vector3,
+    yaw: number, time: number, deltaS: number, available = true): void {
+    this.open = open;
+    const subscribe = open && available;
+    if (subscribe !== this.subscribed) {
+      this.subscribed = subscribe;
+      this.drawn = null;
+      if (subscribe) this.gesture.open();
       else {
-        this.viewport.follow();
-        this.abort(true);
-        this.ports.setViewport(null);
+        this.gesture.close();
+        this.gestureTarget = undefined;
         this.snapshot = null;
+        this.drawGhost();
       }
     }
     this.progress = THREE.MathUtils.clamp(this.progress + (open ? 1 : -1) * deltaS / 0.2, 0, 1);
@@ -310,27 +311,10 @@ export class WebXRNavigationMap {
     if (this.object.visible) this.place(lowerEdge, yaw);
     if (!open) return;
     if (this.dirtyViewport) this.requestViewport(time);
-    const snapshot = this.ports.view();
-    if (snapshot) {
-      if (this.source && (this.source.reference !== snapshot.odom_reference_id ||
-          this.source.generation !== snapshot.source_generation)) {
-        this.abort(true);
-        if (this.source.reference !== snapshot.odom_reference_id) {
-          this.viewport.follow();
-          this.requestViewport(time);
-        }
-      }
-      if (!this.source || this.source.reference !== snapshot.odom_reference_id ||
-          this.source.generation !== snapshot.source_generation) {
-        this.source = { reference: snapshot.odom_reference_id, generation: snapshot.source_generation };
-      }
-      this.snapshot = snapshot;
-    }
-    else if (this.snapshot) {
-      this.snapshot = null;
-      this.abort(true);
-    }
-    if (!this.gesture && this.snapshot) this.viewport.updateCenter(this.snapshot.robot);
+    this.snapshot = this.subscribed ? this.ports.view() : null;
+    this.gesture.update(this.snapshot, available && canSend);
+    if (!this.gesture.active) this.gestureTarget = undefined;
+    this.drawGhost();
     this.draw();
   }
 
@@ -349,28 +333,26 @@ export class WebXRNavigationMap {
   }
 
   updateHover(objects: readonly (THREE.Object3D | undefined)[]): void {
-    this.resize.material.opacity = objects.includes(this.resize) || this.gesture?.region === "resize" ? 1 : 0.6;
-    this.resizeRight.material.opacity = objects.includes(this.resizeRight) || this.gesture?.region === "resize" ? 1 : 0.6;
+    this.resize.material.opacity = objects.includes(this.resize) || this.gesture.region === "resize" ? 1 : 0.6;
+    this.resizeRight.material.opacity = objects.includes(this.resizeRight) || this.gesture.region === "resize" ? 1 : 0.6;
     this.sphere.material.color.setHex(objects.includes(this.sphereHit) ? 0xffffff : 0xffffff);
     this.recenterArrow.material.color.setHex(objects.includes(this.recenter) ? 0xffffff : 0xffffff);
-    for (const [control, active] of [[this.compass, this.compassEnabled], [this.pinButton, this.viewport.followingRobot]] as const) {
+    for (const [control, active] of [[this.compass, this.gesture.compassEnabled], [this.pinButton, this.viewport.followingRobot]] as const) {
       const tint = control.material.uniforms.uTint.value as THREE.Color;
       const hovered = objects.includes(control);
-      tint.set(active ? DIMOS_AR_DESIGN.colors.primary : DIMOS_AR_DESIGN.colors.secondary);
+      tint.set(active ? DIMOS_AR_DESIGN.colors.toggleActive : DIMOS_AR_DESIGN.colors.secondary);
       control.material.uniforms.uHover.value = hovered ? 1 : 0;
       const icon = control.children.find(child => child !== control.backing) as THREE.Mesh | undefined;
-      if (icon) (icon.material as THREE.MeshBasicMaterial).color.set(
-        active ? DIMOS_AR_DESIGN.colors.primaryText : DIMOS_AR_DESIGN.colors.ink);
+      if (icon) (icon.material as THREE.MeshBasicMaterial).color.set(DIMOS_AR_DESIGN.colors.ink);
       tintButtonBacking(control.backing, tint, hovered ? 1 : 0);
     }
   }
 
   private draw(): void {
-    const radius = this.diameter / 2;
+    const radius = this.gesture.diameterM / 2;
     if (this.drawn?.snapshot === this.snapshot && this.drawn.center === this.viewport.centerM &&
         this.drawn.radius === radius && this.drawn.mapRadius === this.mapRadius) return;
     this.drawn = { snapshot: this.snapshot, center: this.viewport.centerM, radius, mapRadius: this.mapRadius };
-    this.metersPerUnit = this.mapRadius / radius;
     this.plate.material.uniforms.mapRadius.value = this.mapRadius;
     for (const mesh of [this.plate, this.underside, this.rim]) mesh.scale.set(radius, radius, 1);
     this.side.scale.set(radius, 1, radius);
@@ -405,7 +387,7 @@ export class WebXRNavigationMap {
     this.setSegments(this.scaleBar, [[-half, barY, half, barY], [-half, barY - 0.003, -half, barY + 0.003],
       [half, barY - 0.003, half, barY + 0.003]], 0.002);
     this.scaleBar.visible = snapshot !== null;
-    const scaleText = snapshot ? `${Number(value.toPrecision(3))} m` : "Loading map…";
+    const scaleText = snapshot ? `${Number(value.toPrecision(3))} m` : this.subscribed ? "Loading map…" : "";
     if (this.scaleLabel.text !== scaleText) { this.scaleLabel.text = scaleText; syncText(this.scaleLabel); }
     this.scaleLabel.position.set(0, snapshot ? barY + 0.004 : 0, 0.003);
     if (!snapshot) return;
@@ -430,18 +412,19 @@ export class WebXRNavigationMap {
       this.sphere.position.set(...robot, 0.04);
       this.sphereHit.position.copy(this.sphere.position);
       this.tether.object.position.set(...robot, 0);
-      const yaw = snapshot.robot[2];
-      this.setSegments(this.heading, [[...robot, robot[0] + Math.cos(yaw) * 0.009, robot[1] + Math.sin(yaw) * 0.009]], 0.002);
+      this.heading.position.set(...robot, NAVIGATION_MAP_MARKER_STYLE.headingHeightM);
+      this.heading.rotation.z = snapshot.robot[2];
     } else {
       this.recenter.position.set(robot[0] / distance * radius * 0.89, robot[1] / distance * radius * 0.89, 0.01);
       this.recenterArrow.rotation.z = Math.atan2(robot[1], robot[0]);
     }
     if (snapshot.target) {
-      const target = this.local(snapshot.target);
+      const target = this.local([snapshot.target[0], snapshot.target[1]]);
+      this.target.rotation.z = snapshot.target[2];
       this.target.visible = Math.hypot(...target) <= radius;
-      this.target.position.set(...target, 0.009);
+      this.target.position.set(...target, NAVIGATION_MAP_MARKER_STYLE.targetHeightM);
     }
-    const halfWidth = 0.00075;
+    const halfWidth = NAVIGATION_MAP_MARKER_STYLE.routeWidthM / 2;
     const segments = snapshot.route.flatMap(([x1, y1, x2, y2]) => {
       const segment = clipNavigationMapSegment(this.local([x1, y1]), this.local([x2, y2]), Math.max(0, radius - halfWidth));
       return segment ? [segment] : [];
@@ -521,26 +504,27 @@ export class WebXRNavigationMap {
     const region = object.userData.mapRegion as Region;
     if (!this.canInteract(object, fallback)) return false;
     const start = this.pick(ray, region);
-    if (!start) return false;
-    this.gesture = { region, target: object, start, center: this.viewport.centerM, radius: this.diameter / 2,
-      at: time, moved: false, motion: this.canSend && this.clickToWalk && this.snapshot !== null, rotation: this.mapData.rotation.z, marker: [this.sphere.position.x, this.sphere.position.y] };
+    if (!start || !this.gesture.begin(PRIMARY_GRIP, region, start, time / 1000, this.mapData.rotation.z, true)) return false;
+    this.gestureTarget = object;
     this.lastHoldAt = time;
     return true;
   }
 
   directRay(point: THREE.Vector3): Ray | null {
-    if (point.y < this.object.getWorldPosition(this.worldPosition).y - 0.004) return null;
+    const height = this.object.getWorldPosition(this.worldPosition).y;
+    if (this.gesture.region === "resize") return { origin: [point.x, height + 0.10, point.z], direction: [0, -1, 0] };
+    if (point.y < height - 0.004) return null;
     return { origin: [point.x, point.y + 0.10, point.z], direction: [0, -1, 0] };
   }
 
-  pointer(ray: Ray, target = this.gesture?.target): THREE.Vector3 | null {
+  pointer(ray: Ray, target = this.gestureTarget): THREE.Vector3 | null {
     const region = target?.userData.mapRegion as Region | undefined;
     if (target && region && ["compass", "pin", "recenter"].includes(region)) {
       return target.getWorldPosition(new THREE.Vector3());
     }
     const point = this.pick(ray, region);
     if (!point) return null;
-    const radius = this.diameter / 2;
+    const radius = this.gesture.diameterM / 2;
     if (target && region === "resize") {
       const handle = target;
       const local = new THREE.Vector3(point[0], point[1], 0).applyAxisAngle(new THREE.Vector3(0, 0, 1), -handle.rotation.z);
@@ -555,106 +539,76 @@ export class WebXRNavigationMap {
   }
 
   hold(ray: Ray, time = performance.now()): void {
-    const gesture = this.gesture, current = this.pick(ray);
-    if (!gesture || !current) { this.ghost.visible = false; return; }
-    const alpha = 1 - Math.exp(-18 * Math.max(0, Math.min(0.1, (time - this.lastHoldAt) / 1000)));
-    this.lastHoldAt = time;
-    const movement = Math.hypot(current[0] - gesture.start[0], current[1] - gesture.start[1]);
-    if (movement * this.object.getWorldScale(this.worldScale).x >= DRAG_THRESHOLD_M) gesture.moved = true;
-    if (!gesture.moved) return;
-    if (gesture.region === "face" && time - gesture.at < DRAG_HOLD_MS) return;
-    if (gesture.region === "face") {
-      const target = panNavigationMap(gesture.center, gesture.start, current, this.metersPerUnit);
-      this.viewport.panTo([
-        THREE.MathUtils.lerp(this.viewport.centerM[0], target[0], alpha),
-        THREE.MathUtils.lerp(this.viewport.centerM[1], target[1], alpha),
-      ]);
-      this.dirtyViewport = true;
-    } else if (gesture.region === "resize") {
-      const radial = Math.hypot(...current) - Math.hypot(...gesture.start);
-      this.diameter = THREE.MathUtils.lerp(this.diameter, THREE.MathUtils.clamp((gesture.radius + radial) * 2, 0.16, 0.42), alpha);
-    } else if (gesture.region === "sphere") {
-      const point = this.dropPoint(current, gesture);
-      this.ghost.visible = gesture.motion && this.valid(point);
-      this.ghost.position.set(...point, 0.009);
-    }
+    const current = this.pick(ray);
+    if (!this.gesture.active) return;
+    const dt = Math.max(0, Math.min(0.1, (time - this.lastHoldAt) / 1000));
+    if (current) this.lastHoldAt = time;
+    this.gesture.hold(PRIMARY_GRIP, current, time / 1000, dt, this.object.getWorldScale(this.worldScale).x);
+    if (this.gesture.region === "resize") this.draw();
+    this.drawGhost();
   }
 
-  beginScale(first: Ray, second: Ray): boolean {
-    if (!this.gesture || !["face", "sphere", "resize"].includes(this.gesture.region)) return false;
+  beginScale(first: Ray, second: Ray, target: THREE.Object3D): boolean {
+    const started = this.gesture.beginScale(SECONDARY_GRIP, this.pick(first, "resize"), this.pick(second, "resize"),
+      target.userData.mapRegion);
+    this.drawGhost();
+    return started;
+  }
+
+  holdScale(first: Ray, second: Ray, deltaS: number): void {
     const a = this.pick(first, "resize"), b = this.pick(second, "resize");
-    if (!a || !b) return false;
-    const distance = Math.hypot(a[0] - b[0], a[1] - b[1]);
-    if (distance < 0.015) return false;
-    this.gesture.moved = true;
-    this.ghost.visible = false;
-    this.scaleGesture = { distance, radius: this.mapRadius,
-      angle: Math.atan2(b[1] - a[1], b[0] - a[0]), rotation: this.manualRotation };
-    return true;
-  }
-
-  holdScale(first: Ray, second: Ray): void {
-    const a = this.pick(first, "resize"), b = this.pick(second, "resize"), scale = this.scaleGesture;
-    if (!a || !b || !scale) return;
-    const distance = Math.hypot(a[0] - b[0], a[1] - b[1]);
-    if (!this.compassEnabled && distance >= 0.015) {
-      const delta = Math.atan2(b[1] - a[1], b[0] - a[0]) - scale.angle;
-      this.manualRotation = THREE.MathUtils.euclideanModulo(scale.rotation + delta + Math.PI, 2 * Math.PI) - Math.PI;
-      this.mapData.rotation.z = this.manualRotation;
-    }
-    if (this.viewport.zoom(scale.radius * scale.distance / Math.max(distance, 0.015))) {
-      this.dirtyViewport = true;
-    }
+    if (!a || !b || !this.gesture.secondOwner) return;
+    this.gesture.holdScale(a, b, deltaS);
+    if (this.gesture.region === "resize") this.draw();
+    else if (!this.gesture.compassEnabled) this.mapData.rotation.z = this.gesture.manualRotation;
   }
 
   endScale(remaining?: Ray): void {
-    this.scaleGesture = null;
-    const start = remaining && this.pick(remaining, "face");
-    if (this.gesture && start) {
-      this.gesture = { ...this.gesture, region: "face", start, center: this.viewport.centerM,
-        radius: this.diameter / 2, moved: true };
-    }
+    const region = this.gesture.region === "resize" ? "resize" : "face";
+    const start = remaining && this.pick(remaining, region);
+    this.gesture.endScale(PRIMARY_GRIP, start ?? undefined);
   }
 
   complete(ray: Ray, time: number): void {
-    const gesture = this.gesture;
-    if (!gesture || !this.open) return;
+    if (!this.gesture.active || !this.open || this.gesture.region === "resize") return;
     this.hold(ray, time);
     const current = this.pick(ray);
     if (!current) return;
-    if (!gesture.moved && this.activateControl(gesture.target, time)) return;
-    if (gesture.motion && this.clickToWalk && Math.abs(gesture.rotation - this.mapData.rotation.z) < 0.001) {
-      const drop = gesture.region === "sphere" && gesture.moved;
-      const tap = gesture.region === "face" && !gesture.moved && time - gesture.at <= TAP_TIME_MS;
-      const point = drop ? this.dropPoint(current, gesture) : current;
-      const latest = this.ports.view();
-      if ((tap || drop) && this.valid(point) && latest &&
-          latest.odom_reference_id === this.snapshot?.odom_reference_id &&
-          latest.source_generation === this.snapshot.source_generation) {
-        this.ports.feedback?.("Sending goal…", true);
-        void this.ports.submit(this.native(point)).then(
-          () => { if (this.open) this.ports.feedback?.("Goal sent", false); },
-          error => { if (this.open) this.ports.error(error instanceof Error ? error.message : String(error)); });
-      }
-    }
+    this.gesture.release(PRIMARY_GRIP, current, time / 1000, this.mapData.rotation.z,
+      this.object.getWorldScale(this.worldScale).x);
+    if (!this.gesture.active) this.gestureTarget = undefined;
+    this.drawGhost();
+  }
+
+  private submitGoal(position: XY): void {
+    const latest = this.ports.view();
+    if (!latest || latest.odom_reference_id !== this.snapshot?.odom_reference_id ||
+        latest.source_generation !== this.snapshot.source_generation) return;
+    this.ports.feedback?.("Sending goal…", true);
+    void this.ports.submit(position).then(
+      () => { if (this.open) this.ports.feedback?.("Goal sent", false); },
+      error => { if (this.open) this.ports.error(error instanceof Error ? error.message : String(error)); });
+  }
+
+  private drawGhost(): void {
+    const point = this.gesture.ghost;
+    this.ghost.visible = point !== null;
+    if (point) this.ghost.position.set(...point, 0.009);
   }
 
   abort(cancelPending = false): void {
-    this.gesture = null;
-    this.scaleGesture = null;
-    this.ghost.visible = false;
-    if (cancelPending) {
-      this.ports.cancelPending();
-      this.dirtyViewport = false;
-    }
+    if (cancelPending) this.dirtyViewport = false;
+    this.gesture.abort(cancelPending);
+    this.gestureTarget = undefined;
+    this.drawGhost();
   }
 
   private requestViewport(_time: number): void {
     this.dirtyViewport = false;
-    this.ports.setViewport(this.viewport.request);
+    if (this.subscribed) this.ports.setViewport(this.viewport.request);
   }
 
-  private pick(ray: Ray, region: Region | undefined = this.gesture?.region): XY | null {
+  private pick(ray: Ray, region: Region | null | undefined = this.gesture.region): XY | null {
     const frame = region && ["resize", "compass", "pin"].includes(region) ? this.content : this.mapData;
     frame.updateWorldMatrix(true, false);
     const origin = frame.worldToLocal(new THREE.Vector3(ray.origin[0], ray.origin[1], ray.origin[2]));
@@ -662,30 +616,23 @@ export class WebXRNavigationMap {
       ray.origin[1] + ray.direction[1], ray.origin[2] + ray.direction[2])).sub(origin);
     if (origin.z < 0 || p.z >= -0.0001) return null;
     const distance = -origin.z / p.z;
-    return [origin.x + p.x * distance, origin.y + p.y * distance];
-  }
-  private dropPoint(point: XY, gesture: NonNullable<WebXRNavigationMap["gesture"]>): XY {
-    return [gesture.marker[0] + point[0] - gesture.start[0], gesture.marker[1] + point[1] - gesture.start[1]];
-  }
-  private valid(point: XY) {
-    return Math.hypot(...point) <= this.diameter / 2 && !!this.snapshot && navigationMapContains(this.snapshot, this.native(point));
-  }
-  private native(point: XY): XY {
-    return this.viewport.toNative(point, this.metersPerUnit);
+    const x = origin.x + p.x * distance, y = origin.y + p.y * distance;
+    return Number.isFinite(x) && Number.isFinite(y) ? [x, y] : null;
   }
   private local(point: XY): XY {
     return this.viewport.toLocal(point, this.metersPerUnit);
   }
 
   suspend(): void {
-    this.open = false;
-    this.viewport.follow();
+    this.open = this.subscribed = false;
+    this.drawn = null;
     this.progress = 0;
     this.object.visible = false;
     this.object.userData.rayDisabled = true;
     this.snapshot = null;
-    this.abort(true);
-    this.ports.setViewport(null);
+    this.gesture.close();
+    this.gestureTarget = undefined;
+    this.drawGhost();
   }
 
   dispose(): void {

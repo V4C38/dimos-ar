@@ -2,7 +2,7 @@ import type { ClientTrackingOriginStore } from "./ClientTracking";
 import type { ARModuleSession } from "../websocket/ARModuleSession";
 import type { CameraTrackingSource, ClientClock, LocalizationObservationsRequest, LocalizationCaptureProgress, LocalizationTracking, Vec3 } from "../ClientContracts";
 
-import { encodeText } from "../websocket/protocol";
+import { encodeLocalizationTracking, encodeText } from "../websocket/protocol";
 
 /** Reports physical tracking facts independently of capture retries and UI phases. */
 export class LocalizationTrackingReporter {
@@ -24,18 +24,26 @@ export class LocalizationTrackingReporter {
   publish(active: boolean, force = false): void {
     if (!this.origins.sharedFrameContext || this.session.view().connection !== "ready") return;
     this.origins.beginTrackingReference(this.reference);
+    const now = this.clock.now();
+    let position: Readonly<Vec3> | null = null;
     try {
-      if (active) this.travel.sample(this.tracking.trackingPosition?.() ?? this.tracking.cameraOptical().position, this.clock.now());
+      if (active) {
+        position = this.tracking.trackingPosition?.() ?? this.tracking.cameraOptical().position;
+        this.travel.sample(position, now);
+      }
     } catch {
       active = false;
     }
     if (!active) this.travel.pause();
     const alignment = this.origins.alignmentId;
-    const now = this.clock.now();
-    if (!force && active === this.reportedActive && alignment === this.reportedAlignment && now - this.lastReport < 1) return;
+    const providers = this.session.view().hello?.localization?.providers;
+    const tagOnly = providers?.length === 1 && providers[0] === "fiducial_marker";
+    const interval = active && alignment && tagOnly ? 0.5 : 1;
+    if (!force && active === this.reportedActive && alignment === this.reportedAlignment &&
+        now - this.lastReport < interval) return;
     const message: LocalizationTracking = { type: "localization_tracking", tracking_reference_id: this.reference,
       travel_m: this.travel.total, active, ...(alignment ? { alignment_id: alignment } : {}) };
-    this.session.sendText(encodeText(message));
+    this.session.sendText(encodeLocalizationTracking(message, position ? { position, ts: now } : null));
     this.lastReport = now;
     this.reportedActive = active;
     this.reportedAlignment = alignment;

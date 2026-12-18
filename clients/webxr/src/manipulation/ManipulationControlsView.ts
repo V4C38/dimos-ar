@@ -16,6 +16,8 @@ import { GlassSurface } from "../presentation/SurfaceMaterials";
 import { indicatorMaterial } from "../presentation/PoseIndicatorMaterial";
 import { RobotMarkerLabel } from "../presentation/RobotMarkerLabel";
 import { SpeedSlider } from "../presentation/SpeedSlider";
+import { MARKER_ACTION_OFFSET_M, MARKER_ACTION_WIDTH_M, MarkerActionHover } from "@dimos-ar-client/presentation/WorldPresentation";
+import { markerControlButton } from "../presentation/MarkerHoverControl";
 import { SurfaceButton } from "../presentation/SurfaceButton";
 import { syncText, UI_FONT_REGULAR, UI_FONT_SEMIBOLD, disposeObjectTrees } from "../presentation/SceneResources";
 
@@ -39,8 +41,7 @@ export class ManipulationControlsView {
   private readonly speedLabel = new Text();
   private readonly speedTitle = new Text();
   private readonly menuPlate: GlassSurface;
-  private hoverUntil = 0;
-  private hoverProgress = 0;
+  private readonly markerHover = new MarkerActionHover();
   constructor() {
     this.menuHeight.request(4 * ARM_PANEL_STYLE.rowM + ARM_PANEL_STYLE.paddingM + ARM_PANEL_STYLE.headerM, true);
     this.baseLabel.scale.setScalar(0.75);
@@ -85,17 +86,7 @@ export class ManipulationControlsView {
       width: number,
       variant: "default" | "primary" | "danger" = "default",
     ) => {
-      const button = new SurfaceButton({
-        text,
-        font: UI_FONT_SEMIBOLD,
-        width,
-        height: ARM_PANEL_STYLE.buttonHeightM,
-        fontSize: ARM_PANEL_STYLE.buttonFontM / ARM_PANEL_STYLE.buttonHeightM,
-        opacity: 1,
-        backgroundColor: DIMOS_AR_DESIGN.colors.control,
-      });
-      button.isRoot = true;
-      button.renderOrder = 62;
+      const button = markerControlButton(text, width);
       parent.add(button);
       button.updateLayouts();
       button.position.set(x, y, 0.008);
@@ -148,7 +139,7 @@ export class ManipulationControlsView {
     this.speedTitle.text = "Movement speed"; this.speedTitle.anchorX = "left"; this.speedTitle.anchorY = "bottom";
     this.speedTitle.color = 0xaeaeb2; this.speedTitle.renderOrder = 66; this.speedTitle.raycast = () => {};
     this.speedTitle.position.set(-.07, .012, 0); this.speedSlider.add(this.speedTitle); syncText(this.speedTitle);
-    const eeAction = addButton("gripper", this.gripperMenu, "Open", "gripper", 0, 0, 0.095);
+    const eeAction = addButton("gripper", this.gripperMenu, "Open", "gripper", 0, 0, MARKER_ACTION_WIDTH_M);
     eeAction.traverse(node => { node.userData.endEffectorAction = true; });
     this.baseMarker.add(this.controls);
     this.controls.scale.setScalar(ARM_PANEL_STYLE.defaultScale);
@@ -247,30 +238,25 @@ export class ManipulationControlsView {
         input.hoveredAction === button.userData.manipulationAction;
       button.update();
     }
-    if ((dragging && !input.handDragging) || !handle.visible) {
-      this.hoverUntil = 0;
-      this.hoverProgress = 0;
-    } else {
-      if (input.endEffectorHovered || input.handDragging) this.hoverUntil = now + 1;
-      this.hoverProgress +=
-        ((now < this.hoverUntil ? 1 : 0) - this.hoverProgress) *
-        (1 - Math.exp(-14 * dtOutline));
-    }
+    const suspendHover = (dragging && !input.handDragging) || !handle.visible;
+    if (suspendHover) this.markerHover.reset();
+    const hoverProgress = suspendHover ? 0 :
+      this.markerHover.tick(input.endEffectorHovered || input.handDragging === true, now, dtOutline);
     this.gripperMenu.visible =
       (!dragging || (input.handDragging === true && markerAction.allowDuringGrab)) &&
       !state.stopped &&
       markerAction.available &&
-      this.hoverProgress > 0.01;
-    this.gripperMenu.scale.setScalar(Math.max(0.01, this.hoverProgress));
+      hoverProgress > 0.01;
+    this.gripperMenu.scale.setScalar(Math.max(0.01, hoverProgress));
     this.gripperMenu.position
       .copy(handle.position)
-      .add(new THREE.Vector3(0, -0.07, 0));
+      .add(new THREE.Vector3(0, -MARKER_ACTION_OFFSET_M, 0));
     this.previewMenu.visible =
-      selected && !dragging && !state.stopped && this.hoverProgress > 0.01;
-    this.previewMenu.scale.setScalar(Math.max(0.01, this.hoverProgress));
+      selected && !dragging && !state.stopped && hoverProgress > 0.01;
+    this.previewMenu.scale.setScalar(Math.max(0.01, hoverProgress));
     this.previewMenu.position
       .copy(handle.position)
-      .add(new THREE.Vector3(0, 0.07, 0));
+      .add(new THREE.Vector3(0, MARKER_ACTION_OFFSET_M, 0));
   }
   faceViewer(position: THREE.Vector3): void {
     this.baseMarker.lookAt(position);

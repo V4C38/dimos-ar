@@ -7,11 +7,6 @@ import { activateButton } from "./Input";
 import { InteractionPeer } from "./InteractionPeer";
 import { GoldenArmPeer } from "./GoldenArmPeer";
 
-export function isNavigationCommit(command: { type: string; preview?: boolean; action?: string }): boolean {
-  return command.type === "nav_goal_request" && !command.preview
-    || command.type === "interaction_request" && command.action === "confirm";
-}
-
 export const shared = JSON.parse(
   readFileSync(
     new URL(
@@ -21,10 +16,17 @@ export const shared = JSON.parse(
     "utf8",
   ),
 );
+export async function exitXR(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    const session = (window as any).xb?.core.renderer.xr.getSession() as XRSession | null;
+    return session?.end();
+  });
+}
+
 export async function bootstrap(
   page: Page,
   mode: "hand" | "controller" = "hand",
-  options: { manipulation?: boolean; navigationMap?: "live" | "recording" } = {},
+  options: { liveRobot?: boolean; manipulation?: boolean; navigationMap?: "live" | "recording" } = {},
 ) {
   const commands: any[] = [];
   const bulk = new V2BulkPeer(); await bulk.install(page);
@@ -44,11 +46,14 @@ export async function bootstrap(
   let safetyStopped = false;
   let mapViewport: Parameters<V2BulkPeer["navigationMap"]>[0] | null = null;
   let navigation = { state: "idle", outcome: null as string | null };
+  let retiring = false;
   const state = (nav?: string, outcome: string | null = null) => {
     if (nav !== undefined) navigation = { state: nav, outcome };
     send({
       type: "state",
       server: { connected_clients: 1 },
+      ...(options.liveRobot ? { robot_link: { status: "online", source_generation: 1,
+        motion_ready: !retiring, reason: retiring ? "native_retirement_pending" : null } } : {}),
       lidar: { ...lidarSettings },
       ...(options.navigationMap === "recording" ? {
         playback: { state: "playing", elapsed_s: 0, duration_s: 30, source_generation: 0 },
@@ -59,9 +64,9 @@ export async function bootstrap(
     });
   };
   const send = (value: object) => {
-    const route = value as { type?: string; preview?: boolean };
+    const route = value as { type?: string };
     if (route.type === "nav_goal") {
-      if (route.preview) peer.preview = value; else peer.activeGoal = value;
+      peer.activeGoal = value;
       value = peer.snapshot();
     }
     if (!socket) throw new Error("Fixture WebSocket is not connected");
@@ -121,6 +126,7 @@ export async function bootstrap(
           odom_reference_id: "fixture-odom",
           localization: { providers: ["fiducial_marker"] },
           type: "hello", shared_frame_id: "fixture-map", presence: true, protocol_version: 2, bulk_url: "/bulk", bulk_token: "fixture-token", bulk_epoch: "fixture-epoch",
+          speech_transcription: true,
           client_id: "integration",
           time_sync: {
             ts_client: command.ts_client,
@@ -129,7 +135,7 @@ export async function bootstrap(
           server_info: {
             robot_ip: "192.168.1.42",
             dimos_version: "0.4.0",
-            armodule_version: "2.0.0",
+            armodule_version: "2.1.0",
           },
           robot: { ...shared.fixtures.robot, ...(armIdentity ? { display_name: "OpenYAM" } : {}) },
           ...(options.navigationMap === "recording" ? { source: { kind: "recording", read_only: true, name: "fixture.db" } } : {}),
@@ -142,7 +148,7 @@ export async function bootstrap(
             agent: available,
             navigation: {
               ...motion,
-              nav_goal: { ...motion, preview: motion.available },
+              nav_goal: { ...motion },
               nav_joystick: motion,
               nav_map: options.navigationMap ? available : unavailable,
             },
@@ -156,6 +162,7 @@ export async function bootstrap(
           position: shared.fixtures.pose,
           orientation: [0, 0, 0, 1],
           ts: command.ts_client,
+          ...(options.liveRobot ? { source_generation: 1 } : {}),
           ...(options.navigationMap === "recording" ? { source_generation: 0 } : {}),
         });
       }
@@ -165,7 +172,11 @@ export async function bootstrap(
           : command;
         const result = peer.accept(request, arm?.interactionFacts().motion_busy ?? false);
         arm?.interaction(command, result);
-        if (command.action === "cancel_navigation" && result.status === "accepted") state("idle");
+        if (options.liveRobot && result.status === "accepted" && command.action === "acquire" && command.source_id === "robot-indicator") {
+          retiring = true;
+          state();
+        }
+        if (result.status === "accepted" && (command.action === "cancel_navigation" || command.action === "takeover")) state("idle");
         const released = result.released;
         if (released) {
           if (released.target?.domain === "navigation" && released.kind !== "joystick") {
@@ -196,14 +207,14 @@ export async function bootstrap(
           capture_policy: "robot_los_required",
           observation_count: 1,
         });
-      if (command.type === "user_message_request")
+      if (command.type === "user_message_request") {
+        send({ type: "agent_delivery", status: "accepted" });
         send({ type: "agent_message", text: shared.fixtures.response });
+      }
       if (command.type === "nav_goal_request") {
         const [x, y, z] = command.position;
         const frame = {
           type: "nav_goal",
-          preview: !!command.preview,
-          ...(command.preview ? { preview_id: command.preview_id } : {}),
           pose: [x, y, z, 0],
           path_poses: [
             [2, 0, 0, 0],
@@ -213,9 +224,7 @@ export async function bootstrap(
           ts: performance.now(),
         };
         send(frame);
-        if (command.preview) { peer.preview = frame; peer.previewAim = { position: [...command.position], orientation: [...command.orientation] }; interactionState(); }
-        else { peer.activeGoal = frame; interactionState(); }
-        if (!command.preview) state("following_path");
+        state("following_path");
       }
       if (command.type === "resume_operation_request" && command.epoch === peer.epoch && command.stop_id === "fixture-stop") {
         arm?.resumeOperation();
@@ -224,7 +233,7 @@ export async function bootstrap(
       if (command.type === "estop_request") {
         safetyStopped = true;
         arm?.stop(true);
-        peer.authority = null; peer.preview = peer.previewAim = null; peer.activeGoal = null;
+        peer.authority = null; peer.activeGoal = null; peer.mode = "manual";
         state("idle"); interactionState();
       }
     };
@@ -368,6 +377,7 @@ export async function bootstrap(
     send,
     state,
     commands,
+    confirmNavigationStop() { retiring = false; state(); },
     get joystickStops() { return peer.joystickStops; },
     localized,
     completeLocalization,
@@ -390,7 +400,7 @@ export async function bootstrap(
       arm.enable();
     },
     armSnapshot: () => arm?.snapshot() ?? null,
-    close: () => { arm?.dispose(); socket?.close(); },
+    close: () => exitXR(page),
   };
 }
 export async function snapshot(page: Page): Promise<any> {

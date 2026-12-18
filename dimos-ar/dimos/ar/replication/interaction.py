@@ -22,14 +22,11 @@ from dimos.ar.numeric import (
     nonnegative_integer,
     quaternion_yaw,
     required_identifier,
-    wrapped_angle,
 )
 from dimos.ar.spatial import Matrix, transform_pose
 
 LEASE_DURATION_S = 0.5
 MAX_REQUESTS_PER_CLIENT = 128
-NAV_PREVIEW_POSITION_TOLERANCE_M = 0.2
-NAV_PREVIEW_YAW_TOLERANCE_RAD = math.radians(15)
 InteractionKind = Literal[
     "live", "navigation_planning", "joystick", "manipulation_planning", "manipulation_following"
 ]
@@ -50,6 +47,7 @@ InteractionAction = Literal[
 
 
 NAVIGATION_MAP_SOURCE = "navigation-map"
+ROBOT_INDICATOR_SOURCE = "robot-indicator"
 
 
 @dataclass(frozen=True)
@@ -77,6 +75,13 @@ class InteractionRequest:
     gripper: float | None = None
     goal_ts: float | None = None
     map_target: NavigationMapTarget | None = None
+
+    @property
+    def has_target(self) -> bool:
+        return any(value is not None for value in (
+            self.position, self.orientation, self.map_target, self.group_id,
+            self.speed_scale, self.gripper,
+        ))
 
 
 @dataclass(frozen=True)
@@ -149,8 +154,6 @@ class InteractionCoordinator:
         self._authority: Authority | None = None
         self._targets: dict[tuple[str, str | None], SharedTarget] = {}
         self._active_target_key: tuple[str, str | None] | None = None
-        self.preview: dict[str, Any] | None = None
-        self._preview_aim: tuple[float, float, float, float] | None = None
         self.active_goal: dict[str, Any] | None = None
         self._pending_arm_motion: set[str] = set()
         self._arm_uncertain = False
@@ -200,6 +203,10 @@ class InteractionCoordinator:
         return self._authority
 
     @property
+    def indicator_held(self) -> bool:
+        return self._authority is not None and self._authority.source_id == ROBOT_INDICATOR_SOURCE
+
+    @property
     def mode_change_available(self) -> bool:
         return not (
             self._authority is not None
@@ -238,7 +245,6 @@ class InteractionCoordinator:
             "mode": self._mode,
             "authority": self._authority.wire() if self._authority is not None else None,
             "targets": [target.wire() for target in self._targets.values()],
-            "preview": copy.deepcopy(self.preview),
             "active_goal": copy.deepcopy(self.active_goal),
         }
 
@@ -256,25 +262,16 @@ class InteractionCoordinator:
     def stop(self, reason: str = "stop") -> None:
         self._takeover = None
         self._retire(reason)
-        self.preview = None
         self.active_goal = None
         self.following_tail = None
         self._revision += 1
         self._tail_floor = self._revision
-
-    def invalidate_preview(self) -> None:
-        if self.preview is not None:
-            self._revision += 1
-        self.preview = None
-        self._preview_aim = None
 
     def rebase_shared_frame(self, matrix: Matrix, *, shared_frame_id: str) -> None:
         """Re-express retained facts, preserving authority and native action identities."""
         for key, target in self._targets.items():
             position, orientation = transform_pose(matrix, target.position, target.orientation)
             self._targets[key] = replace(target, position=position, orientation=orientation)
-        self.preview = None
-        self._preview_aim = None
         if self.active_goal is not None:
             goal = dict(self.active_goal)
             def project(raw: Any) -> list[float] | None:
@@ -305,7 +302,7 @@ class InteractionCoordinator:
         self._active_target_key = None
         self.following_tail = None
         self._targets.clear()
-        self.preview = self.active_goal = None
+        self.active_goal = None
         self._requests = {client: OrderedDict() for client in self._clients}
         self._cancelled = {client: OrderedDict() for client in self._clients}
         self._acquisitions = {client: OrderedDict() for client in self._clients}
@@ -322,82 +319,13 @@ class InteractionCoordinator:
         self.poll()
         authority = self._authority
         return bool(
-            self._mode == "manual"
-            and client_id in self._clients
+            client_id in self._clients
             and epoch == self.epoch
             and authority is not None
+            and (self._mode == "manual" or authority.kind in {"live", "joystick"})
             and authority.client_id == client_id
             and authority.lease_id == lease_id
             and (kind is None or authority.kind == kind)
-        )
-
-    def set_preview(
-        self,
-        frame: dict[str, Any],
-        *,
-        epoch: str,
-        lease_id: str,
-        target_revision: int,
-        source_position: tuple[float, float, float] | None = None,
-        source_orientation: tuple[float, float, float, float] | None = None,
-    ) -> bool:
-        self.poll()
-        source_pose = (
-            (*source_position, self._navigation_yaw(source_orientation))
-            if source_position is not None and source_orientation is not None
-            else None
-        )
-        if (
-            epoch != self.epoch
-            or self._authority is None
-            or self._authority.lease_id != lease_id
-            or self._authority.kind != "navigation_planning"
-            or self.target is None
-            or target_revision > self.target.revision
-            or (
-                self.target.revision != target_revision
-                and not self._preview_matches_target(frame, source_pose=source_pose)
-            )
-        ):
-            return False
-        import copy
-
-        self.preview = copy.deepcopy(frame)
-        self._preview_aim = source_pose
-        self._revision += 1
-        return True
-
-    @staticmethod
-    def _navigation_yaw(orientation: tuple[float, float, float, float]) -> float:
-        return quaternion_yaw(orientation)
-
-    def _preview_matches_target(
-        self,
-        frame: dict[str, Any],
-        *,
-        source_pose: tuple[float, float, float, float] | None = None,
-    ) -> bool:
-        # Navigation paths are advisory. Tracking jitter must not invalidate
-        # every in-flight result while canonical target revisions keep advancing.
-        target = self.target
-        # The native safe-goal endpoint can differ from the requested aim.
-        # Compare against the canonical aim captured by this worker when known.
-        pose = source_pose if source_pose is not None else frame.get("pose")
-        if target is None or target.domain != "navigation":
-            return False
-        if not isinstance(pose, (tuple, list)) or len(pose) != 4:
-            return False
-        if not all(
-            isinstance(value, (float, int)) and not isinstance(value, bool) and math.isfinite(value)
-            for value in pose
-        ):
-            return False
-        yaw = self._navigation_yaw(target.orientation)
-        delta = yaw - pose[3]
-        yaw_error = abs(wrapped_angle(delta))
-        return bool(
-            math.dist(target.position, pose[:3]) < NAV_PREVIEW_POSITION_TOLERANCE_M
-            and yaw_error < NAV_PREVIEW_YAW_TOLERANCE_RAD
         )
 
     def set_following_tail(self, tail: dict[str, Any] | None) -> None:
@@ -584,7 +512,9 @@ class InteractionCoordinator:
         acquisition = request.acquisition_id or request.request_id
         if acquisition in self._cancelled[client_id]:
             return self._result(request, "stale", "acquisition_cancelled")
-        if request.kind != "live":
+        if acquisition in self._acquisitions[client_id]:
+            return self._result(request, "stale", "acquisition_retired")
+        if request.source_id != ROBOT_INDICATOR_SOURCE and request.kind != "live":
             return self._result(request, "rejected", "invalid_kind")
         if (self._mode != "agent" or self._authority is not None or self.motion_busy
                 or self.following_tail is not None or self._takeover is not None):
@@ -597,18 +527,15 @@ class InteractionCoordinator:
     ) -> InteractionResult:
         reserved = self._takeover == (client_id, request)
         self._takeover = None
-        # Native pause is an observed fact even if the gesture or connection
-        # retired. Pausing never implicitly resumes the previous agent goal.
-        self.confirm_native_manual()
-        if self.active_goal is not None or self.preview is not None:
-            self.active_goal = self.preview = None
-            self._revision += 1
+        # Native pause retires the previous goal even if the gesture ended.
+        self._clear_navigation_target()
+        self._revision += 1
         previous = self.preflight(client_id, request)
         if previous is not None:
             return previous
         if not reserved:
             return self._result(request, "stale", "acquisition_retired")
-        result = self._acquire(client_id, request)
+        result = self._acquire(client_id, request, agent_takeover=True)
         self._remember(self._requests[client_id], request.request_id, result)
         return result
 
@@ -639,7 +566,13 @@ class InteractionCoordinator:
     def suspend(self, client_id: str, deadline: float) -> bool:
         if not math.isfinite(deadline):
             raise ValueError("suspension deadline must be finite")
+        if self._takeover is not None and self._takeover[0] == client_id:
+            self._takeover = None
         if self._authority is None or self._authority.client_id != client_id:
+            return False
+        if self.indicator_held:
+            # A captured ray cannot survive loss of its physical input stream.
+            self._retire("suspended")
             return False
         self._authority = replace(self._authority, expires_at=deadline)
         self._revision += 1
@@ -670,6 +603,12 @@ class InteractionCoordinator:
             return replace(previous, revision=self._revision)
         if request.action != "snapshot" and request.epoch != self.epoch:
             return self._result(request, "stale", "epoch_changed")
+        if (
+            request.action in {"acquire", "takeover"}
+            and request.source_id == ROBOT_INDICATOR_SOURCE
+            and (request.kind != "joystick" or request.has_target)
+        ):
+            return self._result(request, "rejected", "invalid_indicator_acquisition")
         if request.action == "mode" and request.mode not in ("manual", "agent"):
             return self._result(request, "rejected", "invalid_mode")
         return None
@@ -681,6 +620,7 @@ class InteractionCoordinator:
         *,
         commit: Callable[[SharedTarget, InteractionKind], bool] | None = None,
         commit_map: Callable[[NavigationMapTarget], SharedTarget | None] | None = None,
+        agent_navigation_paused: bool = False,
     ) -> InteractionResult:
         self.poll()
         previous = self.preflight(client_id, request)
@@ -690,10 +630,14 @@ class InteractionCoordinator:
         if request.action == "snapshot":
             result = self._result(request, "accepted", "snapshot")
         elif request.action == "cancel_navigation":
-            result = self._cancel_navigation(request)
+            result = self._cancel_navigation(client_id, request, agent_navigation_paused)
         elif request.action == "cancel_acquire":
             acquisition = request.acquisition_id or request.request_id
             self._remember(self._cancelled[client_id], acquisition, None)
+            if self._takeover is not None and self._takeover[0] == client_id:
+                pending = self._takeover[1]
+                if acquisition == (pending.acquisition_id or pending.request_id):
+                    self._takeover = None
             if (
                 self._authority is not None
                 and self._authority.client_id == client_id
@@ -712,20 +656,35 @@ class InteractionCoordinator:
         self._remember(cache, request.request_id, result)
         return result
 
-    def _cancel_navigation(self, request: InteractionRequest) -> InteractionResult:
-        if self._mode != "manual" or self._takeover is not None or self.motion_busy:
+    def _cancel_navigation(
+        self, client_id: str, request: InteractionRequest, agent_navigation_paused: bool
+    ) -> InteractionResult:
+        if (
+            (self._mode != "manual" and not agent_navigation_paused)
+            or self._takeover is not None or self.motion_busy
+        ):
             return self._result(request, "busy", "robot_busy")
         if self._authority is not None and self._authority.kind.startswith("manipulation_"):
             return self._result(request, "busy", "robot_busy")
+        if agent_navigation_paused and self._authority is not None and (
+            self._authority.client_id != client_id
+        ):
+            return self._result(request, "busy", "not_owner")
         if self.active_goal is None or self.active_goal.get("ts") != request.goal_ts:
             return self._result(request, "stale", "goal_changed")
+        self.cancel_active_navigation()
+        return self._result(request, "accepted", "navigation_cancelled")
+
+    def cancel_active_navigation(self) -> None:
         self._retire("navigation_cancelled")
+        self._clear_navigation_target()
+        self._revision += 1
+
+    def _clear_navigation_target(self) -> None:
         self._targets.pop(("navigation", None), None)
         if self._active_target_key == ("navigation", None):
             self._active_target_key = None
-        self.preview = self.active_goal = None
-        self._revision += 1
-        return self._result(request, "accepted", "navigation_cancelled")
+        self.active_goal = None
 
     def _change_mode(self, request: InteractionRequest) -> InteractionResult:
         if request.mode not in ("manual", "agent"):
@@ -737,7 +696,9 @@ class InteractionCoordinator:
             self._revision += 1
         return self._result(request, "accepted", "mode_changed")
 
-    def _acquire(self, client_id: str, request: InteractionRequest) -> InteractionResult:
+    def _acquire(
+        self, client_id: str, request: InteractionRequest, *, agent_takeover: bool = False
+    ) -> InteractionResult:
         acquisition = request.acquisition_id or request.request_id
         if acquisition in self._cancelled[client_id]:
             return self._result(request, "stale", "acquisition_cancelled")
@@ -747,7 +708,7 @@ class InteractionCoordinator:
                 return self._result(request, "accepted", "already_acquired", known)
             return self._result(request, "stale", "acquisition_retired")
         if (
-            self._mode != "manual"
+            (self._mode != "manual" and not agent_takeover)
             or self._takeover is not None
             or self.motion_busy
             or self._authority is not None
@@ -761,11 +722,14 @@ class InteractionCoordinator:
             "manipulation_following",
         ):
             return self._result(request, "rejected", "invalid_kind")
-        if request.source_id == NAVIGATION_MAP_SOURCE and (
-            request.kind != "navigation_planning" or request.position is not None
+        if (request.kind == "navigation_planning" or request.source_id == NAVIGATION_MAP_SOURCE) and (
+            request.kind != "navigation_planning" or request.source_id != NAVIGATION_MAP_SOURCE
+            or request.position is not None or request.orientation is not None
             or request.group_id is not None
         ):
             return self._result(request, "rejected", "invalid_map_acquisition")
+        if request.source_id == ROBOT_INDICATOR_SOURCE:
+            self._clear_navigation_target()
         lease = uuid4().hex
         self.following_tail = None
         self._authority = Authority(
@@ -796,14 +760,13 @@ class InteractionCoordinator:
     ) -> InteractionResult:
         authority = self._authority
         assert authority is not None
+        if self.indicator_held and request.has_target:
+            return self._result(request, "rejected", "invalid_indicator_target")
         if request.action == "renew":
             self._authority = replace(authority, expires_at=self._clock() + self._lease_duration)
             self._revision += 1
             return self._result(request, "accepted", "renewed", authority.lease_id)
         if request.action == "cancel":
-            if authority.kind == "navigation_planning" and authority.source_id != NAVIGATION_MAP_SOURCE:
-                self._targets.pop(("navigation", None), None)
-                self._active_target_key = None
             self._retire("cancelled")
             return self._result(request, "accepted", "cancelled")
         if request.action not in ("update", "release", "confirm"):
@@ -827,7 +790,7 @@ class InteractionCoordinator:
             return self._result(request, "accepted", "released")
         if request.map_target is not None:
             return self._result(request, "rejected", "invalid_map_acquisition")
-        if request.action == "confirm" and authority.kind != "navigation_planning":
+        if request.action == "confirm":
             return self._result(request, "rejected", "not_planning")
         if request.position is None or request.orientation is None:
             if authority.kind != "joystick":
@@ -842,16 +805,12 @@ class InteractionCoordinator:
         self._revision += 1
         if request.action == "update":
             return self._result(request, "accepted", "updated", authority.lease_id)
-        if request.action == "release" and authority.kind == "navigation_planning":
-            self._authority = replace(self._authority, held=False)
-            self._revision += 1
-            return self._result(request, "accepted", "planning", authority.lease_id)
         target = self.target
-        if authority.kind in {"live", "navigation_planning"} and target is not None:
+        if authority.kind == "live" and target is not None:
             if commit is not None and not commit(target, authority.kind):
                 return self._result(request, "rejected", "native_unavailable", authority.lease_id)
             self._targets[(target.domain, target.group_id)] = replace(target, phase="committed")
-        self._retire("released" if request.action == "release" else "confirmed")
+        self._retire("released")
         return self._result(request, "accepted", "released")
 
     def _update_target(self, request: InteractionRequest, *, sequence: int) -> None:
@@ -913,10 +872,6 @@ class InteractionCoordinator:
             speed,
             gripper,
         )
-        if self.preview is not None and not self._preview_matches_target(
-            self.preview, source_pose=self._preview_aim
-        ):
-            self.preview = None
         self._revision += 1
 
     def _retire(self, reason: str) -> None:
@@ -924,7 +879,6 @@ class InteractionCoordinator:
             return
         self._retired.append((self._authority, reason))
         self._authority = None
-        self.preview = None
         self._revision += 1
 
     def _result(

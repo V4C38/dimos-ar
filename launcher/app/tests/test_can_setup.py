@@ -170,13 +170,13 @@ async def test_real_start_requires_can_before_any_cleanup_and_mock_bypasses_it(
     clear = AsyncMock()
     monkeypatch.setattr(manager, "_clear_before_start", clear)
     with pytest.raises(ValueError, match="can0 is down"):
-        await manager.start_armodule(blueprint="openyam_ar_planner")
+        await manager.start_armodule(blueprint="openyam_ar_teleop")
     clear.assert_not_awaited()
     can.reset_mock()
     monkeypatch.setattr(manager, "_configure_system_if_needed", AsyncMock())
     monkeypatch.setattr(manager.runtime, "_spawn", AsyncMock())
     await manager.start_armodule(
-        blueprint="openyam_ar_planner", simulation=True
+        blueprint="openyam_ar_teleop", simulation=True
     )
     can.assert_not_awaited()
     clear.assert_awaited_once()

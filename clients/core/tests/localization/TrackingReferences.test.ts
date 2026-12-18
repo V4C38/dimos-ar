@@ -64,6 +64,30 @@ it("reports episode progress using capture-time travel", () => {
   reporter.progress({ type: "localization_observations_request", capture_id: "capture", episode_id: "robot", purpose: "robot", capture_policy: "any_angle", observation_count: 1, result_timeout_s: 2 }, "submitted", true, .2);
   expect(messages.at(-1)).toMatchObject({ episode_id: "robot", capture_ts: .2, travel_m: .1 });
 });
+it("reports only active finite tracking positions with their client timestamp", () => {
+  const store = new ClientTrackingOriginStore();
+  store.setSharedFrameContext(context);
+  const clock = new FakeClock(), messages: Record<string, unknown>[] = [];
+  let position: Vec3 = [2, 3, 10];
+  const reporter = new LocalizationTrackingReporter(
+    { view: () => ({ connection: "ready" }), sendText: (text: string) => messages.push(JSON.parse(text)) } as never,
+    store, { trackingPosition: () => position, cameraOptical: () => ({ position: [0, 0, 0], orientation: identity }) },
+    clock,
+  );
+  clock.nowS = 2;
+  reporter.publish(true);
+  expect(messages.at(-1)).toMatchObject({ active: true, tracking_position: [2, 3, 10], tracking_ts: 2 });
+  clock.nowS = 2.1;
+  reporter.publish(true);
+  expect(messages).toHaveLength(1);
+  position = [NaN, 0, 0];
+  reporter.publish(true, true);
+  expect(messages.at(-1)).not.toHaveProperty("tracking_position");
+  expect(messages.at(-1)).not.toHaveProperty("tracking_ts");
+  reporter.publish(false);
+  expect(messages.at(-1)).toMatchObject({ active: false });
+  expect(messages.at(-1)).not.toHaveProperty("tracking_position");
+});
 function ready() {
   const clock = new FakeClock(), transport = new FakeTransport(), origins = new ClientTrackingOriginStore();
   const session = new ARModuleSession({ clock, transport, clientTrackingOriginStore: origins });

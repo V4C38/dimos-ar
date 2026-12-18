@@ -1,6 +1,6 @@
 # Client integration contract
 
-`scenarios.json` is the shared coverage contract for WebXR and Spectacles 2024.
+`scenarios.json` is the shared coverage contract for WebXR and Specs 2024.
 It defines stable case IDs, applicability, the ordered hand-input golden paths,
 its timing budget, and deterministic server/hardware fixtures. Cases cannot be
 substituted by similarly named screenshots: every applicable case needs a real
@@ -12,7 +12,7 @@ compact hand golden path (setup, navigation, map interactions, agent, LiDAR and 
 short controller walkthrough, then validates their media
 and coverage. Detailed behavior remains covered by backend and client unit tests.
 The native Specs command and Lens Studio prerequisites are described in
-`clients/specs/tools/README.md`. Native runs use Lens Studio 5.15 CLAD and actual SUK/SIK controls. The recommended workflow uses `--production-project` with source restoration. The CLI defaults to a disposable project.
+`clients/specs/tools/README.md`. Native runs use Lens Studio 5.15 CLAD and actual SUK/SIK controls. Run `python3 clients/specs/tools/review.py` in the production Specs project. All suites and probes restore the same project after testing.
 
 Outputs are ignored and live under:
 
@@ -35,7 +35,7 @@ The latest verified golden videos always have these stable top-level paths:
 Publication atomically replaces only that client's previous video after the whole
 run passes its functional, golden-media and source checks. Specs also requires the
 production source handoff audit. A complete native `--suite golden` run can publish;
-incomplete, failed, focused-probe and `--keep-open` runs leave the previous video
+incomplete, failed, and focused-probe runs leave the previous video
 intact. Each run keeps its own evidence below the client directory. Explicit output
 overrides change run storage; the latest verified video still publishes at the
 stable repository-root path. Older client-prefixed golden export spellings are
@@ -92,7 +92,7 @@ contract remains the evidence for installed dimOS planning/control.
 ## Native execution policy
 
 [AGENTS.md](../../clients/specs/AGENTS.md#lens-studio-integration-test-focus-limit) owns focus,
-Auto Run, disposable-project and source-restoration rules. Every non-`--keep-open`
+Auto Run, production project and source restoration rules. Every
 native run, including focused probes, must pass the source handoff audit.
 
 ## Official manipulation runtime
@@ -122,13 +122,12 @@ for WebXR, native `--extra-media`); this never skips functional tests.
 All generated test/review evidence defaults to the gitignored repository-root
 `Review Data/`: browser/native runs under `webxr/` and `specs/`, unit reports under
 `unit/`, coverage under `coverage/`, native compilation under `native-compile/`,
-and official mock contracts under `mock-manipulation/`. Disposable native review
-projects belong in `specs-work/`. Preserve explicit output overrides and quote paths
+and official mock contracts under `mock-manipulation/`. Preserve explicit output overrides and quote paths
 containing spaces. Source fixtures, build products and dependency caches keep their
 own directories. Retain failed or incomplete run evidence during automatic cleanup.
 
 Publish the latest verified golden videos at `Review Data/webxr_golden-path.mp4`
 and `Review Data/specs_golden-path.mp4`. Replace each atomically after its complete
 run passes, including source handoff for Specs. A complete `--suite golden` native
-run can publish; failed, incomplete, focused-probe and `--keep-open` runs cannot.
+run can publish; failed, incomplete, and focused-probe runs cannot.
 Keep only one published top-level golden video per client.

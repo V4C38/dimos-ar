@@ -70,7 +70,6 @@ def refresh(module, observation):
 
 def test_release_keeps_validated_target_without_old_owner_heartbeats(tail_runtime):
     module, now, observation, _request = tail_runtime
-    module.disconnect("owner")
     now[0] += 0.2
     refresh(module, observation)
     module.advance()
@@ -124,10 +123,22 @@ def test_control_plane_loss_stops_tail_and_accepted_execution(tail_runtime, exec
     now[0] += 0.501
     observation.joints.ts = time.time()
     module.advance()
-    assert module.session.stopped and module.session.stop_confirmed
+    assert not module.session.stopped and module.stop_confirmed
     assert module.following_tail is None
     assert module.operation.id is None
-    module.adapter.set_estop.assert_called_with(True)
+    module.adapter.set_estop.assert_not_called()
+
+
+def test_following_tail_is_cancelled_if_its_source_disconnects(tail_runtime):
+    module, _, _, _ = tail_runtime
+    assert module.following_tail is not None
+    module.disconnect("observer")
+    assert module.following_tail is not None
+    module.disconnect("owner")
+    assert module.following_tail is None
+    assert not module.session.stopped and module.stop_confirmed
+    module.adapter.set_estop.assert_not_called()
+
 
 
 def test_stale_feedback_aborts_tail(tail_runtime):
@@ -166,11 +177,11 @@ def test_failed_tail_clear_never_reports_arrival_or_releases_motion(tail_runtime
     now[0] += 0.51
     refresh(module, observation)
     module.adapter.task_invoke.side_effect = RuntimeError("clear unavailable")
-    module.adapter.set_estop.return_value = False
     with pytest.raises(RuntimeError, match="clear unavailable"):
         module.advance()
-    assert module.session.stopped
-    assert not module.session.stop_confirmed
+    assert not module.session.stopped
+    assert not module.stop_confirmed
+    module.adapter.set_estop.assert_not_called()
     assert module._following_failure is None
 
 
@@ -257,7 +268,8 @@ def test_slow_progress_prevents_stall_timeout():
 def test_old_server_epoch_cannot_reconnect_and_refresh_replacement(tail_runtime):
     module, _now, _observation, request = tail_runtime
     module.heartbeat("replacement", 0, time.monotonic() + 0.5)
-    assert module.session.stopped
+    assert not module.session.stopped and module.stop_confirmed
+    assert module.following_tail is None
     module.heartbeat("robot", 100, time.monotonic() + 0.5)
     assert module._control_epoch == "replacement"
     result = module.dispatch("owner", request("acquire", revision=200))

@@ -111,7 +111,7 @@ export class ReviewScenario extends BaseScriptComponent {
         manipulation: yes,
         localization: yes,
         lidar: no, agent: no, estop: yes,
-        navigation: { ...no, nav_goal: { ...no, preview: false }, nav_joystick: no, nav_map: { available: false, reason: "Map unavailable" } } } });
+        navigation: { ...no, nav_goal: { ...no }, nav_joystick: no, nav_map: { available: false, reason: "Map unavailable" } } } });
     if (root.session.view().connection !== "ready")
       throw new Error(`Native manipulation fixture handshake failed: ${root.session.view().lastError}`);
     this.peer.reset();
@@ -161,7 +161,9 @@ export class ReviewScenario extends BaseScriptComponent {
     this.check("mini_panel_scaling_disabled", !controls.panelPresenter.frame.allowScaling);
     this.check("mini_panel_speed_heading", controls.speedTitle.text === "Movement speed" && controls.speedTitle.getSceneObject().isEnabledInHierarchy);
     const slider = this.root.uiPresenter.mainMenuView.speedSlider;
-    this.check("main_menu_speed_slider_height", Math.abs(slider.size.y - 4.5) < .01 && Math.abs(slider.knobSize.y - 4.8) < .01);
+    this.check("main_menu_speed_slider_height", Math.abs(slider.size.y - controls.speed.size.y) < .01 &&
+      Math.abs(slider.size.y - 2.25) < .01 && Math.abs(slider.knobSize.x - slider.knobSize.y) < .01 &&
+      Math.abs(slider.knobSize.x - controls.speed.knobSize.x) < .01);
     const probe = Physics.createGlobalProbe();
     for (const [name, control] of [["preview",preview],["execute",execute],["gripper",controls.gripper]] as const) {
       const target = control.button.collider.getSceneObject().getTransform().getWorldPosition();

@@ -4,6 +4,7 @@ import { CONTROL_PANEL_SECTION, controlPanelTab } from "@dimos-ar-client/present
 import { DIMOS_AR_DESIGN, cornerRadius } from "./DimOSARDesign";
 import { SurfaceText, ScrollableTextView } from "./TextViews";
 import { SurfaceButton, type ButtonVariant } from "./SurfaceButton";
+import { panelIcon } from "./RobotPanelFrame";
 
 import { GlassSurface } from "./SurfaceMaterials";
 import { UI_FONT_REGULAR, UI_FONT_SEMIBOLD } from "./SceneResources";
@@ -35,8 +36,22 @@ export function label(parent: THREE.Object3D, text: string, x: number, y: number
   return attach(parent, target, x, y);
 }
 
+export class IconLabelButton extends SurfaceButton {
+  icon?: ReturnType<typeof panelIcon>;
+
+  override syncSurfaceDepth(): void {
+    super.syncSurfaceDepth();
+    if (this.textObj) this.textObj.position.x = this.rangeX * 0.016 / (this.width * HEIGHT);
+    this.icon?.material.color.set(this.fontColor);
+  }
+}
+
 export function button(parent: THREE.Object3D, text: string, x: number, y: number, width: number, height: number, action: () => void, variant: ButtonVariant = "default"): SurfaceButton {
-  const target = attach(parent, new SurfaceButton({ text, font: UI_FONT_SEMIBOLD, width: width / HEIGHT, height: height / HEIGHT, fontSize: xb.TextView.dpToMeters(26) / height, opacity: 1, backgroundColor: C.control, radius: height / 2, hoverColor: C.ink, selectedFontColor: C.ink }), x, y);
+  return makeButton(SurfaceButton, parent, text, x, y, width, height, action, variant);
+}
+
+export function makeButton<T extends SurfaceButton>(Button: new (options: ConstructorParameters<typeof SurfaceButton>[0]) => T, parent: THREE.Object3D, text: string, x: number, y: number, width: number, height: number, action: () => void, variant: ButtonVariant): T {
+  const target = attach(parent, new Button({ text, font: UI_FONT_SEMIBOLD, width: width / HEIGHT, height: height / HEIGHT, fontSize: xb.TextView.dpToMeters(26) / height, opacity: 1, backgroundColor: C.control, radius: height / 2, hoverColor: C.ink, selectedFontColor: C.ink }), x, y);
   target.position.z = DIMOS_AR_DESIGN.depth.surface / HEIGHT;
   target.setSurface(variant);
   target.onTriggered = () => {
@@ -46,6 +61,19 @@ export function button(parent: THREE.Object3D, text: string, x: number, y: numbe
     while (node) { if (!node.visible || node.userData.rayDisabled === true) return; node = node.parent; }
     action();
   };
+  return target;
+}
+
+export function agentActionButton(parent: THREE.Object3D, text: string, x: number, width: number, height: number, action: () => void, kind: "clear" | "send"): SurfaceButton {
+  const send = kind === "send";
+  const target = makeButton(IconLabelButton, parent, text, x, 0, width, height, action, "default");
+  const icon = target.icon = panelIcon(send
+    ? [[-.01,.007],[.01,.007],[.01,.007],[.01,-.005],[.01,-.005],[-.003,-.005],[-.003,-.005],[-.008,-.01],[-.008,-.01],[-.008,-.005],[-.008,-.005],[-.01,-.005],[-.01,-.005],[-.01,.007]]
+    : [[-.007,-.007],[.007,.007],[-.007,.007],[.007,-.007]]);
+  icon.name = send ? "Message icon" : "Clear icon";
+  icon.userData.panelRow = target.userData.panelRow = "actions";
+  icon.userData.followSurface = target;
+  place(parent, icon, x - (send ? 0.078 : 0.027), 0, DIMOS_AR_DESIGN.depth.text);
   return target;
 }
 
@@ -133,7 +161,7 @@ export function layoutText(text: SurfaceText | ScrollableTextView, x: number, y:
 }
 
 export function iconClose(parent: THREE.Object3D, name: string, action: () => void): SurfaceButton {
-  const target = button(parent, "", CLOSE_X, HEADER_Y, ICON_SIZE, ICON_SIZE, action);
+  const target = button(parent, "", CLOSE_X, HEADER_Y, ICON_SIZE, ICON_SIZE, action, "secondary");
   target.name = name;
   const icon = new THREE.Group();
   for (const angle of [Math.PI / 4, -Math.PI / 4]) {
@@ -157,15 +185,17 @@ export function messageField(parent: THREE.Object3D, caption: string, y: number,
   block.position.y = y / HEIGHT; parent.add(block);
   const height = DIMOS_AR_DESIGN.message.height;
   const field = button(block, "", 0, 0, CONTENT, height, () => {}, "field");
-  if (bodyScrollable) field.mesh!.userData.interactionEnabled = false;
+  const mesh = field.mesh!;
+  if (bodyScrollable) mesh.userData.interactionEnabled = false;
+  const raycast = mesh.raycast;
+  // The field's painted surface should only intercept a ray when it can take voice input.
+  // The scroll view supplies its own targets when scrolling is available.
+  mesh.raycast = (raycaster, hits) => {
+    if (mesh.userData.interactionEnabled !== false) raycast.call(mesh, raycaster, hits);
+  };
   const captionLeft = LEFT + DIMOS_AR_DESIGN.message.padding;
-  const iconInset = bodyScrollable ? .032 : 0;
-  const heading = label(block, caption, captionLeft + 0.2 + iconInset / 2, DIMOS_AR_DESIGN.message.captionY, 0.4 - iconInset, DIMOS_AR_DESIGN.message.captionHeight, 15, C.muted, "left", "semibold");
+  const heading = label(block, caption, captionLeft + 0.2, DIMOS_AR_DESIGN.message.captionY, 0.4, DIMOS_AR_DESIGN.message.captionHeight, 15, C.muted, "left", "semibold");
   heading.name = `${caption} heading`;
-  if (bodyScrollable) {
-    const icon = cameraIcon(block, captionLeft + .012, DIMOS_AR_DESIGN.message.captionY, field);
-    icon.name = "Agent heading icon"; icon.scale.multiplyScalar(.5);
-  }
   heading.userData.followSurface = field;
   heading.position.z = DIMOS_AR_DESIGN.depth.text / HEIGHT; heading.renderOrder = 14;
   const content = scrollLabel(block, "", 0, DIMOS_AR_DESIGN.message.textY, CONTENT - DIMOS_AR_DESIGN.message.padding * 2, DIMOS_AR_DESIGN.message.textHeight, 20, C.ink, bodyScrollable);

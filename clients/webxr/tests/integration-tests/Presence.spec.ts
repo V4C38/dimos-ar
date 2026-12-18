@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { bootstrap } from "./fixtures/Runtime";
 
-test("replicates passive Spectacles cues, hides closed menus, and expires stale users", async ({ page }) => {
+test("replicates passive Specs cues, hides closed menus, and expires stale users", async ({ page }) => {
   const runtime = await bootstrap(page);
   await runtime.localized();
   const context = { shared_frame_id: "fixture-map", odom_reference_id: "fixture-odom" };
@@ -21,5 +21,5 @@ test("replicates passive Spectacles cues, hides closed menus, and expires stale 
   runtime.send({ ...state, clients: [{ ...state.clients[0], panel: null, pointers: [] }] });
   await expect.poll(visible).toEqual({ count: 5, panel: false, passive: true });
   await expect.poll(visible, { timeout: 5000 }).toBeNull();
-  runtime.close();
+  await runtime.close();
 });

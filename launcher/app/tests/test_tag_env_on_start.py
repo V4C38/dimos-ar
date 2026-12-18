@@ -24,7 +24,10 @@ def _scripts(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_start_armodule_injects_secret_env(tmp_path: Path) -> None:
+async def test_start_armodule_injects_secret_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-inherited")
     _scripts(tmp_path)
     merge_env(
         {
@@ -46,10 +49,14 @@ async def test_start_armodule_injects_secret_env(tmp_path: Path) -> None:
         patch.object(mgr, "port_in_use", return_value=False),
         patch.object(mgr, "_configure_system_if_needed", new=AsyncMock()),
         patch.object(mgr.runtime, "_spawn", new=fake_spawn),
+        patch.object(mgr.events, "append_log", wraps=mgr.events.append_log) as append_log,
     ):
-        await mgr.start_armodule(blueprint="unitree_go2_ar")
+        await mgr.start_armodule(blueprint="unitree_go2_ar_agentic")
 
     assert captured["OPENAI_API_KEY"] == "sk-persisted"
+    assert "OPENAI_API_KEY" not in mgr.runtime._webxr_environment()
+    assert all("sk-persisted" not in call.args[0] for call in append_log.call_args_list)
+    assert all("sk-inherited" not in call.args[0] for call in append_log.call_args_list)
     assert captured["MULTISET_CLIENT_ID"] == "id-1"
     assert captured["MULTISET_CLIENT_SECRET"] == "secret-1"
     assert captured["DIMOS_LOG_LEVEL"] == "DEBUG"
@@ -66,7 +73,7 @@ async def test_selected_can_uses_the_openyam_connection_config(runtime, monkeypa
     monkeypatch.setenv("CAN_PORT", "old-can")
     monkeypatch.setenv("OPENYAMCONNECTION__CAN_PORT", "stale-selection")
     monkeypatch.setattr("armodule.check_can", AsyncMock(return_value={"ready": True}))
-    await manager.start_armodule(blueprint="openyam_ar_planner", can_port="can2")
+    await manager.start_armodule(blueprint="openyam_ar_teleop", can_port="can2")
     env = spawn.call_args.kwargs["env"]
     assert env["OPENYAMCONNECTION__CAN_PORT"] == "can2"
     assert "CAN_PORT" not in env

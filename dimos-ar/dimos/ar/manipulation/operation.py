@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Callable
 from copy import copy
 from dataclasses import dataclass, field
 import math
@@ -80,6 +81,7 @@ class CachedEvaluation:
 class NativeAdmission(NamedTuple):
     action: str
     generation: int
+    client_id: str | None = None
 
 
 class TargetRetirement(NamedTuple):
@@ -201,12 +203,24 @@ class ManipulationOperation:
         return True
 
     def advance(
-        self, backend: ManipulationBackend, *, stopped: bool, feedback_max_age_s: float
+        self,
+        backend: ManipulationBackend,
+        *,
+        stopped: bool,
+        feedback_max_age_s: float,
+        require_current: Callable[[], None] | None = None,
     ) -> bool:
         operation = self.active
         if operation is None or operation.admitting or operation.kind in {"resetting", "parking"}:
             return False
         state = backend.get_state()
+        if require_current is not None:
+            require_current()
+        if (
+            state.execution_status.name in {"UNCERTAIN", "FAULT", "TIMED_OUT"}
+            and require_current is not None
+        ):
+            raise ManipulationError("stopped", "Native execution outcome uncertain")
         if state.execution_status.name in {"IDLE", "UNCERTAIN"}:
             return False
         active = state.execution_status.name in {"ACCEPTED", "EXECUTING"}
@@ -270,9 +284,13 @@ class ManipulationOperation:
                 operation.progress_pose = (distance, angle)
                 operation.stalled_at = now
             elif operation.stalled_at is not None and now - operation.stalled_at >= 2:
+                if require_current is not None:
+                    require_current()
                 receipt = backend.cancel()
                 if receipt.status.name not in {"UNCERTAIN", "FAULT"}:
                     return self.finish("failed", "Target not reached")
+                if require_current is not None:
+                    raise ManipulationError("stopped", "Native cancellation unconfirmed")
         if (
             operation.phase == "motion"
             and not active
@@ -299,8 +317,12 @@ class ManipulationOperation:
                     or now - operation.settled_at < 0.5
                 ):
                     return False
+                if require_current is not None:
+                    require_current()
                 receipt = backend.cancel()
                 if receipt.status.name in {"UNCERTAIN", "FAULT"}:
+                    if require_current is not None:
+                        raise ManipulationError("stopped", "Native cancellation unconfirmed")
                     return False
                 completed = True
             if not completed or stopped:
@@ -330,16 +352,15 @@ class ManipulationOperation:
                 # cannot require measured opening to reach zero. Retire before calling
                 # the bridge so repeated polling cannot send the action twice.
                 operation.final_gripper = None
-                accepted = backend.gripper_target
-                current = (
-                    accepted
-                    if isinstance(accepted, (int, float))
-                    else getattr(observed, "gripper_position", None)
-                )
+                current = getattr(observed, "gripper_position", None)
+                if require_current is not None:
+                    require_current()
                 if not isinstance(current, (int, float)) or abs(current - value) > 0.02:
                     try:
                         command = backend.set_gripper_position(value, planning_group=group)
-                    except Exception as exc:  # noqa: BLE001 — uncertain hardware RPCs must not be retried
+                    except Exception as exc:
+                        if require_current is not None:
+                            raise
                         return self.finish("failed", f"Gripper acknowledgement failed: {exc}")
                     if command.status.name != "SUCCEEDED":
                         return self.finish("failed", command.message or "Gripper command rejected")
@@ -364,8 +385,9 @@ class ManipulationSession:
     generation: int = 0
     retired: OrderedDict[str, None] = field(default_factory=OrderedDict)
     cancelling: bool = False
+    cancellation_confirmed: bool = True
     stopped: bool = False
-    stop_confirmed: bool = True
+    hold_confirmed: bool = True
     shutdown: bool = False
     quiesced: bool = False
 
@@ -383,22 +405,9 @@ class ManipulationSession:
         self.updated_at = now
         self.target_key = target_key
 
-    def latch_stop(self, *, confirmed: bool = False) -> None:
+    def latch_stop(self) -> None:
         self.stopped = True
-        self.stop_confirmed = confirmed
-
-    def begin_cancel(self) -> bool:
-        was_stopped = self.stopped
-        self.latch_stop()
-        self.cancelling = True
-        return was_stopped
-
-    def finish_cancel(self, generation: int, *, was_stopped: bool, confirmed: bool) -> bool:
-        if generation != self.generation:
-            return False
-        self.stop_confirmed = confirmed
-        self.stopped = was_stopped or not confirmed
-        return True
+        self.hold_confirmed = False
 
     def request_shutdown(self) -> None:
         self.shutdown = True
@@ -409,10 +418,10 @@ class ManipulationSession:
         self.quiesced = True
         return True
 
-    def confirm_stop(self, generation: int, *, confirmed: bool) -> bool:
+    def confirm_hold(self, generation: int, *, confirmed: bool) -> bool:
         if generation != self.generation:
             return False
-        self.stop_confirmed = confirmed
+        self.hold_confirmed = confirmed
         return True
 
     def resume(self) -> None:
@@ -446,6 +455,7 @@ class FollowingTail:
     body: dict[str, Any]
     joints: dict[str, float] | None
     started_at: float
+    client_id: str | None = None
     refreshed_at: float = float("-inf")
     joint_tolerance: float = 0.02
     settled_at: float | None = None
@@ -665,7 +675,7 @@ class JointZeroOperation:
                 f"(tolerance {tolerance:.4f} rad); settling deadline reached"
             )
         except Exception:
-            runtime.fail_zero(epoch, shutdown)
+            runtime.cancel(None, expected_generation=epoch)
             raise
         finally:
             runtime.finish_zero(epoch)

@@ -1,5 +1,6 @@
+import type { AgentLabel } from "@dimos-ar-client/agent/AgentDraftSession";
 import type { ReadonlyFacts } from "@dimos-ar-client/ClientContracts";
-import { RobotBoundsAnimation, ROBOT_LABEL_STYLE } from "@dimos-ar-client/presentation/WorldPresentation";
+import { RobotBoundsAnimation, MARKER_ACTION_OFFSET_M, MARKER_ACTION_WIDTH_M, MarkerActionHover } from "@dimos-ar-client/presentation/WorldPresentation";
 import { RobotMarkerLabel } from "./RobotMarkerLabel";
 
 import * as THREE from "three";
@@ -10,7 +11,7 @@ import { type ClientTrackingOrigin as MutableClientTrackingOrigin } from "@dimos
 
 import type { ARModuleSessionState } from "@dimos-ar-client/websocket/ARModuleSession";
 import type { Quat, Vec3 } from "@dimos-ar-client/ClientContracts";
-import type { StatusTone } from "@dimos-ar-client/presentation/ControlPanelPresentation";
+import { CONTROL_PANEL_COPY, type StatusTone } from "@dimos-ar-client/presentation/ControlPanelPresentation";
 import {
   clientTrackingToWebxrPose,
 } from "../utilities/WebXRCoordinates";
@@ -18,14 +19,20 @@ import { registerRayTarget } from "../input/WebXRInteraction";
 import { disposeTextResources } from "./SceneResources";
 import { indicatorMaterial } from "./PoseIndicatorMaterial";
 import { MarkerCorrectionRenderer } from "./MarkerCorrectionRenderer";
+import { markerControlButton } from "./MarkerHoverControl";
 
 import { deriveRobotMarkerApplyInput, projectRobotPose, robotFloorOffset, getRobotActivityState, robotTitleText, type RobotMarkerApplyInput } from "@dimos-ar-client/robot/RobotPresentation";
 
 type ClientTrackingOrigin = ReadonlyFacts<MutableClientTrackingOrigin>;
 
+const JOYSTICK_SPHERE_RAY_PRIORITY = 10;
+const RELOCALIZE_RAY_PRIORITY = 15;
+const ROBOT_SELECTION_RAY_PRIORITY = 20;
+
 export type RobotFeedback = {
   tone: StatusTone;
   activity: string;
+  agentLabel?: AgentLabel | null;
 };
 
 export class WebXRRobotPresenter {
@@ -35,8 +42,11 @@ export class WebXRRobotPresenter {
     THREE.SphereGeometry,
     THREE.ShaderMaterial
   >;
-  private readonly labelGroup: THREE.Group;
+  private readonly labelGroup: RobotMarkerLabel;
   readonly markerCollider: THREE.Mesh;
+  private readonly relocalizeMenu = new THREE.Group();
+  private readonly relocalizeButton = markerControlButton(CONTROL_PANEL_COPY.relocalize, MARKER_ACTION_WIDTH_M);
+  private readonly relocalizeHover = new MarkerActionHover();
   readonly collider: THREE.Mesh<THREE.BoxGeometry, THREE.MeshBasicMaterial>;
   private readonly floorCircle: THREE.Mesh;
   private readonly connectorRenderer = new AdaptiveDashedLineRenderer();
@@ -106,16 +116,23 @@ export class WebXRRobotPresenter {
     this.indicator.name = "RobotIndicator";
     this.markerCollider = new THREE.Mesh(new THREE.SphereGeometry(0.03, 24, 16), new THREE.MeshBasicMaterial({ visible: false }));
     this.markerCollider.name = "Robot marker selection collider";
-    this.markerCollider.userData.rayPriority = 20;
+    this.markerCollider.userData.rayPriority = ROBOT_SELECTION_RAY_PRIORITY;
     registerRayTarget(this.markerCollider);
     this.object.add(this.markerCollider);
+    this.relocalizeMenu.add(this.relocalizeButton);
+    this.relocalizeButton.updateLayouts();
+    this.relocalizeButton.setSurface("default");
+    // The control sits over the body collider, but an overlapping ray can still grab the joystick sphere.
+    this.relocalizeTarget.userData.rayPriority = RELOCALIZE_RAY_PRIORITY;
+    this.relocalizeMenu.visible = false;
+    this.object.add(this.relocalizeMenu);
     this.indicator.raycast = () => {};
     this.collider = new THREE.Mesh(
       new THREE.BoxGeometry(1, 1, 1),
       new THREE.MeshBasicMaterial({ visible: false }),
     );
     this.collider.name = "Robot selection collider";
-    this.collider.userData.rayPriority = 20;
+    this.collider.userData.rayPriority = ROBOT_SELECTION_RAY_PRIORITY;
     registerRayTarget(this.collider);
     this.outlineRenderer.setStyle(ROBOT_LINE_STYLE.selectedWidthM, 0);
     this.outline.userData.environmentDepth = true;
@@ -161,15 +178,16 @@ export class WebXRRobotPresenter {
     view: ARModuleSessionState,
     origin: ClientTrackingOrigin | null,
     setupCompleted: boolean,
-  ): void {
+  ): RobotMarkerApplyInput {
     const input = deriveRobotMarkerApplyInput({ setupCompleted, view, origin });
     if (input.mode === "hidden") {
       this.reset();
-      return;
+      return input;
     }
     const live = input.mode === "localizedOdom";
     this.collider.userData.interactionEnabled = this.markerCollider.userData.interactionEnabled = live;
     if (input.mode === "lastSeen") {
+      this.hideRelocalize();
       const pose = clientTrackingToWebxrPose(input.sighting);
       this.lastOrigin = null;
       this.correction.reset();
@@ -180,9 +198,38 @@ export class WebXRRobotPresenter {
       this.object.userData.title = input.robot.display_name;
       this.object.userData.coordinates = "";
       this.object.visible = true;
-      return;
+      return input;
     }
     this.applyLocalized(input);
+    return input;
+  }
+
+  setSphereInteraction(available: boolean, scale: number): void {
+    this.markerCollider.userData.rayPriority = available ? JOYSTICK_SPHERE_RAY_PRIORITY : ROBOT_SELECTION_RAY_PRIORITY;
+    this.indicator.scale.setScalar(scale);
+    this.markerCollider.scale.copy(this.indicator.scale);
+  }
+
+  get relocalizeTarget(): THREE.Mesh { return this.relocalizeButton.mesh!; }
+
+  get relocalizeVisible(): boolean { return this.object.visible && this.relocalizeMenu.visible; }
+
+  updateRelocalize(available: boolean, sphereHovered: boolean, buttonHovered: boolean, now: number, deltaS: number): void {
+    if (!available || !this.object.visible || !this.lastOrigin) {
+      this.hideRelocalize();
+      return;
+    }
+    const progress = this.relocalizeHover.tick(sphereHovered || buttonHovered, now, deltaS);
+    this.relocalizeMenu.visible = progress > 0.01;
+    this.relocalizeMenu.scale.setScalar(Math.max(0.01, progress));
+    this.relocalizeButton.feedbackPressed = buttonHovered;
+    this.relocalizeButton.update();
+  }
+
+  hideRelocalize(): void {
+    this.relocalizeHover.reset();
+    this.relocalizeMenu.visible = false;
+    this.relocalizeButton.feedbackPressed = false;
   }
 
   setConnectorFloorY(y: number | null): void {
@@ -251,11 +298,13 @@ export class WebXRRobotPresenter {
 
   feedback(info: RobotFeedback): void {
     const title = String(this.object.userData.title || "Robot");
-    const status = this.object.visible && !this.lastOrigin ? "Last seen" : info.activity;
-    const message = String(this.object.userData.coordinates ?? "");
-    (this.labelGroup as RobotMarkerLabel).setFeedback(
+    const lastSeen = this.object.visible && !this.lastOrigin;
+    const coordinates = String(this.object.userData.coordinates ?? "");
+    const message = [lastSeen ? "Last seen" : "", coordinates].filter(Boolean).join("\n");
+    this.labelGroup.setAgentLabel(info.agentLabel ?? null);
+    this.labelGroup.setFeedback(
       title,
-      status,
+      info.activity,
       message,
       toneHex(info.tone),
     );
@@ -264,6 +313,12 @@ export class WebXRRobotPresenter {
   orientFeedback(cameraPosition: THREE.Vector3): void {
     if (!this.object.visible) return;
     this.object.updateWorldMatrix(true, false);
+    if (this.relocalizeMenu.visible) {
+      const position = this.markerCollider.getWorldPosition(new THREE.Vector3());
+      position.y += MARKER_ACTION_OFFSET_M;
+      this.relocalizeMenu.position.copy(this.object.worldToLocal(position));
+      this.relocalizeMenu.lookAt(cameraPosition);
+    }
     const labelPosition = this.labelGroup.getWorldPosition(new THREE.Vector3());
     const towardCamera = cameraPosition.clone().sub(labelPosition);
     if (towardCamera.lengthSq() < 1e-8) return;
@@ -317,6 +372,7 @@ export class WebXRRobotPresenter {
   }
 
   reset(): void {
+    this.hideRelocalize();
     this.correction.reset();
     this.object.visible = false;
     this.selected = this.hovered = false;
@@ -334,6 +390,8 @@ export class WebXRRobotPresenter {
   dispose(): void {
     this.correction.dispose();
     this.object.removeFromParent();
+    this.relocalizeButton.removeFromParent();
+    this.relocalizeButton.dispose();
     this.connectorRenderer.dispose();
     this.outlineRenderer.dispose();
     const geometries = new Set<THREE.BufferGeometry>();
@@ -403,6 +461,7 @@ export class WebXRRobotPresenter {
   private updateCorrection(): void {
     const floorY = Math.max(this.object.position.y + this.floorOffset[1] + 0.001, this.connectorFloorY ?? -Infinity);
     this.correction.update(this.object.visible ? this.lastOrigin : null, this.correctionTime, floorY);
+    this.markerCollider.position.copy(this.indicator.position);
     this.updateLabelPosition();
   }
 
@@ -449,7 +508,7 @@ export class WebXRRobotPresenter {
     this.connector.visible = length > 0.03;
     // Just above the robot body, so the tag reads as attached to it.
     this.labelGroup.position.copy(
-      new THREE.Vector3(0, ROBOT_LABEL_STYLE.offsetYM, 0).applyQuaternion(
+      new THREE.Vector3(0, this.relocalizeHover.labelOffsetM, 0).applyQuaternion(
         inverse,
       ),
     );

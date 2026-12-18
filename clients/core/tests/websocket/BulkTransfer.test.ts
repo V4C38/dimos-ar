@@ -11,11 +11,78 @@ function fixture() {
   const original = peer.sendText.bind(peer);
   peer.sendText = text => { requests.push(JSON.parse(text)); original(text); };
   const bulk = new BulkTransfer({ now: () => now }, () => {}, () => {}, reason => failures.push(reason));
-  bulk.connect(peer, { client_id: "a", bulk_token: "token", bulk_epoch: "fixture-epoch", shared_frame_id: "fixture-map" });
+  bulk.connect(() => peer, { client_id: "a", bulk_token: "token", bulk_epoch: "fixture-epoch", shared_frame_id: "fixture-map" });
   const ref = { epoch: "fixture-epoch", id: "robot-model", revision: "hash" };
   return { peer, bulk, failures, uploaded, requests, ref, spend: (seconds: number) => { now += seconds; },
     advance: (seconds: number) => { now += seconds; bulk.tick(); } };
 }
+describe("spoken reply bulk transfer", () => {
+  function begin(f: ReturnType<typeof fixture>, requestId: number, id: number, totalBytes: number) {
+    f.peer.receive({
+      type: "bulk_binary_begin", kind: "agent_audio", epoch: f.ref.epoch,
+      request_id: requestId, id, total_bytes: totalBytes,
+    });
+  }
+
+  it("ignores superseded reply audio while assembling the current PCM", async () => {
+    const f = fixture();
+    const first = expect(f.bulk.replyAudio("First")).rejects.toThrow("unavailable");
+    const second = f.bulk.replyAudio("Second");
+    begin(f, 2, 20, 4);
+    begin(f, 1, 10, 0);
+    for (const [id, bytes] of [[10, [0, 0]], [20, [0, 128, 0, 64]]] as const) {
+      for (const packet of fixtureBinaryPackets(Uint8Array.from(bytes), id)) {
+        (f.peer as any).handlers.onTransportBinary(packet);
+      }
+    }
+    f.bulk.tick();
+    await first;
+    await expect(second).resolves.toEqual(Float32Array.of(-1, 0.5));
+    expect(f.failures).toEqual([]);
+  });
+
+  it("cancels the pending reply once and ignores data already in flight", async () => {
+    const f = fixture();
+    const cancelled = expect(f.bulk.replyAudio("Interrupted")).rejects.toThrow("unavailable");
+    begin(f, 1, 10, 4);
+    f.bulk.tick();
+    f.bulk.cancelReplyAudio();
+    f.bulk.cancelReplyAudio();
+    await cancelled;
+    expect(f.requests.filter(request => request.type === "agent_audio_cancel")).toEqual([
+      { type: "agent_audio_cancel", request_id: 1 },
+    ]);
+    const next = f.bulk.replyAudio("Next reply");
+    for (const packet of fixtureBinaryPackets(Uint8Array.of(0, 0, 0, 0), 10)) {
+      (f.peer as any).handlers.onTransportBinary(packet);
+    }
+    begin(f, 2, 20, 2);
+    for (const packet of fixtureBinaryPackets(Uint8Array.of(0, 64), 20)) {
+      (f.peer as any).handlers.onTransportBinary(packet);
+    }
+    f.bulk.tick();
+    await expect(next).resolves.toEqual(Float32Array.of(0.5));
+    expect(f.failures).toEqual([]);
+  });
+
+  it("rejects unavailable and timed-out audio without closing bulk or keeping partial PCM", async () => {
+    const f = fixture();
+    const missing = expect(f.bulk.replyAudio("Missing")).rejects.toThrow("unavailable");
+    begin(f, 1, 10, 0);
+    f.bulk.tick();
+    await missing;
+    const pending = expect(f.bulk.replyAudio("Partial")).rejects.toThrow("unavailable");
+    begin(f, 2, 20, 4);
+    f.bulk.tick();
+    f.advance(6);
+    await pending;
+    expect(f.requests).toContainEqual({ type: "agent_audio_cancel", request_id: 2 });
+    await expect(f.bulk.replyAudio(" ".repeat(241))).rejects.toThrow("unavailable");
+    expect(f.requests.filter(request => request.type === "agent_audio_request")).toHaveLength(2);
+    expect(f.failures).toEqual([]);
+  });
+});
+
 describe("paired v2 bulk records", () => {
   it("assembles typed model records incrementally and reuses the same cached object", () => {
     const f = fixture();
@@ -37,15 +104,15 @@ describe("paired v2 bulk records", () => {
     expect(f.bulk.diagnostics().queuedBytes).toBeGreaterThan(0);
     f.bulk.tick(); f.bulk.tick(); expect(f.bulk.diagnostics().records).toBe(9);
   });
-  it("keeps authority facts available while a referenced advisory route is missing", () => {
+  it("keeps authority facts available while a referenced active route is missing", () => {
     const f = fixture();
     const value = {
       targets: [],
       motion_busy: false,
       following_tail: null,
-      type: "interaction_state", shared_frame_id: "fixture-map", authority: { client_id: "other" }, preview: { type: "nav_goal", preview: true, route_ref: f.ref }, active_goal: null };
+      type: "interaction_state", shared_frame_id: "fixture-map", authority: { client_id: "other" }, active_goal: { type: "nav_goal", route_ref: f.ref } };
     const hydrated = f.bulk.hydrate(value);
-    expect(hydrated.pending).toBe(true); expect(hydrated.value.authority).toEqual(value.authority); expect(hydrated.value.preview).toBeNull();
+    expect(hydrated.pending).toBe(true); expect(hydrated.value.authority).toEqual(value.authority); expect(hydrated.value.active_goal).toMatchObject({ path_poses: [] });
   });
   it("rejects old epochs, oversized records, and skipped parts", () => {
     const f = fixture(); expect(() => f.bulk.hydrate({ model_ref: { ...f.ref, epoch: "old" } })).toThrow("epoch");
@@ -158,6 +225,32 @@ describe("paired v2 bulk records", () => {
     expect(sends.mock.calls.every(([chunk]) => chunk.byteLength <= 16384)).toBe(true);
     expect(f.failures).toEqual([]);
   });
+  it("waits for cumulative acknowledgements when the transport cannot report queued bytes", () => {
+    const f = fixture();
+    vi.spyOn(f.peer, "bufferedAmount").mockReturnValue(Number.NaN);
+    const send = vi.spyOn(f.peer, "sendBinary").mockImplementation(() => {});
+    const payloadBytes = 16384 - 12;
+    f.bulk.uploadLocalization(new Uint8Array(100000), "capture");
+    expect(f.requests.at(-1)).toMatchObject({ type: "bulk_upload_begin", ack_chunks: true });
+    f.bulk.tick(); f.advance(.1);
+    expect(send).toHaveBeenCalledTimes(4);
+    f.peer.receive({ type: "bulk_upload_ack", upload_id: 0, received_bytes: payloadBytes });
+    f.bulk.tick();
+    expect(send).toHaveBeenCalledTimes(4);
+    f.peer.receive({ type: "bulk_upload_ack", upload_id: 1, received_bytes: 2 * payloadBytes });
+    f.bulk.tick(true);
+    expect(send).toHaveBeenCalledTimes(4);
+    f.bulk.tick();
+    expect(send).toHaveBeenCalledTimes(6);
+    f.peer.receive({ type: "bulk_upload_ack", upload_id: 1, received_bytes: 2 * payloadBytes });
+    f.bulk.tick();
+    expect(send).toHaveBeenCalledTimes(6);
+    expect(f.bulk.diagnostics().maxUnacknowledgedUploadBytes).toBe(4 * payloadBytes);
+    f.peer.receive({ type: "bulk_upload_ack", upload_id: 1, received_bytes: 100001 });
+    expect(f.failures).toEqual(["Invalid bulk upload acknowledgement"]);
+    expect(f.bulk.uploadResult()).toMatchObject({ status: "rejected", code: "bulk_disconnected" });
+  });
+
   it("keeps the upload pump inside the 256KiB socket high-water mark", () => {
     const f = fixture();
     Object.assign(f.peer, { bufferedAmount: () => 262144 - 100 });
@@ -323,7 +416,7 @@ it("decodes signed map cells and bounded native height and route geometry", () =
     odom_reference_id: "native", source_generation: 3,
     shared_frame_id: "shared", map_odom_rotation: [0, 0, 0, 1],
     width: 2, height: 1, resolution: 0.05, origin: [-1, 2],
-    robot: [0, 3, 0.5], target: [1, 3], height_count: 1, route_count: 1,
+    robot: [0, 3, 0.5], target: [1, 3, -0.75], height_count: 1, route_count: 1,
     grid_included: true, grid_id: "a".repeat(64),
     total_bytes: 30,
   };
@@ -338,7 +431,7 @@ it("decodes signed map cells and bounded native height and route geometry", () =
   expect([...display]).toEqual([0, 101]);
   expect([snapshot.cells.costAt(0), snapshot.cells.costAt(1)]).toEqual([-1, 100]);
   expect(snapshot).toMatchObject({
-    heights: [[0, 3, 1]], route: [[0, 3, 1, 3]], target: [1, 3],
+    heights: [[0, 3, 1]], route: [[0, 3, 1, 3]], target: [1, 3, -0.75],
   });
   expect(() => decodeNavigationMapHeader({ ...fields, route_count: 257 })).toThrow(/route_count/);
   expect(() => decodeNavigationMapHeader({ ...fields, map_odom_rotation: [0, 0, 0, 0] })).toThrow(/rotation/);
@@ -357,7 +450,7 @@ it("acknowledges a keyframe and reuses its cells for dynamic updates", () => {
   const peer = new PairedBulk(), outgoing = vi.spyOn(peer, "sendText"), received: any[] = [];
   const invalid = vi.fn(), bulk = new BulkTransfer({ now: () => 0 }, () => {}, () => {}, () => {},
     snapshot => received.push(snapshot), () => true, invalid);
-  bulk.connect(peer, { client_id: "a", bulk_token: "token", bulk_epoch: "fixture-epoch", shared_frame_id: "fixture-map" });
+  bulk.connect(() => peer, { client_id: "a", bulk_token: "token", bulk_epoch: "fixture-epoch", shared_frame_id: "fixture-map" });
   bulk.tick();
   const common = { type: "bulk_binary_begin", kind: "navigation_map", epoch: "fixture-epoch",
     subscription_id: "view", sequence: 0, odom_reference_id: "odom", source_generation: 0,
@@ -388,7 +481,7 @@ it("drops an invalid optional map header and continues to receive LiDAR", () => 
   const peer = new PairedBulk();
   const lidar = vi.fn(), failed = vi.fn(), invalidMap = vi.fn();
   const bulk = new BulkTransfer({ now: () => 0 }, () => {}, lidar, failed, vi.fn(), () => true, invalidMap);
-  bulk.connect(peer, { client_id: "a", bulk_token: "token", bulk_epoch: "fixture-epoch", shared_frame_id: "fixture-map" });
+  bulk.connect(() => peer, { client_id: "a", bulk_token: "token", bulk_epoch: "fixture-epoch", shared_frame_id: "fixture-map" });
   peer.receive({ type: "bulk_binary_begin", kind: "navigation_map", epoch: "fixture-epoch", id: 0, total_bytes: 1 });
   bulk.tick();
   const sample = new Uint8Array(16);

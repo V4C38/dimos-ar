@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 import websockets
 
-from dimos.ar.navigation.control import NavGoalCoordinator
+from dimos.ar.navigation.control import NavGoalCoordinator, TeleCmdVelPublisher
 from dimos.ar.spatial import FrameSnapshot
 from dimos.ar.websocket.server import WebSocketServer
 from test_support.module import _module_with_localization
@@ -44,6 +44,7 @@ async def connect(url):
 def runtime():
     h = ServerHarness()
     module = _module_with_localization([])
+    module._monitor_live_go2 = False
     goals, stops = [], []
     module._nav_goal_coordinator = NavGoalCoordinator(frames=lambda: FrameSnapshot.initial("test"))
     module.goal_request = SimpleNamespace(transport=object(), publish=goals.append)
@@ -57,6 +58,7 @@ def runtime():
         on_disconnect=module._on_client_disconnect,
         on_interaction_request=module._on_interaction_request,
         on_nav_goal_request=module._on_nav_goal_request,
+        on_nav_joystick_request=module._on_nav_joystick_request,
         on_estop_request=module._on_estop_request,
         on_lidar_settings_request=module._on_lidar_settings_request,
     )
@@ -84,7 +86,7 @@ async def send(ws, identity, action, state, **extra):
 
 
 @pytest.mark.asyncio
-async def test_selected_planner_excludes_second_socket_and_shared_target_survives_confirmation(
+async def test_live_drag_excludes_second_socket_and_shared_target_survives_release(
     runtime,
 ):
     h, _module, goals, _stops = runtime
@@ -98,7 +100,7 @@ async def test_selected_planner_excludes_second_socket_and_shared_target_survive
             "grab-a",
             "acquire",
             initial,
-            kind="navigation_planning",
+            kind="live",
             source_id="right",
             position=[1, 2, 0],
             orientation=[0, 0, 0, 1],
@@ -107,35 +109,33 @@ async def test_selected_planner_excludes_second_socket_and_shared_target_survive
         lease = granted["lease_id"]
         blocked = await send(b, "grab-b", "acquire", initial, kind="live", source_id="left")
         assert blocked["status"] == "busy"
+        await a.send(json.dumps({
+            "type": "interaction_request",
+            "request_id": "move",
+            "action": "update",
+            "epoch": initial["epoch"],
+            "lease_id": lease,
+            "sequence": 1,
+            "position": [3, 4, 0],
+            "orientation": [0, 0, 0, 1],
+        }))
+        shared = await receive(b, "interaction_state")
+        while not shared["targets"] or shared["targets"][0]["position"] != [3, 4, 0]:
+            shared = await receive(b, "interaction_state")
+        assert shared["authority"]["client_id"] == actor_a and shared["authority"]["held"]
+        assert shared["targets"][0]["phase"] == "live"
+        assert not goals
         released = await send(
             a,
-            "first-release",
             "release",
-            initial,
-            lease_id=lease,
-            sequence=1,
-            position=[3, 4, 0],
-            orientation=[0, 0, 0, 1],
-        )
-        assert released["status"] == "accepted" and not goals
-        shared = await receive(b, "interaction_state")
-        while shared["targets"][0]["position"] != [3, 4, 0]:
-            shared = await receive(b, "interaction_state")
-        assert shared["authority"]["client_id"] == actor_a and not shared["authority"]["held"]
-        assert (await send(b, "another-grab-b", "acquire", initial, kind="navigation_planning"))[
-            "status"
-        ] == "busy"
-        confirmed = await send(
-            a,
-            "confirm",
-            "confirm",
+            "release",
             initial,
             lease_id=lease,
             sequence=2,
             position=[3, 4, 0],
             orientation=[0, 0, 0, 1],
         )
-        assert confirmed["status"] == "accepted" and len(goals) == 1
+        assert released["status"] == "accepted" and len(goals) == 1
         c, _, snapshot = await connect(url)
         try:
             assert snapshot["authority"] is None
@@ -167,18 +167,19 @@ async def test_unowned_motion_rejected_and_owner_disconnect_stops_with_observer(
         acquired = await send(
             a, "grab", "acquire", initial, kind="live", position=[1, 0, 0], orientation=[0, 0, 0, 1]
         )
-        await a.send(
-            json.dumps(
-                {
-                    "type": "nav_goal_request",
-                    "epoch": initial["epoch"],
-                    "lease_id": acquired["lease_id"],
-                    "sequence": 1,
-                    "position": [2, 0, 0],
-                    "orientation": [0, 0, 0, 1],
-                }
-            )
-        )
+        goal_request = {
+            "type": "nav_goal_request",
+            "epoch": initial["epoch"],
+            "lease_id": acquired["lease_id"],
+            "sequence": 1,
+            "position": [2, 0, 0],
+            "orientation": [0, 0, 0, 1],
+        }
+        for legacy_fields in ({"preview": True}, {"preview": False}, {"preview_id": "aim"}):
+            await a.send(json.dumps({**goal_request, **legacy_fields}))
+        await send(a, "preview-barrier", "snapshot", initial)
+        assert not goals
+        await a.send(json.dumps(goal_request))
         await send(a, "barrier2", "snapshot", initial)
         assert len(goals) == 1
         await a.close()
@@ -226,6 +227,44 @@ async def test_lidar_modes_remain_per_connection(runtime):
         assert module._lidar_subscriptions[actor_a].enabled
         assert not module._lidar_subscriptions[actor_b].enabled
         assert module._lidar_settings.enabled and module._lidar_settings.max_range_m == 2.0
+    finally:
+        await a.close()
+        await b.close()
+
+
+@pytest.mark.asyncio
+async def test_indicator_cancels_committed_goal_before_motion_and_stops_on_release(runtime):
+    h, module, goals, stops = runtime
+    twists = []
+    module.tele_cmd_vel = SimpleNamespace(transport=object(), publish=twists.append)
+    module._tele_cmd_vel_publisher = TeleCmdVelPublisher(
+        publish=module._publish_tele_cmd_vel, max_linear_mps=1.5, max_angular_rps=2, loop=h.loop,
+    )
+    url = f"ws://127.0.0.1:{h.port}/ws"
+    a, _, state = await connect(url)
+    b, _, _ = await connect(url)
+    try:
+        pose = {"position": [1, 0, 0], "orientation": [0, 0, 0, 1]}
+        floor = await send(b, "floor", "acquire", state, kind="live", **pose)
+        await send(b, "goal", "release", state, lease_id=floor["lease_id"], sequence=1, **pose)
+        assert len(goals) == 1
+        grant = await send(
+            a, "sphere", "acquire", state, kind="joystick", source_id="robot-indicator",
+        )
+        assert grant["status"] == "accepted" and len(stops) == 1 and not twists
+        assert (await send(b, "other", "acquire", state, kind="live"))["status"] == "busy"
+        sample = {
+            "type": "nav_joystick_request", "epoch": state["epoch"], "lease_id": grant["lease_id"],
+            "sequence": 1, "linear": [0.0, -0.07, 0.0], "angular": [0.0, 0.0, 0.0],
+        }
+        await b.send(json.dumps(sample))
+        await send(b, "barrier", "snapshot", state)
+        assert not twists
+        await a.send(json.dumps(sample))
+        await send(a, "end", "release", state, lease_id=grant["lease_id"], sequence=2)
+        assert len(twists) == 2 and twists[0].linear.y == pytest.approx(-0.07)
+        assert twists[1].is_zero()
+        assert (await send(b, "next", "acquire", state, kind="live"))["status"] == "accepted"
     finally:
         await a.close()
         await b.close()

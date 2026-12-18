@@ -51,10 +51,10 @@ def test_exact_plan_binding_and_stop_resume():
     module.emergency_stop()
     with pytest.raises(ValueError, match="stopped"):
         command(module, "acquire")
-    module.session.stop_confirmed = False
+    module.session.hold_confirmed = False
     with pytest.raises(ValueError, match="not confirmed"):
         command(module, "resume")
-    module.session.stop_confirmed = True
+    module.session.hold_confirmed = True
     command(module, "resume")
     assert module.operation.plan is None
     assert module.session.token is None
@@ -81,10 +81,14 @@ def test_uncertain_cancel_keeps_motion_disabled():
     module.adapter.cancel.side_effect = TimeoutError("coordinator unavailable")
     with pytest.raises(TimeoutError):
         command(module, "cancel")
-    assert module.session.stopped
-    assert not module.session.stop_confirmed
-    with pytest.raises(ValueError, match="not confirmed"):
-        command(module, "resume")
+    assert not module.session.stopped
+    assert not module.stop_confirmed
+    with pytest.raises(ValueError, match="stopped"):
+        command(module, "acquire")
+    module.adapter.cancel.side_effect = None
+    command(module, "cancel")
+    assert command(module, "acquire")["token"]
+
 
 
 def test_controlled_stop_cancels_execution_without_estop_and_rejects_late_authority():
@@ -92,7 +96,7 @@ def test_controlled_stop_cancels_execution_without_estop_and_rejects_late_author
     module.operation.begin("accepted", "executing")
     module.cancel(None, epoch="robot-reference", revision=1)
     assert module.operation.id is None
-    assert not module.session.stopped and module.session.stop_confirmed
+    assert not module.session.stopped and module.stop_confirmed
     module.adapter.cancel.assert_called_once()
     module.adapter.set_estop.assert_not_called()
     module.authority().revision = 3
@@ -108,14 +112,14 @@ def test_controlled_stop_cancels_execution_without_estop_and_rejects_late_author
 def test_late_disconnect_generation_cannot_retire_a_new_grab(monkeypatch):
     module = runtime()
     command(module, "acquire")
-    retire = module.retire_following
+    cancel = module.cancel
 
-    def replace_before_retirement(generation):
+    def replace_before_retirement(*args, **kwargs):
         module.session.retire()
         command(module, "acquire", client="successor")
-        return retire(generation)
+        return cancel(*args, **kwargs)
 
-    monkeypatch.setattr(module, "retire_following", replace_before_retirement)
+    monkeypatch.setattr(module, "cancel", replace_before_retirement)
     module.disconnect("a")
     assert module.session.owner == "successor" and module.session.token is not None
     assert not module.session.stopped
@@ -223,7 +227,8 @@ def test_shutdown_parking_caps_speed_and_times_out_without_claiming_success(monk
     with pytest.raises(ValueError, match="settling deadline"):
         command(module, "prepare_shutdown", client="supervisor", speed_scale=0.8)
     assert module.adapter.plan_to_joints.call_args.kwargs["speed_scale"] == 0.2
-    assert module.adapter.reset.call_count == 2
+    module.adapter.reset.assert_called_once()
+    module.adapter.cancel.assert_called_once()
     assert module.session.owner is None
 
 
@@ -418,7 +423,8 @@ def test_reset_requires_new_measurements_and_recovers_from_stale_feedback(monkey
     module, _, _ = zero_fixture(monkeypatch, refresh=False)
     with pytest.raises(ValueError, match="stale"):
         command(module, "reset_joints")
-    assert module.adapter.reset.call_count == 2
+    module.adapter.reset.assert_called_once()
+    module.adapter.cancel.assert_called_once()
     assert module.session.owner is None
     assert not module.session.stopped
 
@@ -427,7 +433,8 @@ def test_reset_outside_tolerance_times_out_and_leaves_no_motion_lease(monkeypatc
     module, _, _ = zero_fixture(monkeypatch, position=0.06)
     with pytest.raises(ValueError, match="settling deadline"):
         command(module, "reset_joints")
-    assert module.adapter.reset.call_count == 2
+    module.adapter.reset.assert_called_once()
+    module.adapter.cancel.assert_called_once()
     assert module.session.owner is None
     assert not module.session.stopped
 
@@ -486,32 +493,31 @@ def test_reset_rejection_while_planning_does_not_change_ownership(monkeypatch):
         module.planning.release()
 
 
-def test_reset_unconfirmed_stop_stays_latched(monkeypatch):
+def test_reset_unconfirmed_stop_blocks_without_latching(monkeypatch):
     module, _, _ = zero_fixture(monkeypatch)
-    module.adapter.reset.side_effect = [
-        SimpleNamespace(succeeded=True),
-        SimpleNamespace(succeeded=False, message="stop unconfirmed"),
-    ]
+    module.adapter.reset.return_value = SimpleNamespace(succeeded=False, message="stop unconfirmed")
+    module.adapter.cancel.return_value = SimpleNamespace(
+        status=SimpleNamespace(name="UNCERTAIN"), message="stop unconfirmed"
+    )
     with pytest.raises(ValueError, match="unconfirmed"):
         command(module, "reset_joints")
-    assert module.session.stopped
-    assert not module.session.stop_confirmed
+    assert not module.session.stopped
+    assert not module.stop_confirmed
     assert module.session.owner is None
-    with pytest.raises(ValueError, match="not confirmed"):
-        command(module, "resume")
+    with pytest.raises(ValueError, match="stopped"):
+        command(module, "acquire")
+
 
 
 def test_reset_cleanup_rpc_failure_keeps_motion_disabled(monkeypatch):
     module, _, _ = zero_fixture(monkeypatch, position=0.06)
-    module.adapter.reset.side_effect = [
-        SimpleNamespace(succeeded=True),
-        TimeoutError("coordinator unavailable"),
-    ]
+    module.adapter.cancel.side_effect = TimeoutError("coordinator unavailable")
     with pytest.raises(TimeoutError, match="coordinator unavailable"):
         command(module, "reset_joints")
-    assert module.session.stopped
-    assert not module.session.stop_confirmed
+    assert not module.session.stopped
+    assert not module.stop_confirmed
     assert module.session.owner is None
+
 
 
 def test_snapshot_does_not_touch_unfinalized_world_before_start():
@@ -943,7 +949,7 @@ def test_emergency_hold_precedes_task_cancellation():
     module.emergency_stop()
     assert calls == ["hold", "cancel"]
     assert module.session.stopped
-    assert module.session.stop_confirmed
+    assert module.stop_confirmed
 
 
 def test_unconfirmed_measured_hold_cannot_be_reported_as_confirmed():
@@ -951,7 +957,7 @@ def test_unconfirmed_measured_hold_cannot_be_reported_as_confirmed():
     module.adapter.set_estop.return_value = False
     module.emergency_stop()
     assert module.session.stopped
-    assert not module.session.stop_confirmed
+    assert not module.stop_confirmed
 
 
 def test_failed_hold_rpc_still_latches_session_and_cancels_motion():
@@ -959,7 +965,7 @@ def test_failed_hold_rpc_still_latches_session_and_cancels_motion():
     module.adapter.set_estop.side_effect = TimeoutError("hardware RPC timed out")
     module.emergency_stop()
     assert module.session.stopped
-    assert not module.session.stop_confirmed
+    assert not module.stop_confirmed
     module.adapter.cancel.assert_called_once()
 
 
@@ -1019,8 +1025,9 @@ def test_stop_and_watchdog_do_not_wait_for_execution_admission(blocked_method):
         assert entered.wait(1)
         module._control_deadline = time.monotonic() - 1
         module.advance()
-        module.adapter.set_estop.assert_called_once_with(True)
-        assert module.session.stopped
+        module.adapter.set_estop.assert_not_called()
+        module.adapter.cancel.assert_called_once()
+        assert not module.session.stopped and module.stop_confirmed
         assert module.operation.id is None
     finally:
         release.set()
@@ -1188,7 +1195,7 @@ def test_missing_following_samples_expire_after_half_a_second(monkeypatch):
 
 
 @pytest.mark.parametrize("event", ["suspend", "disconnect"])
-def test_editor_retirement_preserves_an_accepted_robot_operation(event):
+def test_disconnect_retires_accepted_operation_and_suspend_requires_token(event):
     module = runtime()
     module.session.claim("a", "arm")
     module.operation.begin("accepted", "executing")
@@ -1197,11 +1204,16 @@ def test_editor_retirement_preserves_an_accepted_robot_operation(event):
         module.suspend("a", time.monotonic() + 2)
     else:
         module.disconnect("a")
-    assert module.operation.id == "accepted"
-    assert module.session.generation == generation
+    if event == "disconnect":
+        assert module.operation.id is None
+        assert module.session.generation > generation
+        module.adapter.cancel.assert_called_once()
+    else:
+        assert module.operation.id == "accepted"
+        assert module.session.generation == generation
+        module.adapter.cancel.assert_not_called()
     assert not module.session.stopped
-    module.adapter.task_invoke.assert_not_called()
-    module.adapter.cancel.assert_not_called()
+    module.adapter.set_estop.assert_not_called()
 
 
 def test_delayed_suspend_cannot_retire_a_same_client_successor_token():
@@ -1357,8 +1369,9 @@ def test_control_lease_watchdog_stops_while_lifecycle_observation_is_blocked():
         assert entered.wait(1)
         module._control_deadline = time.monotonic() - 1
         module.check_control_lease()
-        module.adapter.set_estop.assert_called_once_with(True)
-        assert module.session.stopped
+        module.adapter.set_estop.assert_not_called()
+        module.adapter.cancel.assert_called_once()
+        assert not module.session.stopped and module.stop_confirmed
     finally:
         release.set()
         worker.join(3)
@@ -1427,7 +1440,7 @@ def test_scene_retirement_rejects_execution_without_latching_an_emergency_stop()
 @pytest.mark.parametrize(
     "failure", [RuntimeError("native response lost"), ValueError("unknown backend failure")]
 )
-def test_unknown_execution_failure_latches_stop(failure):
+def test_unknown_execution_failure_cancels_without_latching_stop(failure):
     module = runtime()
     module.operation.plan = {
         "plan_id": "checked",
@@ -1437,8 +1450,9 @@ def test_unknown_execution_failure_latches_stop(failure):
     module.adapter.execute.side_effect = failure
     with pytest.raises(type(failure)):
         command(module, "execute", plan_id="checked")
-    module.adapter.set_estop.assert_called_once_with(True)
-    assert module.session.stopped
+    module.adapter.set_estop.assert_not_called()
+    module.adapter.cancel.assert_called_once()
+    assert not module.session.stopped and module.stop_confirmed
     assert module.operation.id is None
 
 
@@ -1529,8 +1543,9 @@ def test_uncertain_execution_receipt_stops_native_motion_before_returning(status
     )
     result = command(module, "execute", plan_id="checked")
     assert result["status"] == status.lower()
-    module.adapter.set_estop.assert_called_once_with(True)
-    assert module.session.stopped
+    module.adapter.set_estop.assert_not_called()
+    module.adapter.cancel.assert_called_once()
+    assert not module.session.stopped and module.stop_confirmed
     assert module.operation.id is None
 
 
@@ -1634,3 +1649,159 @@ def test_blocked_gripper_acknowledgement_cannot_publish_uncommitted_lifecycle_pr
     assert module.operation.id == "successor"
     assert module.operation.published_phase == "motion"
     assert module.operation.outcome is None
+
+
+def test_watchdog_and_epoch_change_share_inflight_cancellation():
+    module = runtime()
+    command(module, "acquire")
+    module.adapter.cancel.reset_mock()
+    entered, release = threading.Event(), threading.Event()
+    receipt = module.adapter.cancel.return_value
+
+    def cancel():
+        entered.set()
+        assert release.wait(3)
+        return receipt
+
+    module.adapter.cancel.side_effect = cancel
+    module._control_deadline = time.monotonic() - 0.1
+    worker = threading.Thread(target=module.check_control_lease)
+    worker.start()
+    try:
+        assert entered.wait(1)
+        module.check_control_lease()
+        module.heartbeat("replacement", 1, time.monotonic() + 0.5)
+        with pytest.raises(ValueError, match="stopped"):
+            command(module, "acquire", client="successor")
+        module.adapter.cancel.assert_called_once()
+    finally:
+        release.set()
+        worker.join(3)
+    assert not worker.is_alive()
+    assert module.stop_confirmed and not module.session.stopped
+    module.adapter.set_estop.assert_not_called()
+    assert command(module, "acquire", client="successor")["token"]
+
+
+@pytest.mark.parametrize(
+    "state,resumable,confirmed,operator_stop,recovers",
+    [
+        ("paused", False, True, False, False),
+        ("paused", True, False, False, False),
+        ("paused", True, True, False, True),
+        ("paused", True, True, True, False),
+        ("fault", True, True, False, False),
+    ],
+)
+def test_protection_recovers_only_a_resumable_pause_after_confirmed_retirement(
+    state, resumable, confirmed, operator_stop, recovers
+):
+    module = runtime()
+    command(module, "acquire")
+    module.adapter.cancel.reset_mock()
+    if operator_stop:
+        module.emergency_stop()
+    if not confirmed:
+        module.adapter.cancel.return_value.status.name = "UNCERTAIN"
+
+    def recover():
+        assert module.stop_confirmed
+        assert module.session.token is None
+        module.adapter.protection = {"state": "normal"}
+        return True
+
+    module.adapter.recover_protection = Mock(side_effect=recover)
+    module.adapter.protection = {"state": state, "resumable": resumable}
+    with pytest.raises(ValueError, match="stopped"):
+        command(module, "acquire")
+    module.advance()
+    module.advance()
+    module.advance()
+    module.adapter.cancel.assert_called_once()
+    assert module.session.stopped == operator_stop
+    assert module.session.token is None
+    assert module.adapter.recover_protection.call_count == int(recovers)
+    if recovers:
+        assert command(module, "acquire", client="successor")["token"]
+
+
+def test_watchdog_fences_deferred_gripper_after_blocked_state_read():
+    module = runtime()
+    state = module.adapter.get_state()
+    state.execution_status.name = "COMPLETED"
+    observed = state.groups["arm"]
+    observed.joints.name, observed.joints.position = ["joint"], [0.2]
+    observed.gripper_position = 0.0
+    module.operation.begin("operation", "executing")
+    module.operation.active.final_gripper = DeferredGripper("arm", 1.0, {"joint": 0.2})
+    module.adapter.set_gripper_position = Mock()
+    entered, release = threading.Event(), threading.Event()
+
+    def observe():
+        entered.set()
+        assert release.wait(3)
+        return state
+
+    module.adapter.get_state = observe
+    worker = threading.Thread(target=module.advance)
+    worker.start()
+    try:
+        assert entered.wait(1)
+        module._control_deadline = time.monotonic() - 0.1
+        module.check_control_lease()
+    finally:
+        release.set()
+        worker.join(3)
+    assert not worker.is_alive()
+    assert module.operation.id is None
+    module.adapter.set_gripper_position.assert_not_called()
+
+
+def test_cancel_invalidates_gripper_target_even_if_acknowledgement_is_late():
+    from dimos.ar.manipulation.adapter import DimOSManipulationAdapter
+
+    entered, release = threading.Event(), threading.Event()
+
+    def gripper(*args, **kwargs):
+        entered.set()
+        assert release.wait(3)
+        return SimpleNamespace(succeeded=True)
+
+    adapter = DimOSManipulationAdapter(
+        SimpleNamespace(config=SimpleNamespace(), set_gripper_position=gripper, cancel=Mock())
+    )
+    adapter.gripper_target = 0.25
+    worker = threading.Thread(
+        target=adapter.set_gripper_position, args=(1.0,), kwargs={"planning_group": "arm"}
+    )
+    worker.start()
+    try:
+        assert entered.wait(1)
+        adapter.cancel()
+        assert adapter.gripper_target is None
+    finally:
+        release.set()
+        worker.join(3)
+    assert not worker.is_alive()
+    assert adapter.gripper_target is None
+
+
+def test_cancellation_uncertainty_and_protection_are_separate_from_operator_stop():
+    module = runtime()
+    module.adapter.ready = True
+    module.descriptor = {}
+    module.adapter.list_planning_groups = list
+    state = module.adapter.get_state()
+    state.groups["arm"].joints.name = ["joint"]
+    state.groups["arm"].joints.position = [0.2]
+    state.groups["arm"].gripper_position = 0.1
+    state.error = None
+    module.adapter.cancel.return_value.status.name = "UNCERTAIN"
+    command(module, "cancel")
+    module.adapter.protection = {"state": "fault", "reason": "Motor fault"}
+    snapshot = module.snapshot()
+    assert snapshot["stopped"] is False
+    assert snapshot["execution"] == "uncertain"
+    assert snapshot["stop_confirmed"] is False
+    assert snapshot["protection"]["state"] == "fault"
+    assert snapshot["message"] == "Motor fault"

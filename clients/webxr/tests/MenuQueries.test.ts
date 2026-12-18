@@ -13,7 +13,7 @@ function fixture() {
   const snap: WebXRUISnapshot = {
     setupCompleted: false, menuOpen: true, wizardStep: "connect", robotName: "Go2", robotSelected: true,
     robotSelectable: true, robotConnectionText: "Connected", connectionText: "Connected", connectionTone: "success",
-    operatingMode: "manual", debugEnabled: false, agentAvailable: true, lidarAvailable: true, estopAvailable: true,
+    operatingMode: "manual", debugEnabled: false, agentAvailable: true, agentInputEnabled: true, lidarAvailable: true, estopAvailable: true,
     estopReason: null, activity: "Idle", hasTrackingOrigin: true, lidarMode: "off", debugText: "Diagnostics",
     wizardTitle: "", wizardDescription: "", wizardCardTitle: "Connected", wizardCardBody: "Ready",
     nextLabel: "Continue", localizationIssue: null, captureText: "", captureTone: "muted", backVisible: false,

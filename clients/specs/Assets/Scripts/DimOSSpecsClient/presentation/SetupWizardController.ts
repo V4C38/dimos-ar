@@ -1,4 +1,4 @@
-import { composePose } from "DimOSARClient.lspkg/Scripts/DimOSARClient/localization/ClientTracking";
+import { projectTrackingOrigin } from "DimOSARClient.lspkg/Scripts/DimOSARClient/localization/ClientTracking";
 import type { LocalizationContext } from "DimOSARClient.lspkg/Scripts/DimOSARClient/ClientContracts";
 import type { ReadonlyFacts } from "DimOSARClient.lspkg/Scripts/DimOSARClient/ClientContracts";
 import { availableCapabilityLabels, localizationGuidance, localizationKind, localizationProviderLabel, localizationCaptureStatus, deriveSessionLinkPhase, robotConnectionLabel, NO_ROBOT_CONNECTED_LABEL, sessionLinkStatus, type SessionLinkPhase, type StatusText } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/ControlPanelPresentation";
@@ -96,32 +96,38 @@ export class SetupWizardController {
   private _connectionMethod: ConnectionMethod = "pin";
   private _visible = false;
   private successAt: number | null = null;
-  private baseline: { origin: ClientTrackingOrigin; hello: ARModuleSessionState["hello"] } | null = null;
+  private baseline: {
+    origin: ClientTrackingOrigin;
+    hello: ARModuleSessionState["hello"];
+    context: ClientTrackingOriginStore["sharedFrameContext"];
+  } | null = null;
 
   public invalidateBaseline(): void { this.baseline = null; }
 
   public rebaseBaseline(context: ReadonlyFacts<LocalizationContext>): void {
-    const baseline = this.baseline, rebase = context.rebase;
-    if (baseline && rebase && baseline.origin.shared_frame_id === rebase.previous_shared_frame_id) {
-      this.baseline = { ...baseline, origin: { ...baseline.origin,
-        ...composePose(rebase, baseline.origin), shared_frame_id: context.shared_frame_id } };
-    }
+    const baseline = this.baseline;
+    if (!baseline) return;
+    const origin = projectTrackingOrigin(baseline.origin, context);
+    this.baseline = origin ? { ...baseline, origin } : null;
   }
 
   private retainBaseline(): void {
-    const origin = this.deps.clientTrackingOriginStore.T_map_tracking;
+    const store = this.deps.clientTrackingOriginStore;
+    const origin = store.T_map_tracking;
     this.baseline = origin && !this.flow.alignmentReview?.pending
-      ? { origin, hello: this.deps.session.view().hello } : null;
+      ? { origin, hello: this.deps.session.view().hello, context: store.sharedFrameContext } : null;
   }
 
   private restoreBaseline(): void {
     const baseline = this.baseline;
     this.baseline = null;
-    if (!baseline) return;
+    const store = this.deps.clientTrackingOriginStore;
+    if (!baseline || store.hasTrackingOrigin) return;
     const view = this.deps.session.view();
     const oldRef = baseline.hello?.odom_reference_id, currentRef = view.hello?.odom_reference_id;
     if (view.connection === "ready" && (oldRef ? oldRef === currentRef : view.hello === baseline.hello)) {
-      this.deps.clientTrackingOriginStore.restore(baseline.origin);
+      store.restore(baseline.origin);
+      if (store.hasTrackingOrigin) this.deps.episode.resumeTracking();
     }
   }
 
@@ -182,6 +188,8 @@ export class SetupWizardController {
     this.deps.clientTrackingOriginStore.clear();
     this.successAt = null;
     this.flow.restart(true);
+    this.deps.episode.reset();
+    this._lastNavigationTime = -1;
     this.invalidatePending();
     this.view.setVisible?.(false);
     this.setStep(SetupWizardStep.Localization);
@@ -210,9 +218,17 @@ export class SetupWizardController {
 
   public onSessionViewChanged(): void {
     if (this.disposed) return;
-    const hello = this.deps.session.view().hello;
-    if (hello && this.baseline && hello !== this.baseline.hello &&
-      (!this.baseline.hello?.odom_reference_id || hello.odom_reference_id !== this.baseline.hello.odom_reference_id)) this.invalidateBaseline();
+    const { hello, hasTrackingOrigin } = this.deps.session.view();
+    const store = this.deps.clientTrackingOriginStore;
+    const baseline = this.baseline;
+    if (baseline) {
+      const context = store.sharedFrameContext;
+      const referenceChanged = hello && hello !== baseline.hello &&
+        (!baseline.hello?.odom_reference_id || hello.odom_reference_id !== baseline.hello.odom_reference_id);
+      const contextChanged = context && (!store.acceptsContext(baseline.origin) ||
+        (context.reset && context !== baseline.context));
+      if (hasTrackingOrigin || referenceChanged || contextChanged) this.invalidateBaseline();
+    }
     if (!this._visible) {
       return;
     }
@@ -360,8 +376,10 @@ export class SetupWizardController {
     }
     if (this._currentStep === SetupWizardStep.Connect) {
       if (this.flow.openedFromRuntime) {
-        this.invalidatePending(); this.deps.episode.pause(); this.restoreBaseline();
-        this.flow.finish(); this.dismissToRuntime();
+        this.invalidatePending();
+        this.flow.finish();
+        this.restoreBaseline();
+        this.dismissToRuntime();
       }
       return;
     }
@@ -373,9 +391,9 @@ export class SetupWizardController {
       return;
     }
     this.invalidatePending();
-    this.invalidateBaseline();
-    // Success stops the camera but keeps future gated capture requests enabled.
+    // Finish pauses the unsolved capture before restoring a valid runtime alignment.
     this.flow.finish();
+    this.restoreBaseline();
     this.hide();
     this.deps.onFinished();
   }

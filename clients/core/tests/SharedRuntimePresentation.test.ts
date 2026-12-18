@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ARModuleSessionState } from "../src/websocket/ARModuleSession";
-import { Go2RecoveryReview, robotConnectionLabel, isAgentEnabled, isManualControlEnabled, isSelectionEligible, OperatingModeController } from "../src/presentation/ControlPanelPresentation";
-import { alignmentDistance } from "../src/presentation/NotificationCenter";
+import { TrackingLossReview, robotConnectionLabel, isAgentEnabled, isManualControlEnabled, isSelectionEligible, OperatingModeController } from "../src/presentation/ControlPanelPresentation";
+import { MarkerActionHover, ROBOT_LABEL_STYLE } from "../src/presentation/WorldPresentation";
 import { prepareRoutePath } from "../src/presentation/RoutePathGeometry";
 import { projectRobotPose, robotFloorOffset, type RobotMarkerApplyInput } from "../src/robot/RobotPresentation";
 import { AgentDraftSession } from "../src/agent/AgentDraftSession";
@@ -15,25 +15,45 @@ function ready(): ARModuleSessionState {
     nav_goal: null, lidar: null, capabilities: hello.capabilities, nav: null,
     agentMessage: null, agentMessageRevision: 0, lastError: null };
 }
-it("offers the existing review once after robot or host reconnection", () => {
-  const review = new Go2RecoveryReview();
-  const view = ready();
-  const online = { ...view, state: { ...stateFrame(), robot_link: {
-    status: "online" as const, source_generation: 0, motion_ready: true, reason: null,
-  } } };
-  const offline = { ...online, state: { ...online.state, robot_link: {
-    ...online.state.robot_link, status: "offline" as const, motion_ready: false,
-  } } };
-  expect(review.observe(offline)).toBe(false);
-  expect(review.observe(online)).toBe(false);
-  expect(review.observe(offline)).toBe(false);
-  expect(review.observe(online)).toBe(true);
-  expect(review.observe(online)).toBe(false);
-  expect(review.observe({ ...view, connection: "disconnected" })).toBe(false);
-  expect(review.observe(view)).toBe(false);
-  expect(review.observe(online)).toBe(true);
+it("makes room for the marker action and keeps it visible across a one-second hover handoff", () => {
+  const hover = new MarkerActionHover();
+  expect(hover.tick(false, 0, 0.1)).toBe(0);
+  hover.tick(true, 1, 0.5);
+  expect(hover.labelOffsetM).toBeCloseTo(ROBOT_LABEL_STYLE.offsetYM + 0.04);
+  expect(hover.tick(false, 1.99, 0.1)).toBeCloseTo(1);
+  hover.tick(true, 2, 0.1);
+  expect(hover.tick(false, 2.99, 0.1)).toBeCloseTo(1);
+  expect(hover.tick(false, 3.5, 0.5)).toBeCloseTo(0);
+  hover.reset();
+  expect(hover.labelOffsetM).toBe(ROBOT_LABEL_STYLE.offsetYM);
+});
+
+it("labels robot and host disconnections separately", () => {
   expect(robotConnectionLabel("robotOffline")).toBe("Robot disconnected.");
   expect(robotConnectionLabel("disconnected")).toBe("dimOS disconnected");
+});
+
+it("reviews one uninterrupted tracking loss after alignment", () => {
+  const review = new TrackingLossReview();
+  expect(review.observe(true, true, 0)).toBe(false);
+  expect(review.observe(true, false, 1)).toBe(false);
+  expect(review.observe(true, true, 8)).toBe(false);
+  expect(review.observe(false, true, 10)).toBe(false);
+  expect(review.observe(true, true, 14.99)).toBe(false);
+  expect(review.observe(false, true, 15)).toBe(false);
+  expect(review.observe(false, false, 20)).toBe(false);
+  expect(review.observe(true, false, 20.1)).toBe(true);
+  expect(review.observe(true, true, 21)).toBe(false);
+});
+
+it("ignores loss that began before alignment and clears observations during overlays", () => {
+  const review = new TrackingLossReview();
+  expect(review.observe(false, false, 0)).toBe(false);
+  expect(review.observe(false, true, 3)).toBe(false);
+  expect(review.observe(true, true, 6)).toBe(false);
+  expect(review.observe(false, true, 8)).toBe(false);
+  review.clear();
+  expect(review.observe(true, true, 20)).toBe(false);
 });
 
 const origin = { position: [0, 0, 0], orientation: [0, 0, 0, 1], confidence: 1, ts: 0 } as const;
@@ -59,17 +79,6 @@ it("uses marker heights and preserves empty output for overlapping footprints", 
   expect(prepareRoutePath([[0, 0, 0], [0.1, 0, 0]], { floorY: 0, goalY: 0, widthM: 0.02,
     startCircle: { center: [0, 0, 0], radius: 0.2 }, endCircle: { center: [0.1, 0, 0], radius: 0.2 } }))
     .toEqual({ points: [], lengthM: 0 });
-});
-
-it("derives alignment distance only with current tracking and supports stationary arm roots", () => {
-  const view = { ...ready(), pose: { type: "pose", position: [3, 4, 0], orientation: [0, 0, 0, 1], ts: 0 } } as ARModuleSessionState;
-  expect(alignmentDistance(view, origin, [0, 0, 0])).toBe(5);
-  expect(alignmentDistance(view, origin, [3, 4, 0])).toBe(0);
-  expect(alignmentDistance({ ...view, hasTrackingOrigin: false }, origin, [0, 0, 0])).toBeNull();
-  expect(alignmentDistance(view, null, [0, 0, 0])).toBeNull();
-  expect(alignmentDistance(view, origin, null)).toBeNull();
-  expect(alignmentDistance({ ...view, pose: null, manipulation: { root_pose: view.pose } } as ARModuleSessionState,
-    origin, [0, 0, 0])).toBe(5);
 });
 
 it("preserves fallback modes and requests authoritative modes without optimistic changes", () => {
@@ -102,6 +111,29 @@ it("makes browser reset policy explicit and keeps control eligibility independen
   expect(isManualControlEnabled({ ...view, connection: "disconnected" }, true, false)).toBe(false);
   expect(isAgentEnabled(view, true, "agent")).toBe(true);
   expect(isAgentEnabled(view, false, "agent")).toBe(false);
+  for (const blocked of [{ safety: { stopped: true } }, { robot_link: { motion_ready: false } }]) {
+    expect(isAgentEnabled({ ...view, state: { ...view.state, ...blocked } } as ARModuleSessionState, true, "agent")).toBe(false);
+  }
+});
+
+it.each(["manual", "agent"] as const)("retains the confirmed %s menu across reconnect without replaying requests", mode => {
+  const controller = new OperatingModeController(), request = vi.fn(), view = ready();
+  const connected = { ...view, interaction: { mode } } as ARModuleSessionState;
+  const offline = { ...view, connection: "disconnected", capabilities: null, interaction: null } as const;
+  const awaitingState = { ...view, interaction: null };
+  const nextMode = mode === "agent" ? "manual" : "agent";
+  controller.observe(connected);
+  controller.observe(offline);
+  expect(controller.displayed(offline)).toBe(mode);
+  expect(controller.displayed(awaitingState)).toBe(mode);
+  expect(controller.effective(awaitingState)).toBe("manual");
+  controller.set(awaitingState, nextMode, request);
+  controller.set(connected, mode, request);
+  expect(request).not.toHaveBeenCalled();
+  const reconnected = { ...view, interaction: { mode: nextMode } } as ARModuleSessionState;
+  controller.observe(reconnected);
+  expect(controller.displayed(reconnected)).toBe(nextMode);
+  expect(controller.effective(reconnected)).toBe(nextMode);
 });
 
 describe("setup LiDAR lifecycle", () => {
@@ -141,7 +173,7 @@ describe("setup LiDAR lifecycle", () => {
 it("updates agent response revisions once and stops recognition when session eligibility is lost", () => {
   const recognition = { start: vi.fn(), stop: vi.fn() }, synthesis = { speak: vi.fn(), stop: vi.fn() };
   const draft = new AgentDraftSession({ recognition, synthesis, send: vi.fn(),
-    isSelected: () => true, select: vi.fn() });
+    isSelected: () => false });
   const view = { ...ready(), agentMessage: "Ready", agentMessageRevision: 1 };
   draft.tickSession(0, view, true, "agent");
   draft.tickSession(1, view, true, "agent");
@@ -157,18 +189,17 @@ it("updates agent response revisions once and stops recognition when session eli
 
 it("projects navigation visibility while preserving each host's drag-feedback policy", () => {
   const state = { visible: true, dragging: false, position: [1, 2, 0], orientation: [0, 0, 0, 1],
-    draft: { position: [2, 3, 0], orientation: [0, 0, 0, 1], held: true },
+
     activeGoal: { pose: { position: [3, 4, 0], orientation: [0, 0, 0, 1] }, active: false, confirmationId: 7 },
-    flash: null, probes: [] } as unknown as NavigationTargetSnapshot;
-  expect(deriveNavigationPresentation(state).mainVisible).toBe(false);
-  expect(deriveNavigationPresentation(state).draftVisible).toBe(true);
+    flash: null } as unknown as NavigationTargetSnapshot;
+  expect(deriveNavigationPresentation(state).mainVisible).toBe(true);
+
   const dragging = { ...state, dragging: true, flash: "succeeded" as const };
   expect(deriveNavigationPresentation(dragging).mainPose.position).toEqual([1, 2, 0]);
   expect(deriveNavigationPresentation(dragging).flash).toBeNull();
   expect(deriveNavigationPresentation(dragging, { showFlashDuringDrag: true }).flash).toBe("succeeded");
-  expect(deriveNavigationPresentation({ ...state, visible: false }).draftVisible).toBe(false);
+  expect(deriveNavigationPresentation({ ...state, visible: false }).mainVisible).toBe(false);
 });
-
 
 it("shares robot pose projection and rotated floor offsets in the supplied coordinate basis", () => {
   const view = ready();

@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 import websockets
 
+from dimos.ar.websocket.bulk import BulkPeer
 from dimos.ar.websocket.server import LogicalSession, WebSocketServer, split_inbound_text_lines
 from test_support.websocket import (
     TYPESCRIPT_LOCA_ONE,
@@ -82,7 +83,7 @@ async def test_reconnect_handshakes_while_prior_socket_ignores_close(
 async def test_connect_receives_hello_after_hello_request(harness: ServerHarness) -> None:
     async with websockets.connect(f"ws://127.0.0.1:{harness.port}/ws") as ws:
         msg = await _send_hello_request(ws, ts_client=42.0)
-        assert msg["server_info"] == {"robot_ip": "10.0.0.42", "armodule_version": "2.0.0"}
+        assert msg["server_info"] == {"robot_ip": "10.0.0.42", "armodule_version": "2.1.0"}
         assert msg["type"] == "hello"
         assert "client_id" in msg
         assert msg["time_sync"]["ts_client"] == 42.0
@@ -219,7 +220,7 @@ async def test_clients_sharing_an_ip_remain_independent(harness: ServerHarness) 
             await harness.wait_for_connection(first_hello["client_id"])
             await harness.wait_for_connection(second_hello["client_id"])
             assert harness._server.connection_count == 2
-            harness._server.schedule_broadcast_text('{"type":"agent_message","text":"both"}\n')
+            harness._server.schedule_agent_reply("both")
             for peer in (first, second):
                 frame = json.loads(await asyncio.wait_for(peer.recv(), 1))
                 assert frame == {"type": "agent_message", "text": "both"}
@@ -491,8 +492,9 @@ async def test_disconnect_retires_authority_before_transport_cleanup(
                         await hold()
                         finished.set()
 
-                    h._server._connection(old_id).bulk_peer = SimpleNamespace(
-                        task=None, websocket=SimpleNamespace(close=close)
+                    h._server._connection(old_id).bulk_peer = BulkPeer(
+                        SimpleNamespace(close=close), h._server.bulk.epoch, h._server._bulk_budget,
+                        lambda: 1, lambda: False,
                     )
                 else:
                     queued = h._server._sockets[websocket].sender
@@ -570,8 +572,9 @@ async def test_disconnect_callback_and_bulk_close_failures_still_stop_sender(mon
                     await real_stop()
                     stopped.set()
 
-                h._server._connection(client_id).bulk_peer = SimpleNamespace(
-                    task=None, websocket=SimpleNamespace(close=close)
+                h._server._connection(client_id).bulk_peer = BulkPeer(
+                    SimpleNamespace(close=close), h._server.bulk.epoch, h._server._bulk_budget,
+                    lambda: 1, lambda: False,
                 )
                 monkeypatch.setattr(queued, "stop", stop)
                 return websocket

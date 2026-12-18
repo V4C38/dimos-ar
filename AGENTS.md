@@ -4,7 +4,7 @@
 
 - `dimos-ar/dimos/ar/`: Python ARModule, organized into WebSocket, localization, navigation, robot, and sensor modules; Python tests sit beside source files.
 - `clients/core/`: portable ClientCore source in `src/`, independent tests in `tests/`, shared fixtures in `tests/support/`.
-- `clients/specs/`: runnable Lens project. `Packages/DimOSARClient.lspkg` supplies Core; `Assets/Scripts/DimOSSpecsClient/` contains Spectacles logic. Host tests live in `Tests/`.
+- `clients/specs/`: runnable Lens project. `Packages/DimOSARClient.lspkg` supplies Core; `Assets/Scripts/DimOSSpecsClient/` contains Specs logic. Host tests live in `Tests/`.
 - `clients/webxr/`: Vite/Three.js WebXR client, with production code in `src/` and tests in `tests/`.
 - `launcher/app/` and `launcher/scripts/`: local launcher, tests, setup, and CI scripts.
 - `assets/`: documentation media and printable AprilTags in `markers/`.
@@ -55,6 +55,10 @@ Author Core only in `clients/core/src/`; WebXR imports it directly. After Core c
 ## Review evidence
 
 Follow the [evidence policy](tools/integration-tests/README.md#review-evidence) for output locations, retention and golden-video publication.
+
+## UI changes
+
+Follow the established design system on both clients. Reuse shared layout tokens, components, icons, interaction patterns and state styles before adding new ones. Preserve standard control heights, alignment, spacing, contrast and visual hierarchy. Check the whole panel in each affected state, including text fit, hit targets, transitions and separation from Emergency Stop.
 
 ## Robot status displays
 

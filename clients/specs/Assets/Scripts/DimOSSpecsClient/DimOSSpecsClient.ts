@@ -1,6 +1,6 @@
 import { SpecsPresenceRenderer } from "./presentation/SpecsPresenceRenderer";
 import { SpecsRuntimeCoordinator } from "./SpecsRuntimeCoordinator";
-import { isSelectionEligible } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/ControlPanelPresentation";
+import { isSelectionEligible, TrackingLossReview } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/ControlPanelPresentation";
 import { ClientTrackingOriginStore } from "DimOSARClient.lspkg/Scripts/DimOSARClient/localization/ClientTracking";
 import TargetProvider,{ type InteractableHitInfo } from "SpectaclesInteractionKit.lspkg/Providers/TargetProvider/TargetProvider";
 import { LensConfig } from "SpectaclesInteractionKit.lspkg/Utils/LensConfig";
@@ -13,12 +13,12 @@ import { RobotSelection } from "DimOSARClient.lspkg/Scripts/DimOSARClient/robot/
 import { ARModuleSession } from "DimOSARClient.lspkg/Scripts/DimOSARClient/websocket/ARModuleSession";
 import { buildModuleWebSocketUrl, normalizeHost } from "DimOSARClient.lspkg/Scripts/DimOSARClient/websocket/ConnectionAddress";
 import { AR_MODULE_CLIENT_CONFIG } from "DimOSARClient.lspkg/Scripts/DimOSARClient/ClientContracts";
-import { AlignmentWarning } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/NotificationCenter";
 import { SpecsAgentController } from "./agent/SpecsAgentController";
 import { IpRelayClient } from "./websocket/IpRelayClient";
 import { SpecsCameraSource } from "./localization/SpecsCameraSource";
 import { SpecsCameraStream } from "./localization/SpecsCameraStream";
 import { SpecsManipulationController } from "./manipulation/SpecsManipulationController";
+import { JoystickNavigationController } from "DimOSARClient.lspkg/Scripts/DimOSARClient/navigation/NavigationCommands";
 import { SpecsNavigationController, SpecsNavigationInput } from "./navigation/SpecsNavigationController";
 import { NavigationRouteRenderer } from "./navigation/SpecsNavigationRenderer";
 
@@ -35,7 +35,6 @@ import { SpecsWebSocketTransport } from "./websocket/SpecsWebSocketTransport";
 
 @component
 export class DimOSSpecsClient extends BaseScriptComponent {
-  private readonly alignmentWarning = new AlignmentWarning();
   @input
   robotPresenter: RobotPresenter;
 
@@ -58,7 +57,10 @@ export class DimOSSpecsClient extends BaseScriptComponent {
   navGoalMarkerPrefab: ObjectPrefab;
 
   @input
-  textToSpeechModule: TextToSpeechModule;
+  microphone: AudioTrackAsset;
+
+  @input
+  voiceOutput: AudioTrackAsset;
 
   @input
   textToSpeechAudio: AudioComponent;
@@ -70,13 +72,15 @@ export class DimOSSpecsClient extends BaseScriptComponent {
   private manipulation: SpecsManipulationController | null = null;
   private navigationInput: SpecsNavigationInput | null = null;
   private targetPriority: SpecsTargetPriority<InteractableHitInfo> | null = null;
-  private previewRoute: NavigationRouteRenderer | null = null;
+
   private notifications: ViewerNotificationPresenter | null = null;
   private presence: SpecsPresenceRenderer | null = null;
   private lasers: CursorLaserPresenter | null = null;
   private laserUpdate: DispatchedUpdateEvent | null = null;
   private laserStart: DispatchedDelayedEvent | null = null;
   private suspended = false;
+  private readonly trackingLossReview = new TrackingLossReview();
+  private trackingRecoveryPending = false;
   private cameraSource: SpecsCameraSource | null = null;
   private transport: SpecsWebSocketTransport | null = null;
   private clientTrackingOriginStore: ClientTrackingOriginStore | null = null;
@@ -115,8 +119,8 @@ export class DimOSSpecsClient extends BaseScriptComponent {
     if (!this.uiPresenter) {
       throw new Error("uiPresenter is required");
     }
-    if (!this.textToSpeechModule) {
-      throw new Error("textToSpeechModule is required");
+    if (!this.microphone || !this.voiceOutput) {
+      throw new Error("Microphone and voice output tracks are required");
     }
     if (!this.textToSpeechAudio) {
       throw new Error("textToSpeechAudio is required");
@@ -178,7 +182,7 @@ export class DimOSSpecsClient extends BaseScriptComponent {
     const parent = this.getSceneObject();
     this.manipulation = new SpecsManipulationController(session, () => clientTrackingOriginStore.T_map_tracking,
       parent, this.cameraObject, () => this.selection.toggle(), () => this.emergencyStop(), () => this.uiPresenter?.realign());
-    this.lasers = new CursorLaserPresenter(parent, readSikLaserPointers);
+    this.lasers = new CursorLaserPresenter(parent, () => readSikLaserPointers(this.navigationInput?.spherePointer()));
     this.presence = new SpecsPresenceRenderer(parent);
     const activeRouteRenderer = new NavigationRouteRenderer(parent);
     const navigationController = new SpecsNavigationController({
@@ -190,47 +194,59 @@ export class DimOSSpecsClient extends BaseScriptComponent {
       navGoalMarkerPrefab: this.navGoalMarkerPrefab,
     });
     this.activeRouteRenderer = activeRouteRenderer;
-    this.previewRoute = new NavigationRouteRenderer(parent);
-    this.navigationInput = new SpecsNavigationInput(navigationController, this.robotPresenter);
+
+    this.navigationInput = new SpecsNavigationInput(navigationController, this.robotPresenter, undefined, new JoystickNavigationController(session));
     this.targetPriority = new SpecsTargetPriority(TargetProvider);
     this.targetPriority.addPolicy(
       object => this.manipulation?.renderer.ownsMesh(object) === true,
       object => this.manipulation?.renderer.ownsHandle(object) === true);
     this.targetPriority.addPolicy(
-      object => this.robotPresenter.ownsTarget(object), object => navigationController.ownsPriorityTarget(object));
+      object => this.robotPresenter.ownsTarget(object) && !this.robotPresenter.ownsSphere(object),
+      object => navigationController.ownsPriorityTarget(object) || this.robotPresenter.ownsSphere(object)
+        || this.robotPresenter.ownsRelocalizeTarget(object));
     this.targetPriority.addPolicy(
       object => this.uiPresenter.ownsMapFace(object), object => this.uiPresenter.ownsMapControl(object));
     this.notifications = new ViewerNotificationPresenter(this.cameraObject);
+    this.createEvent("OnDisableEvent").bind(() => {
+      this.navigationInput?.reset();
+      this.robotPresenter.setRelocalizeAvailable(false);
+    });
     this.createEvent("OnPauseEvent").bind(() => {
+      this.trackingLossReview.clear();
       this.uiPresenter.invalidateSetupBaseline();
       this.uiPresenter.suspendNavigationMap();
       this.manipulation?.suspend();
       this.suspended = true; this.selection.clear(); this.navigationInput?.reset();
+      this.robotPresenter.setRelocalizeAvailable(false);
       this.lasers?.reset();
-      this.speechController?.endRecording(true); this.episode?.suspend();
+      this.speechController?.reset(); this.episode?.suspend();
     });
     this.createEvent("OnResumeEvent").bind(() => {
       this.suspended = false;
       this.episode?.resume();
-      if (this.uiPresenter.isSetupCompleted()) this.uiPresenter.requestAlignmentReview("Headset resumed");
     });
     this.createEvent("WorldTrackingResetEvent").bind(() => {
       this.uiPresenter.suspendNavigationMap();
       this.manipulation?.suspend();
       this.lasers?.reset();
       this.uiPresenter.invalidateSetupBaseline();
-      this.episode?.resetTrackingReference();
-      if (!this.uiPresenter.isSetupCompleted()) return;
+      this.cameraSource?.clearTracking();
+      this.trackingRecoveryPending ||= this.uiPresenter.isSetupCompleted() && clientTrackingOriginStore.hasTrackingOrigin;
+      episode.resetTrackingReference();
       this.selection.clear(); this.navigationInput?.reset(); this.speechController?.reset();
-      this.session?.restartPreservingTrackingOrigin();
-      this.uiPresenter.requestAlignmentReview("Tracking origin reset");
+      // Retire results from the former reference before requesting a fresh alignment.
+      if (session.view().connection !== "disconnected") {
+        session.stop();
+        session.start();
+      }
     });
     this.navigationController = navigationController;
 
-    this.createEvent("OnStartEvent").bind(() => this.onStart());
+    this.createEvent("OnStartEvent").bind(() => this.onStart(deviceTracking));
     this.createEvent("OnDestroyEvent").bind(() => {
       if (this.destroyed) return;
       this.destroyed = true;
+      this.navigationInput?.reset();
       this.uiPresenter.dispose();
       this.unsubscribeSelection?.(); this.unsubscribeSelection = null;
       this.targetPriority?.dispose(); this.targetPriority = null;
@@ -254,7 +270,7 @@ export class DimOSSpecsClient extends BaseScriptComponent {
       this.robotPresenter!.dispose();
       this.lidarPresenter.hide();
       this.activeRouteRenderer?.destroy();
-      this.previewRoute?.destroy(); this.notifications?.dispose();
+      this.notifications?.dispose();
       this.episode?.dispose();
       if (this.updateEvent) this.updateEvent.enabled = false;
       this.runtime = null;
@@ -262,7 +278,7 @@ export class DimOSSpecsClient extends BaseScriptComponent {
     });
   }
 
-  private onStart(): void {
+  private onStart(deviceTracking: DeviceTracking): void {
     // SIK creates cursor view-model late updates during OnStart. Register afterward
     // at the same priority so the beam samples this frame's rendered cursor position.
     const dispatcher = LensConfig.getInstance().updateDispatcher;
@@ -283,19 +299,20 @@ export class DimOSSpecsClient extends BaseScriptComponent {
     const navigationController = this.navigationController!;
     const robotPresenter = this.robotPresenter;
 
-    this.robotPresenter.bindSelection(() => this.selection.toggle(), this.cameraObject,
-      sourceId => !this.navigationController?.ownsDraft(sourceId));
+    this.robotPresenter.bindSelection(() => this.selection.toggle(), this.cameraObject, () => !this.navigationInput?.sphereCaptured);
+
+    robotPresenter.bindRelocalize(() => this.uiPresenter.realign());
+
     this.unsubscribeSelection = this.selection.subscribe(selected => {
       this.manipulation?.setSelected(selected);
       this.robotPresenter.setSelected(selected);
-      navigationController.setSelected(selected);
+
       if (!selected) this.speechController?.endRecording(true);
     });
 
     this.lidarPresenter.hide();
     activeRouteRenderer.hide();
     navigationController.hide();
-
 
     this.uiPresenter.bind({
       session,
@@ -317,23 +334,15 @@ export class DimOSSpecsClient extends BaseScriptComponent {
     });
     this.uiPresenter.start();
 
-    const tts = new SpecsTextToSpeech({
-      module: this.textToSpeechModule,
-      audio: this.textToSpeechAudio,
-    });
+    const tts = new SpecsTextToSpeech(session, this.textToSpeechAudio, this.voiceOutput);
     this.tts = tts;
-    let asrModule: AsrModule | null = null;
-    // This literal native dependency declares Microphone access to Lens Studio.
-    // Snap OS owns consent. Transcription starts only on a deliberate record gesture.
-    try { asrModule = require("LensStudio:AsrModule") as AsrModule; }
-    catch (error) { print(`Speech recognition module unavailable: ${String(error)}`); }
     const speechController = new SpecsAgentController({
-      asrModule,
+      microphone: this.microphone,
+      emergencyStop: () => this.emergencyStop(),
       session,
       tts,
       getOperatingMode: () => this.uiPresenter.getOperatingMode(),
       isSelected: () => this.selection.isSelected(),
-      select: () => this.selection.setSelected(true),
       isSetupCompleted: () => this.uiPresenter.isSetupCompleted() && !this.uiPresenter.isAlignmentReviewPending(),
     });
     this.speechController = speechController;
@@ -346,9 +355,8 @@ export class DimOSSpecsClient extends BaseScriptComponent {
       markerPrefab: this.ARMarkerPrefab,
     });
     this.unsubscribeOutbound = session.subscribeOutbound((message) => {
-      this.alignmentWarning.observe(message);
-      if (message.type === "localization_context" && message.rebase) {
-        this.annotations?.rebase(message.rebase);
+      if (message.type === "localization_context") {
+        if (message.rebase) this.annotations?.rebase(message.rebase);
         this.uiPresenter.rebaseLocalizationBaseline(message);
       }
       if (message.type !== "agent_skill") {
@@ -380,9 +388,8 @@ export class DimOSSpecsClient extends BaseScriptComponent {
       navigationController, robotPresenter, uiPresenter: this.uiPresenter,
       cameraObject: this.cameraObject, selection: this.selection,
       lidarPresenter: this.lidarPresenter, manipulation: this.manipulation!,
-      navigationInput: this.navigationInput!, previewRoute: this.previewRoute!,
+      navigationInput: this.navigationInput!,
       annotations: this.annotations!, notifications: this.notifications!,
-      alignmentWarning: this.alignmentWarning,
     });
     this.unsubscribeView = session.subscribeView(view => {
       const prevView = this.lastSessionView;
@@ -392,29 +399,52 @@ export class DimOSSpecsClient extends BaseScriptComponent {
         this.notifications?.show({ text: view.lastError, tone: "warning", glyph: "warning", priority: 70 });
       }
       if (view.connection !== "ready" && !this.manipulation?.core.interaction.retainingFeedback) {
-        this.selection.clear();
         this.speechController?.reset();
       }
       this.runtime?.invalidateRoom();
     });
     const updateEvent = this.createEvent("UpdateEvent");
-    updateEvent.bind(() => this.runtime?.tick());
+    const isEditor = global.deviceInfoSystem.isEditor();
+    updateEvent.bind(() => {
+      if (!this.suspended) {
+        const tracking = isEditor || deviceTracking.getActualDeviceTrackingMode() === DeviceTrackingMode.World;
+        const completed = this.uiPresenter.isSetupCompleted();
+        const aligned = completed && clientTrackingOriginStore.hasTrackingOrigin;
+        if (this.trackingLossReview.observe(tracking, aligned || this.trackingRecoveryPending, getTime()) && completed &&
+            !this.uiPresenter.isAlignmentReviewPending()) {
+          this.uiPresenter.requestAlignmentReview("tracking-loss");
+        }
+        const view = session.view();
+        if (tracking && this.trackingRecoveryPending && view.connection === "ready" &&
+            view.capabilities?.localization.available) {
+          this.trackingRecoveryPending = false;
+          if (completed && !aligned) episode.requestCorrection();
+        }
+      }
+      this.runtime?.tick();
+    });
     this.updateEvent = updateEvent;
   }
 
-  emergencyStop(): void {
-    this.manipulation?.suspend();
-    if (this.session?.view().capabilities?.estop.available !== true) return;
+  emergencyStop(): boolean {
     try {
-      this.navigationInput?.reset(); this.speechController?.endRecording(true);
+      if (!this.session) throw new Error("No session");
       this.session.requestEstop();
-      this.notifications?.show({ text: "Emergency stop requested", tone: "danger", glyph: "stop", priority: 100 });
-    } catch { this.notifications?.show({ text: "Stop request failed", tone: "danger", glyph: "stop", priority: 100 }); }
+    } catch {
+      this.notifications?.show({ text: "Stop request failed. Use the physical stop.", tone: "danger", glyph: "stop", priority: 100 });
+      return false;
+    } finally {
+      this.navigationInput?.reset();
+    }
+    this.speechController?.interrupt();
+    this.notifications?.show({ text: "Emergency stop requested", tone: "danger", glyph: "stop", priority: 100 });
+    this.manipulation?.suspend();
+    return true;
   }
 
   private syncSelectionEligibility(): void {
-    this.selection.setEligible(isSelectionEligible(this.session!.view(), this.uiPresenter.isSetupCompleted(),
-      false, this.manipulation?.core.interaction.retainingFeedback ?? false));
+    const view = this.session!.view();
+    this.selection.sync(view, isSelectionEligible(view, this.uiPresenter.isSetupCompleted(), false));
   }
 
   private maybeSendClientPose(): void { this.posePublisher?.tick(); }

@@ -31,7 +31,13 @@ from dimos.ar.localization.vps.robot_observation_buffer import RobotObservationB
 from dimos.ar.numeric import quaternion_yaw
 from dimos.ar.pose_recorder import PoseRecorder
 from dimos.ar.robot.odometry import PoseSample, RobotOdometry
-from dimos.ar.spatial import FrameSnapshot, Matrix, RobotMovementProjection, frozen_matrix
+from dimos.ar.spatial import (
+    FrameSnapshot,
+    Matrix,
+    RobotMovementProjection,
+    frozen_matrix,
+    transform_point,
+)
 from dimos.ar.websocket.protocol import (
     LocalizationCaptureProgress,
     LocalizationTracking,
@@ -44,6 +50,10 @@ from dimos.utils.transform_utils import matrix_to_pose, pose_to_matrix
 
 logger = setup_logger()
 Source = Literal["tag", "vps"]
+APPROACH_EXIT_M = 3.0
+APPROACH_ENTER_M = 2.0
+APPROACH_SAMPLE_MAX_AGE_S = 1.5
+APPROACH_INTERVAL_S = 0.5
 
 
 def pose_payload(matrix: Matrix) -> dict[str, Any]:
@@ -97,6 +107,15 @@ class CaptureEpisode:
     frames: FrameSnapshot | None = None
     ungated: bool = False
     sighting_only: bool = False
+    tag_followup: bool = False
+    early_batch: tuple[Observation, ...] | None = None
+    approach: TagApproach | None = None
+
+
+@dataclass
+class TagApproach:
+    remaining: int = 3
+    last_request_ts: float | None = None
 
 
 @dataclass
@@ -109,10 +128,14 @@ class Client:
     pending_alignment: tuple[str, float] | None = None
     episode: CaptureEpisode | None = None
     retry_at: float = 0.0
-    manual: bool = True
+    manual: bool = False
+    origin_cleared: bool = False
     waiting_for_pose: bool = False
-    fallback: Literal["robot", "headset", "any_angle"] | None = None
+    fallback: Literal["robot", "headset", "any_angle", "tag_followup"] | None = None
     fallback_until: float = 0.0
+    approach_armed: bool = False
+    approach: TagApproach | None = None
+    approach_sample_ts: float | None = None
 
 
 class LocalizationCoordinator:
@@ -286,6 +309,17 @@ class LocalizationCoordinator:
                 ts=ts_server,
             )
         )
+        previous = before.T_native_odom
+        delta = native @ np.linalg.inv(previous) if previous is not None else None
+        logger.info(
+            "Native map registration accepted",
+            revision=before.revision + 1,
+            initial=previous is None,
+            origin_shift_m=float(np.linalg.norm(delta[:2, 3])) if delta is not None else None,
+            yaw_change_deg=(
+                math.degrees(math.atan2(delta[1, 0], delta[0, 0])) if delta is not None else None
+            ),
+        )
         return True
 
     def start(self) -> None:
@@ -366,14 +400,19 @@ class LocalizationCoordinator:
         if client is None:
             return
         client.manual = True
+        self._reset_approach(client)
         client.fallback = None
         client.retry_at = 0.0
         self._robot_retry = 0.0
-        episode = client.episode
-        if self._marker is not None and client.reference and (
-            episode is None or (not episode.ungated and episode.phase in ("requested", "waiting"))
-        ):
+        # Manual start retires the socket capture ID even mid-upload.
+        client.episode = None
+        if client.pending_alignment is not None:
+            self._issued.pop(client.pending_alignment[0], None)
+            client.pending_alignment = None
+        if self._marker is not None and client.reference:
             self._request(client_id, client, "robot", ungated=True)
+        else:
+            self._tick()
 
     def on_goal_reached(self, *, succeeded: bool) -> None:
         if succeeded:
@@ -392,14 +431,22 @@ class LocalizationCoordinator:
         if isinstance(message, LocalizationTracking):
             if client.reference and client.reference != message.tracking_reference_id:
                 client.alignment = client.pending_alignment = client.episode = None
+                self._reset_approach(client)
                 client.fallback = None
-                client.manual = True
             elif message.travel_m < client.travel_m:
                 return
             client.reference, client.active = message.tracking_reference_id, message.active
             client.seen_at, client.travel_m = now, message.travel_m
-            if message.alignment_id is not None:
+            if message.alignment_id is None:
+                client.origin_cleared = True
+            else:
                 alignment = self._issued.get(message.alignment_id)
+                # A new socket may restore an issued origin for the same tracking reference.
+                # Never replace an accepted baseline with a delayed acknowledgement.
+                if client.manual and (
+                    alignment is None or (client.alignment is not None and client.alignment is not alignment)
+                ):
+                    return
                 if (
                     alignment is not None
                     and alignment.tracking_reference_id == client.reference
@@ -412,45 +459,147 @@ class LocalizationCoordinator:
                             "alignment_acknowledged", client_id=client_id,
                             alignment_id=alignment.id, **self.context,
                         )
+                    # Skip/Back republishes the accepted origin after setup cleared it.
+                    # Ordinary tracking heartbeats during an in-place correction do not.
+                    if client.manual and client.origin_cleared:
+                        client.manual = False
+                        client.episode = None
+                        client.fallback = None
+                        client.retry_at = 0.0
+                    client.origin_cleared = False
                     client.alignment = alignment
                     if (
                         client.pending_alignment is None
                         or client.pending_alignment[0] == alignment.id
                     ):
                         client.pending_alignment = None
-                        client.manual = False
                 else:
                     client.alignment = None
                     self._emit(
                         client_id, {"type": "localization_context", **self.context, "reset": True}
                     )
+            self._track_approach(client, message, sync)
             return
         episode = client.episode
         if episode is None or episode.id != message.episode_id:
             return
+        if self._expire_capture(client_id, client, episode, now) or episode.phase == "processing":
+            return
         if message.phase == "unavailable":
             self._finish(client_id, "deferred", "capture_unavailable")
-            client.retry_at = now + 2
+            client.retry_at = now + self._capture_retry_delay(client, episode)
             return
-        if message.phase == "capturing" and episode.phase in ("requested", "waiting"):
+        if episode.phase == "submitted":
+            return
+        if message.phase == "waiting" and episode.phase == "requested":
+            episode.phase = "waiting"
+        elif message.phase == "capturing" and episode.phase in ("requested", "waiting"):
+            episode.phase = "capturing"
             episode.deadline = now + self._timeout
-        episode.phase, episode.travel_m = message.phase, message.travel_m
-        if message.capture_ts is not None:
+        elif message.phase == "submitted" and message.capture_ts is not None:
+            episode.phase = "submitted"
+            episode.travel_m = message.travel_m
             episode.capture_ts = sync.to_server_ts(message.capture_ts)
             episode.frames = self._frames
             episode.deadline = now + self._timeout
+            early_batch, episode.early_batch = episode.early_batch, None
+            if early_batch is not None:
+                self._consume_batch(client_id, client, episode, early_batch)
+
+    @staticmethod
+    def _reset_approach(client: Client) -> None:
+        client.approach = None
+        client.approach_armed = False
+        client.approach_sample_ts = None
+
+    def _fresh_approach_ts(self, ts: float) -> bool:
+        return -0.25 <= self._wall_clock() - ts <= APPROACH_SAMPLE_MAX_AGE_S
+
+    def _track_approach(
+        self, client: Client, message: LocalizationTracking, sync: TimeSync
+    ) -> None:
+        if self._marker is None or self._vps is not None:
+            return
+        alignment = client.alignment
+        if (
+            not message.active
+            or client.manual
+            or client.origin_cleared
+            or alignment is None
+            or alignment.source != "tag"
+        ):
+            self._reset_approach(client)
+            return
+        if message.tracking_position is None or message.tracking_ts is None:
+            client.approach_sample_ts = None
+            return
+        ts = sync.to_server_ts(message.tracking_ts)
+        if not self._fresh_approach_ts(ts) or (
+            client.approach_sample_ts is not None and ts <= client.approach_sample_ts
+        ):
+            return
+        pose = self._odometry.history.at_server_ts(ts)
+        if pose is None:
+            client.approach_sample_ts = None
+            return
+        headset = transform_point(alignment.T_map_tracking, message.tracking_position)
+        projection = self.movement_projection()
+        robot_odom = projection.project(pose.position) if projection is not None else pose.position
+        robot = transform_point(self._frames.T_map_odom, robot_odom)
+        distance = math.hypot(headset[0] - robot[0], headset[1] - robot[1])
+        client.approach_sample_ts = ts
+        if distance >= APPROACH_EXIT_M:
+            client.approach = None
+            client.approach_armed = True
+        elif distance <= APPROACH_ENTER_M and client.approach_armed:
+            client.approach_armed = False
+            client.approach = TagApproach()
+            client.retry_at = 0.0
+
+    def _request_approach(self, key: str, client: Client, now: float) -> bool:
+        approach = client.approach
+        if approach is None:
+            return False
+        if client.pending_alignment is not None and now < client.pending_alignment[1]:
+            return True
+        ts = client.approach_sample_ts
+        if ts is None or not self._fresh_approach_ts(ts):
+            client.approach = None
+            return False
+        if approach.last_request_ts is not None and ts <= approach.last_request_ts:
+            return True
+        approach.last_request_ts = ts
+        approach.remaining -= 1
+        self._request(key, client, "robot", ungated=True, approach=approach)
+        return True
 
     def observations(self, observations: Sequence[Observation], client_id: str) -> None:
         client = self._clients.get(client_id)
         episode = client.episode if client is not None else None
-        if client is None or episode is None or episode.phase != "submitted" or not observations:
+        if client is None or episode is None or not observations:
             return
+        if self._expire_capture(client_id, client, episode, self._clock()):
+            return
+        if episode.phase == "submitted":
+            self._consume_batch(client_id, client, episode, observations)
+        elif episode.phase in ("requested", "waiting", "capturing") and episode.early_batch is None:
+            # The bulk socket may deliver this episode before its submitted progress.
+            episode.early_batch = tuple(observations)
+
+    def _consume_batch(
+        self, client_id: str, client: Client, episode: CaptureEpisode,
+        observations: Sequence[Observation],
+    ) -> None:
         newest = max(observations, key=lambda item: item.ts_server)
         if episode.capture_ts is None or abs(newest.ts_server - episode.capture_ts) > 1e-6:
             return
         if not -0.25 <= self._wall_clock() - newest.ts_server <= 2.0:
             self._finish(client_id, "deferred", "fresh_capture_required")
             client.retry_at = self._clock() + 0.25
+            return
+        if episode.approach is not None and len(observations) != 3:
+            self._finish(client_id, "deferred", "capture_unavailable")
+            client.retry_at = self._clock() + self._capture_retry_delay(client, episode)
             return
         if self.pose_recorder is not None:
             frames = episode.frames or self._frames
@@ -532,9 +681,8 @@ class LocalizationCoordinator:
         now = self._clock()
         active = [(key, client) for key, client in self._clients.items() if self._active(client)]
         for key, client in list(self._clients.items()):
-            if client.episode is not None and now >= client.episode.deadline:
-                self._finish(key, "failed", "capture_timeout")
-                client.retry_at = now + 2
+            if client.episode is not None:
+                self._expire_capture(key, client, client.episode, now)
         available = (
             self._odometry.history.at_server_ts(
                 self._wall_clock(), fallback_to_latest=self._allow_latest_robot_pose
@@ -557,6 +705,8 @@ class LocalizationCoordinator:
         for key, client in active:
             if client.episode is not None or now < client.retry_at:
                 continue
+            if self._request_approach(key, client, now):
+                continue
             if client.fallback in ("robot", "headset") and now >= client.fallback_until:
                 client.fallback = None
             if client.fallback == "robot":
@@ -565,9 +715,10 @@ class LocalizationCoordinator:
                 client.fallback = None
                 if self._headset_due(client):
                     client.fallback = "headset"
-            if client.fallback == "any_angle":
+            if client.fallback in ("any_angle", "tag_followup"):
+                tag_followup = client.fallback == "tag_followup"
                 client.fallback = None
-                self._request(key, client, "robot", ungated=True)
+                self._request(key, client, "robot", ungated=True, tag_followup=tag_followup)
                 continue
             if client.fallback == "headset":
                 if self._vps_adopted and self._admission.delay() == 0 and (
@@ -615,12 +766,14 @@ class LocalizationCoordinator:
 
     def _request(
         self, key: str, client: Client, purpose: Literal["robot", "headset"],
-        *, ungated: bool = False,
+        *, ungated: bool = False, tag_followup: bool = False,
+        approach: TagApproach | None = None,
     ) -> CaptureEpisode:
         preferred = purpose == "robot" and not ungated
         deadline = self._clock() + self._timeout + (self._preference if preferred else 0)
         episode = CaptureEpisode(
-            uuid4().hex, purpose, deadline, ungated=ungated,
+            uuid4().hex, purpose, deadline, ungated=ungated, tag_followup=tag_followup,
+            approach=approach,
         )
         client.episode = episode
         self._clients.move_to_end(key)
@@ -637,14 +790,42 @@ class LocalizationCoordinator:
         self._emit(key, payload)
         return episode
 
+    def _capture_retry_delay(self, client: Client, episode: CaptureEpisode) -> float:
+        if episode.purpose == "robot" and (
+            client.manual or (self._vps is None and client.alignment is None)
+        ):
+            return 0.5
+        return 2.0
+
+    def _expire_capture(self, key: str, client: Client, episode: CaptureEpisode, now: float) -> bool:
+        if now < episode.deadline:
+            return False
+        self._finish(key, "failed", "capture_timeout")
+        client.retry_at = now + self._capture_retry_delay(client, episode)
+        return True
+
     def _finish(
-        self, key: str, status: str, reason: str, *, sighting: TagSighting | None = None
+        self, key: str, status: str, reason: str, *, sighting: TagSighting | None = None,
+        retry_after_s: float | None = None, tag_followup: bool = False,
     ) -> None:
         client = self._clients.get(key)
         if client is None or client.episode is None:
             return
         episode = client.episode
-        if status != "succeeded" and episode.purpose == "robot" and reason in (
+        if episode.approach is not None:
+            if client.approach is episode.approach:
+                can_retry = episode.approach.remaining > 0 and (
+                    reason == "tag_unavailable"
+                    or (reason == "capture_pose_unavailable" and sighting is not None)
+                )
+                if can_retry:
+                    retry_after_s = APPROACH_INTERVAL_S
+                    client.retry_at = self._clock() + retry_after_s
+                else:
+                    client.approach = None
+        elif tag_followup:
+            client.fallback = "tag_followup"
+        elif status != "succeeded" and episode.purpose == "robot" and reason in (
             "capture_unavailable", "capture_timeout", "capture_pose_unavailable",
             "tag_unavailable", "tag_localization_failed",
         ):
@@ -671,6 +852,7 @@ class LocalizationCoordinator:
                 "episode_id": episode.id,
                 "status": status,
                 "reason": reason,
+                **({"retry_after_s": retry_after_s} if retry_after_s is not None else {}),
                 **({"ts": episode.capture_ts} if episode.capture_ts is not None else {}),
                 **({"base_sighting": base_sighting_payload(sighting, client.reference)}
                    if sighting is not None else {}),
@@ -741,6 +923,8 @@ class LocalizationCoordinator:
             identity = next(k for k in self._issued if k not in protected)
             del self._issued[identity]
         client.pending_alignment = (alignment.id, self._clock() + 3)
+        if episode.approach is not None and client.approach is episode.approach:
+            client.approach = None
         client.manual = False
         client.fallback = None
         if self.pose_recorder is not None:
@@ -924,6 +1108,8 @@ class LocalizationCoordinator:
     async def _headset(
         self, key: str, client: Client, episode: CaptureEpisode, observation: Observation
     ) -> None:
+        if self._clients.get(key) is not client or client.episode is not episode:
+            return
         generation, snapshot, reference = (
             self._odometry.generation,
             episode.frames or self._frames,
@@ -937,6 +1123,8 @@ class LocalizationCoordinator:
             ):
                 if client.episode is episode:
                     client.episode = None
+                return
+            if self._expire_capture(key, client, episode, self._clock()):
                 return
             if localized is None or localized.frame_id != "map":
                 self._finish(key, "failed", "headset_localization_failed")
@@ -992,6 +1180,8 @@ class LocalizationCoordinator:
         episode: CaptureEpisode,
         observations: tuple[Observation, ...],
     ) -> None:
+        if self._clients.get(key) is not client or client.episode is not episode:
+            return
         generation, snapshot, reference = (
             self._odometry.generation,
             episode.frames or self._frames,
@@ -1010,6 +1200,8 @@ class LocalizationCoordinator:
                 or not self._active(client)
             ):
                 return
+            if self._expire_capture(key, client, episode, self._clock()):
+                return
             if episode.sighting_only or not self._current(
                 key, client, episode, generation, reference, snapshot.shared_frame_id
             ):
@@ -1017,12 +1209,23 @@ class LocalizationCoordinator:
                 return
             localized = result.alignment
             if localized is None and result.sighting is not None and not result.sighting_has_reference:
+                client.retry_at = self._clock() + self._capture_retry_delay(client, episode)
                 self._finish(key, "deferred", "capture_pose_unavailable", sighting=result.sighting)
-                client.retry_at = self._clock() + 2
                 return
             if localized is None:
-                self._finish(key, "deferred", "tag_unavailable")
-                client.retry_at = self._clock() + 2
+                tag_followup = (
+                    episode.approach is None
+                    and result.sighting is not None
+                    and not episode.tag_followup
+                )
+                delay = (
+                    APPROACH_INTERVAL_S if tag_followup else self._capture_retry_delay(client, episode)
+                )
+                client.retry_at = self._clock() + delay
+                self._finish(
+                    key, "deferred", "tag_unavailable", retry_after_s=delay,
+                    tag_followup=tag_followup,
+                )
                 return
             if localized.frame_id != "odom":
                 raise ValueError("marker reference must be odom")
@@ -1098,4 +1301,4 @@ class LocalizationCoordinator:
             logger.warning("tag localization failed", error=type(exc).__name__, exc_info=True)
             if client.episode is episode:
                 self._finish(key, "failed", "tag_localization_failed")
-                client.retry_at = self._clock() + 2
+                client.retry_at = self._clock() + self._capture_retry_delay(client, episode)

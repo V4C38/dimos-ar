@@ -8,7 +8,16 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 import native_provenance as provenance
-import review
+import shutil
+
+
+def synthetic_workspace(source: Path, workspace: Path) -> None:
+    """Exercise provenance rejection with synthetic files, without launching Lens Studio."""
+    shutil.copytree(source, workspace, ignore=shutil.ignore_patterns(".DS_Store"))
+    (workspace / "Assets/Review").mkdir()
+    (workspace / ".specs-review.json").write_text(json.dumps({
+        "kind": "dimos-specs-review", "productionFiles": provenance.project_files(source),
+    }))
 
 
 class NativeProvenanceTests(unittest.TestCase):
@@ -21,10 +30,8 @@ class NativeProvenanceTests(unittest.TestCase):
             package = source / "Packages/DimOSARClient.lspkg"
             package.write_bytes(b"package v1")
             (source / "project.esproj").write_text("project")
-            harness = root / "Scenario.ts"
-            harness.write_text("fixture")
             workspace = root / "workspace"
-            review.copy_project(source, workspace, harness)
+            synthetic_workspace(source, workspace)
             value = provenance.begin(source, workspace, source)
             self.assertTrue(provenance.matches(value))
             package.write_bytes(b"package v2")
@@ -43,10 +50,8 @@ class NativeProvenanceTests(unittest.TestCase):
             (source / "Assets/.DS_Store").write_bytes(b"Finder metadata")
             (source / "Assets/Scripts/.DS_Store").write_bytes(b"nested Finder metadata")
             (source / "project.esproj").write_text("project")
-            harness = root / "Scenario.ts"
-            harness.write_text("fixture")
             workspace = root / "workspace"
-            review.copy_project(source, workspace, harness)
+            synthetic_workspace(source, workspace)
             value = provenance.begin(source, workspace, source)
             self.assertTrue(provenance.matches(value))
             (workspace / "Assets/Review/extra.ts").write_text("allowed fixture")
@@ -71,10 +76,8 @@ class NativeProvenanceTests(unittest.TestCase):
             (source / "Assets").mkdir(parents=True)
             (source / "Assets/Scene.scene").write_text("source")
             (source / "project.esproj").write_text("project")
-            harness = root / "Scenario.ts"
-            harness.write_text("fixture")
             workspace = root / "workspace"
-            review.copy_project(source, workspace, harness)
+            synthetic_workspace(source, workspace)
             value = provenance.begin(source, workspace, source)
             provenance.before_scene_overlay(value)
             (workspace / "Assets/Scene.scene").write_text("authorized harness attach")
@@ -93,10 +96,8 @@ class NativeProvenanceTests(unittest.TestCase):
             (source / "Assets").mkdir(parents=True)
             (source / "project.esproj").write_text("project")
             (source / "Assets/Scene.scene").write_text("scene")
-            harness = root / "Scenario.ts"
-            harness.write_text("fixture")
             workspace = root / "workspace"
-            review.copy_project(source, workspace, harness)
+            synthetic_workspace(source, workspace)
             marker = workspace / ".specs-review.json"
             value = json.loads(marker.read_text())
             del value["productionFiles"]

@@ -179,7 +179,9 @@ class ARManipulationModule(ManipulationModule):  # type: ignore[misc]
         self._runtime.emergency_stop(epoch=epoch, revision=revision)
 
     @rpc
-    def ar_manipulation_controlled_stop(self, epoch: str, revision: int) -> dict[str, Any]:
+    def ar_manipulation_controlled_stop(
+        self, epoch: str | None = None, revision: int | None = None
+    ) -> dict[str, Any]:
         return self._runtime.cancel(None, epoch=epoch, revision=revision)
 
     @rpc

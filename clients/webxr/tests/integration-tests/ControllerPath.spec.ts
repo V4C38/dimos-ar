@@ -28,6 +28,7 @@ test("controller-only walkthrough", async ({ page }, info) => {
       "controller_input",
       async () => {
         await activateRuntimeButton(page, "Robot selection button");
+        await expect.poll(() => state().then(s => s.robotSelected)).toBe(true);
         await activateRuntimeButton(page, "Agent");
         await expect
           .poll(() => state().then((s) => s.operatingMode))
@@ -36,7 +37,7 @@ test("controller-only walkthrough", async ({ page }, info) => {
       },
       async () =>
         (await state()).operatingMode === "manual" &&
-        (await state()).robotSelected,
+        !(await state()).robotSelected,
       { durationS: 11 },
     );
     await flow.step(

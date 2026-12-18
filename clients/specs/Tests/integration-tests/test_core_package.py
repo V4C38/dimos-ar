@@ -8,7 +8,7 @@ import zipfile
 from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
-from core_package import ARCHIVE_PREFIX, check_package, extract_sources, prepare_builder, read_package_sources
+from core_package import ARCHIVE_PREFIX, build_source_update, check_package, extract_sources, prepare_builder, read_package_sources
 
 
 class CorePackageTests(unittest.TestCase):
@@ -23,7 +23,7 @@ class CorePackageTests(unittest.TestCase):
 
     def archive(self, files=None):
         with zipfile.ZipFile(self.package, "w") as z:
-            z.writestr("Package/Assets/package.native", "- !<NativePackageDescriptor/11111111-1111-1111-1111-111111111111>\n")
+            z.writestr("Package/Assets/package.native", "- !<NativePackageDescriptor/11111111-1111-1111-1111-111111111111>\n  VersionMajor: 2\n  VersionMinor: 0\n  VersionPatch: 0\n")
             z.writestr("Package/Assets/package.native.meta", "PrimaryAsset: !<reference> 11111111-1111-1111-1111-111111111111\n")
             for name, data in (files or {ARCHIVE_PREFIX + "module.ts": "export const value = 1;\n"}).items():
                 z.writestr(name, data)
@@ -37,6 +37,33 @@ class CorePackageTests(unittest.TestCase):
         result = check_package(self.source, self.package)
         self.assertFalse(result["passed"])
         self.assertEqual(result["changed"], ["module.ts"])
+
+    def test_source_update_preserves_all_native_metadata(self):
+        self.archive()
+        candidate = self.root / "candidate.lspkg"
+        (self.source / "module.ts").write_text("export const value = 2;\n")
+        build_source_update(self.source, self.package, candidate)
+        self.assertTrue(check_package(self.source, candidate)["passed"])
+        self.assertFalse(check_package(self.source, self.package)["passed"])
+        with zipfile.ZipFile(self.package) as old, zipfile.ZipFile(candidate) as new:
+            self.assertEqual(old.namelist(), new.namelist())
+            for name in old.namelist():
+                if not name.endswith(".ts"):
+                    self.assertEqual(old.read(name), new.read(name))
+
+    def test_source_update_syncs_release_version(self):
+        self.archive()
+        (self.source.parent / "package.json").write_text('{"version":"2.1.0"}')
+        candidate = self.root / "candidate.lspkg"
+        build_source_update(self.source, self.package, candidate)
+        self.assertTrue(check_package(self.source, candidate)["passed"])
+        self.assertTrue(check_package(self.source, self.package)["version_changed"])
+
+    def test_source_update_refuses_changed_membership(self):
+        self.archive()
+        (self.source / "extra.ts").write_text("export const extra = 1;\n")
+        with self.assertRaisesRegex(ValueError, "membership"):
+            build_source_update(self.source, self.package, self.root / "candidate.lspkg")
 
     def test_added_and_removed_files(self):
         self.archive({ARCHIVE_PREFIX + "old.ts": "old"})
@@ -78,6 +105,17 @@ class CorePackageTests(unittest.TestCase):
         with patch.object(sys, "argv", args), patch("core_package.synchronize", new_callable=AsyncMock) as sync:
             self.assertEqual(main(), 0)
         sync.assert_not_awaited()
+
+    def test_sync_defaults_to_open_production_project(self):
+        from core_package import main
+
+        with patch.object(sys, "argv", ["core_package.py", "sync"]), \
+                patch("core_package.check_package", return_value={"passed": False}), \
+                patch("core_package.sync_production", new_callable=AsyncMock) as sync, \
+                patch("core_package.synchronize", new_callable=AsyncMock) as author:
+            self.assertEqual(main(), 0)
+        sync.assert_awaited_once()
+        author.assert_not_awaited()
 
     def test_sync_rejects_authoring_cache_inside_repository(self):
         from core_package import REPO_ROOT, main

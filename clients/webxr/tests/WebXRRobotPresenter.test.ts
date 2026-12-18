@@ -1,3 +1,5 @@
+// @vitest-environment jsdom
+import "./fixtures/xrEnvironment";
 import { helloAt } from "../../core/tests/support/SessionFixture";
 import type { ClientTrackingOrigin } from "@dimos-ar-client/localization/ClientTracking";
 import { describe, expect, it } from "vitest";
@@ -6,7 +8,10 @@ import { deriveRobotMarkerApplyInput } from "@dimos-ar-client/robot/RobotPresent
 import type { ARModuleSessionState } from "@dimos-ar-client/websocket/ARModuleSession";
 import type { Capabilities, Capability } from "@dimos-ar-client/ClientContracts";
 import { WebXRRobotPresenter } from "../src/presentation/WebXRRobotPresenter";
+import { RobotMarkerLabel } from "../src/presentation/RobotMarkerLabel";
+import { disposeObjectTrees } from "../src/presentation/SceneResources";
 import { ROBOT_LINE_STYLE } from "@dimos-ar-client/presentation/WorldPresentation";
+import { resolveRayHit } from "../src/input/WebXRInteraction";
 
 const capabilities: Capabilities = {
   manipulation: { available: false, reason: "No arm" },
@@ -18,7 +23,7 @@ const capabilities: Capabilities = {
   navigation: {
     available: true,
     reason: null,
-    nav_goal: { preview: false, available: true, reason: null },
+    nav_goal: { available: true, reason: null },
     nav_joystick: { available: true, reason: null },
     nav_map: { available: false, reason: "Map unavailable" },
   },
@@ -65,6 +70,15 @@ it("shows a measured last-seen pose without giving it navigation controls", () =
   expect(robot.collider.userData.interactionEnabled).toBe(false);
   expect(robot.floorPose()).toBeNull();
   expect(robot.floorCircleBounds()).toBeUndefined();
+  const label = robot.object.getObjectByName("RobotMarkerLabel") as RobotMarkerLabel;
+  robot.feedback({ tone: "success", activity: "Executing", agentLabel: "Agent listening" });
+  expect(label.tagStatus.text).toBe("Executing");
+  expect(label.tagMessage.text).toBe("Last seen");
+  expect(label.tagAgent.text).toBe("Agent listening");
+  showAligned(robot);
+  robot.feedback({ tone: "success", activity: "Planning" });
+  expect(label.tagStatus.text).toBe("Planning");
+  expect(label.tagMessage.text).not.toContain("Last seen");
   robot.apply(view(), null, true);
   expect(robot.object.visible).toBe(false);
   robot.dispose();
@@ -122,13 +136,13 @@ describe("robot presentation", () => {
     expect(robot.object.getObjectByName("RobotIndicator")!.visible).toBe(true);
     robot.setDebug(true);
     expect(gizmo.visible).toBe(true);
-    const label = robot.object.getObjectByName("RobotMarkerLabel")!;
+    const label = robot.object.getObjectByName("RobotMarkerLabel") as RobotMarkerLabel;
     expect(label.scale.x).toBe(1);
     robot.feedback({ tone: "success", activity: "Idle" });
-    expect(label.children).toHaveLength(4);
+    expect(label.tagStatus.text).toBe("Idle");
     robot.feedback({ tone: "success", activity: "Planning" });
-    expect((label.children[2] as { text?: string }).text).toBe("Planning");
-    expect((label.children[2] as unknown as { fontSize: number }).fontSize).toBeGreaterThan((label.children[1] as unknown as { fontSize: number }).fontSize);
+    expect(label.tagStatus.text).toBe("Planning");
+    expect(label.tagStatus.fontSize).toBeGreaterThan(label.tagTitle.fontSize);
     const axes = [
       { direction: [0, 0, -1], color: 0xff0000 },
       { direction: [-1, 0, 0], color: 0x00ff00 },
@@ -198,7 +212,7 @@ it("adds only a translucent visual copy during a localization correction", () =>
     expect(trail.getWorldPosition(new THREE.Vector3()).distanceTo(before)).toBeCloseTo(0);
     const sphere = trail.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>;
     expect(sphere.geometry).toBe((robot.object.getObjectByName("RobotIndicator") as THREE.Mesh).geometry);
-    expect(sphere.material.uniforms.uOpacity.value).toBeCloseTo(0.3);
+    expect(sphere.material.uniforms.uOpacity.value).toBeCloseTo(0.4);
     const ray = new THREE.Raycaster(new THREE.Vector3(0, 0.33, 1), new THREE.Vector3(0, 0, -1));
     expect(ray.intersectObject(trail, true)).toHaveLength(0);
     robot.tick(0.25);
@@ -237,12 +251,12 @@ it("orients the invisible body collider with the robot and reverses the outline 
   expect(ray.intersectObject(robot.object, true).some(hit => hit.object === robot.collider)).toBe(true);
   robot.setHovered(true); robot.tick(0.075);
   const hoverOpacity = outline.material.opacity;
-  expect(hoverOpacity).toBeGreaterThan(0); expect(hoverOpacity).toBeLessThan(0.45);
+  expect(hoverOpacity).toBeGreaterThan(0); expect(hoverOpacity).toBeLessThan(0.55);
   robot.setHovered(false); robot.tick(0.0375);
   expect(outline.material.opacity).toBeGreaterThan(0); expect(outline.material.opacity).toBeLessThan(hoverOpacity);
   robot.setSelected(true); robot.tick(0.15);
   robot.setHovered(true); robot.setHovered(false); robot.tick(0.15);
-  expect(outline.material.opacity).toBeCloseTo(0.80, 2);
+  expect(outline.material.opacity).toBeCloseTo(0.90, 2);
   expect(robot.isSelected()).toBe(true);
   robot.object.quaternion.setFromEuler(new THREE.Euler(0.3, 0.4, 0.2));
   robot.tick(0.01);
@@ -263,7 +277,7 @@ it("fades its floor circle only when navigation is detached and places the label
   const circle = robot.object.getObjectByName("Robot floor circle") as THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>;
   robot.tick(1); expect(circle.visible).toBe(false);
   robot.setFloorVisible(true); robot.tick(0.03); expect(circle.material.opacity).toBeGreaterThan(0); expect(circle.material.opacity).toBeLessThan(0.75);
-  robot.tick(1); expect(circle.material.opacity).toBeCloseTo(0.35);
+  robot.tick(1); expect(circle.material.opacity).toBeCloseTo(0.45);
   robot.setFloorVisible(false); robot.tick(1); expect(circle.visible).toBe(false);
   expect(robot.object.getObjectByName("RobotMarkerLabel")!.position.y).toBeCloseTo(0.075);
   robot.dispose();
@@ -295,13 +309,13 @@ it("keeps the collapsing box visible, uses physical selected strokes, centers te
   robot.setSelected(true); robot.tick(1);
   const selected = outline;
   expect(selected.material.uniforms.uWidth.value).toBeCloseTo(0.00275);
-  expect(selected.material.uniforms.uOpacity.value).toBeCloseTo(0.8);
+  expect(selected.material.uniforms.uOpacity.value).toBeCloseTo(0.9);
   robot.setSelected(false); robot.tick(0.1);
   expect(outline.scale.y).toBeGreaterThan(0); expect(outline.scale.y).toBeLessThan(1);
-  expect(outline.material.opacity).toBeGreaterThan(0.45); expect(outline.material.opacity).toBeLessThan(0.5);
+  expect(outline.material.opacity).toBeGreaterThan(0.55); expect(outline.material.opacity).toBeLessThan(0.6);
   robot.tick(0.25); expect(outline.scale.toArray()).toEqual([0, 0, 0]); expect(outline.material.opacity).toBe(0);
-  const label = robot.object.getObjectByName("RobotMarkerLabel")!;
-  for (const child of label.children.slice(1)) expect((child as unknown as { anchorX: string }).anchorX).toBe("center");
+  const label = robot.object.getObjectByName("RobotMarkerLabel") as RobotMarkerLabel;
+  for (const text of [label.tagTitle, label.tagStatus, label.tagMessage]) expect(text.anchorX).toBe("center");
   const sphere = robot.object.getObjectByName("RobotIndicator") as THREE.Mesh<THREE.SphereGeometry>;
   expect(sphere.geometry.parameters.radius).toBe(0.03);
   robot.setConnectorFloorY(0.8); robot.setSelected(true); robot.tick(1); robot.object.updateMatrixWorld(true);
@@ -351,4 +365,87 @@ it("presents Stopped on the navigation robot while shared E-stop is latched", ()
   showAligned(robot, current);
   expect(robot.object.userData.activity).toBe("Executing");
   robot.dispose();
+});
+
+it("shows Agent status below the Go2 activity without changing the connection dot", () => {
+  const robot = new WebXRRobotPresenter();
+  try {
+    showAligned(robot);
+    const label = robot.object.getObjectByName("RobotMarkerLabel") as RobotMarkerLabel;
+    robot.feedback({ tone: "success", activity: "Executing" });
+    const statusColor = label.tagDot.material.color.getHex();
+    expect(label.tagAgent.visible).toBe(false);
+    robot.feedback({ tone: "success", activity: "Executing", agentLabel: "Agent listening" });
+    expect(label.tagAgent.visible).toBe(true);
+    expect(label.tagAgent.text).toBe("Agent listening");
+    expect(label.tagAgent.position.y).toBeLessThan(label.tagStatus.position.y);
+    expect(label.tagStatus.text).toBe("Executing");
+    expect(label.tagDot.material.color.getHex()).toBe(statusColor);
+    robot.feedback({ tone: "success", activity: "Planning", agentLabel: "Agent responding" });
+    expect(label.tagAgent.text).toBe("Agent responding");
+    expect(label.tagStatus.text).toBe("Planning");
+    robot.feedback({ tone: "success", activity: "Planning" });
+    expect(label.tagAgent.visible).toBe(false);
+  } finally { robot.dispose(); }
+});
+
+it("moves the arm speed and feedback below Agent status and restores their position in Manual mode", () => {
+  const label = new RobotMarkerLabel();
+  try {
+    label.setFeedback("Arm", "Executing", "Movement speed 35%\nNo feedback");
+    const manualY = label.tagMessage.position.y;
+    label.setAgentLabel("Agent thinking");
+    expect(label.tagAgent.visible).toBe(true);
+    expect(label.tagAgent.text).toBe("Agent thinking");
+    expect(label.tagMessage.position.y).toBeLessThan(label.tagAgent.position.y);
+    label.setFeedback("Arm", "Stopped", "Movement speed 35%");
+    expect(label.tagMessage.position.y).toBeLessThan(manualY);
+    label.setAgentLabel(null);
+    expect(label.tagAgent.visible).toBe(false);
+    expect(label.tagMessage.position.y).toBe(manualY);
+  } finally { disposeObjectTrees([label]); }
+});
+
+it("places the Re-localize control above the sphere and keeps it open while moving onto the button", () => {
+  const robot = new WebXRRobotPresenter();
+  try {
+    showAligned(robot);
+    robot.object.quaternion.setFromEuler(new THREE.Euler(0.3, 0.4, 0.5));
+    robot.updateRelocalize(true, true, false, 1, 0.1);
+    robot.orientFeedback(new THREE.Vector3(0, 1, 1));
+    expect(robot.relocalizeVisible).toBe(true);
+    const menu = robot.relocalizeTarget.parent!.parent!;
+    const offset = menu.getWorldPosition(new THREE.Vector3()).sub(robot.markerCollider.getWorldPosition(new THREE.Vector3()));
+    expect(offset.x).toBeCloseTo(0);
+    expect(offset.y).toBeCloseTo(0.07);
+    expect(offset.z).toBeCloseTo(0);
+
+    robot.updateRelocalize(true, false, false, 1.99, 0.1);
+    expect(robot.relocalizeVisible).toBe(true);
+    robot.updateRelocalize(true, false, true, 2.01, 0.1);
+    robot.updateRelocalize(true, false, false, 3, 0.1);
+    expect(robot.relocalizeVisible).toBe(true);
+    robot.updateRelocalize(true, false, false, 3.5, 0.5);
+    expect(robot.relocalizeVisible).toBe(false);
+
+    robot.updateRelocalize(true, true, false, 4, 0.1);
+    robot.updateRelocalize(false, true, false, 4.1, 0.1);
+    expect(robot.relocalizeVisible).toBe(false);
+    robot.updateRelocalize(true, false, false, 4.2, 0.1);
+    expect(robot.relocalizeVisible).toBe(false);
+  } finally { robot.dispose(); }
+});
+
+it("gives Re-localize priority over the body collider and keeps the joystick sphere grabbable", () => {
+  const robot = new WebXRRobotPresenter();
+  try {
+    showAligned(robot);
+    robot.setSphereInteraction(true, 1.2);
+    const hit = (object: THREE.Object3D, distance: number) => ({ object, distance, point: new THREE.Vector3() });
+    const body = hit(robot.collider, 0.5);
+    const button = hit(robot.relocalizeTarget, 0.55);
+    const sphere = hit(robot.markerCollider, 0.6);
+    expect(resolveRayHit([body, button])?.object).toBe(robot.relocalizeTarget);
+    expect(resolveRayHit([body, button, sphere])?.object).toBe(robot.markerCollider);
+  } finally { robot.dispose(); }
 });

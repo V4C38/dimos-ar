@@ -12,6 +12,8 @@ test("each client has an explicit golden order including manipulation", () => {
   assert.equal(goldenChapters("webxr").length, 19);
   for (const client of ["webxr", "specs"]) {
     const ids = goldenChapters(client).map(row => row.id);
+    const navigationStart = ids.indexOf("navigation_marker");
+    assert.deepEqual(ids.slice(navigationStart, navigationStart + 3), ["navigation_marker", "navigation_route", "navigation_success"]);
     assert.deepEqual(ids.slice(ids.indexOf("map_open"), ids.indexOf("map_open") + 3), ["map_open", "map_pan_zoom", "map_goal"]);
   }
   for (const client of ["webxr", "specs"])
@@ -32,7 +34,7 @@ test("arm chapters require their own assertions for both clients", () => {
 });
 test("missing or mislabeled assertions never become coverage", () => {
   const checks = [
-    { caseId: "robot_selected", name: "navigation_preview", passed: true },
+    { caseId: "robot_selected", name: "navigation_marker", passed: true },
   ];
   const rows = coverage("specs", checks);
   assert.equal(rows.find((row) => row.id === "robot_selected").status, "missing");

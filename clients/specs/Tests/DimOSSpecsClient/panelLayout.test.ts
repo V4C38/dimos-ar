@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
 import { SetupWizardView } from "../../Assets/Scripts/DimOSSpecsClient/presentation/SetupWizardView";
-import { RUNTIME_LAYOUTS, SETUP_LAYOUTS, PANEL_GEOMETRY, panelContentOffset, panelFooterY, capabilityPanelProfile, easePanel } from "../../Assets/Scripts/DimOSSpecsClient/presentation/SpecsPanelPresentation";
+import { AGENT_CONTROLS, RUNTIME_LAYOUTS, SETUP_LAYOUTS, PANEL_GEOMETRY, panelContentOffset, panelFooterY, capabilityPanelProfile, easePanel } from "../../Assets/Scripts/DimOSSpecsClient/presentation/SpecsPanelPresentation";
 
 describe("compact panel geometry", () => {
   it("fits localization, arm speed, navigation map and LiDAR together", () => {
@@ -14,7 +14,7 @@ describe("compact panel geometry", () => {
   it("fits every stable state without changing the calibrated width", () => {
     expect(PANEL_GEOMETRY.width).toBe(90);
     for (const profile of [...Object.values(RUNTIME_LAYOUTS), ...Object.values(SETUP_LAYOUTS)]) {
-      expect(profile.height).toBeLessThanOrEqual(76);
+      expect(profile.height).toBeLessThanOrEqual(profile === RUNTIME_LAYOUTS.agent ? 79 : 76);
       expect(profile.height).toBeGreaterThan(30);
       for (const y of Object.values(profile.rows)) expect(y).toBeLessThan(28.6);
     }
@@ -28,6 +28,21 @@ describe("compact panel geometry", () => {
       expect(centerShift + panelContentOffset(height) + 28.6).toBeCloseTo(28.6);
       expect(centerShift + panelContentOffset(height) + panelFooterY(height) - 3.2).toBeCloseTo(38 - height + 5);
     }
+  });
+  it("keeps enlarged message fields, actions, audio, and status clear of STOP", () => {
+    const { rows, height } = RUNTIME_LAYOUTS.agent;
+    expect(AGENT_CONTROLS.actionHeight).toBe(PANEL_GEOMETRY.action);
+    expect(AGENT_CONTROLS.soundHeight).toBe(PANEL_GEOMETRY.action);
+    const orderedRows = [
+      [rows.draft, 13.2], [rows.actions, AGENT_CONTROLS.actionHeight],
+      [rows.reply, 13.2], [rows.sound, AGENT_CONTROLS.soundHeight], [rows.status, 1.8],
+    ];
+    for (let i = 1; i < orderedRows.length; i++) {
+      const [above, aboveHeight] = orderedRows[i - 1];
+      const [below, belowHeight] = orderedRows[i];
+      expect(above - aboveHeight / 2 - (below + belowHeight / 2)).toBeCloseTo(0.5);
+    }
+    expect(rows.status - 0.9 - (panelFooterY(height) + PANEL_GEOMETRY.action / 2)).toBeCloseTo(2);
   });
   it("packs entry and status with consistent gaps", () => {
     const r = SETUP_LAYOUTS.entry.rows;

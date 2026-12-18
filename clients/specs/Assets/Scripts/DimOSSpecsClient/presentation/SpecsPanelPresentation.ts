@@ -1,5 +1,8 @@
+import type { Slider } from "SpectaclesUIKit.lspkg/Scripts/Components/Slider/Slider";
 import type { Frame } from "SpectaclesUIKit.lspkg/Scripts/Components/Frame/Frame";
-import { layoutPanelRows, type PanelProfile, type LayoutRow, CONTROL_PANEL_SCALE } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/ControlPanelPresentation";
+import { createIconButton, panelButtonLayer, uprightFacingRotation, type IconButtonResult } from "./UIKit";
+import { MARKER_ACTION_OFFSET_M, MARKER_ACTION_WIDTH_M } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/WorldPresentation";
+import { ARM_PANEL_STYLE, CONTROL_PANEL_MESSAGE, layoutPanelRows, type PanelProfile, type LayoutRow, CONTROL_PANEL_SCALE } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/ControlPanelPresentation";
 export type { PanelProfile, LayoutRow } from "DimOSARClient.lspkg/Scripts/DimOSARClient/presentation/ControlPanelPresentation";
 
 
@@ -10,8 +13,30 @@ export const RUNTIME_PANEL_SCALE = CONTROL_PANEL_SCALE.runtime * 0.75;
 /** Specs-only design centimetres. Native content keeps its calibrated scale. */
 export const PANEL_GEOMETRY = { width: 90, maximumHeight: 76, top: 38, gap: 2, sectionGap: 3, bottom: 5, action: 6.4 } as const;
 
-export function panelProfile(startY: number, rows: readonly LayoutRow[], footer = true): PanelProfile {
-  return layoutPanelRows(startY, rows, { ...PANEL_GEOMETRY, quantum: 1 }, footer);
+export function createMarkerActionButton(parent: SceneObject, name: string, label: string): IconButtonResult {
+  const button = createIconButton(parent, name, label, MARKER_ACTION_WIDTH_M * 100, 3.2, vec3.zero());
+  panelButtonLayer(button, false, RUNTIME_PANEL_SCALE);
+  button.labelText.size = ARM_PANEL_STYLE.buttonFontM * 100 * 32 / 0.69492703;
+  return button;
+}
+
+export function placeMarkerAction(object: SceneObject, marker: vec3, camera: SceneObject, progress: number, side: "above" | "below"): void {
+  const transform = object.getTransform();
+  const position = marker.add(new vec3(0, MARKER_ACTION_OFFSET_M * (side === "above" ? 100 : -100), 0));
+  transform.setLocalScale(vec3.one().uniformScale(Math.max(0.01, progress)));
+  transform.setWorldPosition(position);
+  transform.setWorldRotation(uprightFacingRotation(position, camera));
+}
+
+export function configureSpeedSlider(slider: Slider, width: number): void {
+  const diameter = 2.4;
+  slider.size = new vec3(width, 2.25, 0.5);
+  slider.customKnobSize = true;
+  slider.knobSize = new vec2(diameter, diameter);
+}
+
+export function panelProfile(startY: number, rows: readonly LayoutRow[], footer = true, maximumHeight: number = PANEL_GEOMETRY.maximumHeight): PanelProfile {
+  return layoutPanelRows(startY, rows, { ...PANEL_GEOMETRY, maximumHeight, quantum: 1 }, footer);
 }
 /** Fit all supported capability sections below the fixed native header. */
 export function capabilityPanelProfile(rows: readonly LayoutRow[]): PanelProfile {
@@ -23,9 +48,14 @@ export function panelFooterY(height: number): number {
 }
 export function easePanel(t: number): number { const p = Math.max(0, Math.min(1, t)); return p * p * (3 - 2 * p); }
 
+export const AGENT_CONTROLS = { sendExtraWidth: 4.5, actionHeight: PANEL_GEOMETRY.action, soundWidth: 24, soundHeight: PANEL_GEOMETRY.action } as const;
+
 export const RUNTIME_LAYOUTS = {
   manual: panelProfile(14.6, [["guidance", 18], ["status", 1.8]]),
-  agent: panelProfile(14.6, [["draft", 12], ["actions", 6.4], ["reply", 12], ["status", 1.8]]),
+  agent: panelProfile(15.4, [
+    ["draft", CONTROL_PANEL_MESSAGE.height * 100], ["actions", AGENT_CONTROLS.actionHeight, 0.5],
+    ["reply", CONTROL_PANEL_MESSAGE.height * 100, 0.5], ["sound", AGENT_CONTROLS.soundHeight, 0.5], ["status", 1.8, 0.5],
+  ], true, 79),
   settings: panelProfile(23, [["robotActions",6.4],["headset",3],["debug",6.4,1]]),
   sensors: panelProfile(11.2, [["range", 6.4], ["points", 6.4], ["statistics", 10, 3]]),
   diagnostics: panelProfile(23, [["logs", 26], ["statistics", 10]]),
@@ -78,6 +108,7 @@ export class PanelHeightController {
     if (!this.visible || !this.frame) { this.apply(height); return; }
     this.begin();
   }
+  isDragging(): boolean { return this.dragging; }
   /** Placement uses the original full-height reference, retaining its top edge. */
   placed(): void {
     if (!this.frame) return;

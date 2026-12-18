@@ -36,6 +36,24 @@ it("native and browser transport wrappers honor the same upload and asset trace"
   expect(runBulkContract(await browserDriver())).toEqual(expected);
 });
 
+it("acknowledges each non-final chunk with its cumulative payload offset when requested", async () => {
+  const bytes = new Uint8Array(33000).fill(17);
+  for (const driver of [nativeDriver(), await browserDriver()]) {
+    driver.text({ type: "bulk_hello_request" });
+    driver.send({ type: "localization_observations_request" });
+    const capture_id = driver.controls.at(-1)!.capture_id;
+    driver.text({ type: "bulk_upload_begin", upload_id: 42, total_bytes: bytes.length, capture_id, ack_chunks: true });
+    for (const packet of fixtureBinaryPackets(bytes, 42)) driver.binary(packet);
+    expect(driver.records.slice(1)).toEqual([
+      { type: "bulk_upload_ready", upload_id: 42 },
+      { type: "bulk_upload_ack", upload_id: 42, received_bytes: 16372 },
+      { type: "bulk_upload_ack", upload_id: 42, received_bytes: 32744 },
+      { type: "bulk_upload_result", upload_id: 42, status: "accepted" },
+    ]);
+    expect(driver.uploads.map(upload => Uint8Array.from(upload))).toEqual([bytes]);
+  }
+});
+
 it("test wire builders reject wrong IDs, offsets and overruns and honor view offsets", () => {
   const bytes = new Uint8Array(20000).fill(17), packets = fixtureBinaryPackets(bytes, 42);
   const upload = { id: 42, bytes: new Uint8Array(bytes.length), offset: 0 };
